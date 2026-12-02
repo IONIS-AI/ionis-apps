@@ -1,0 +1,9 @@
+[Unit]
+Description=Parks on the Air spot ingest every two minutes
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=true
+
+[Install]
+WantedBy=timers.target
