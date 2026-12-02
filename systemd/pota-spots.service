@@ -1,0 +1,11 @@
+[Unit]
+Description=Parks on the Air spot ingest
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/ionis-apps/paths.conf
+Type=oneshot
+ExecStart=/usr/bin/pota-spots -ch-host ${IONIS_CH_HOST}
+User=ionis-ingest
+Group=ionis-data
