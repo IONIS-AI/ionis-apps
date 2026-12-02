@@ -47,7 +47,7 @@ func TestContestFromSource(t *testing.T) {
 // cannot.
 func TestContestFromSourceRejectsUnknown(t *testing.T) {
 	for _, src := range []string{
-		"cq-wwz/2020cw",   // typo in a series name
+		"cq-wwz/2020cw",    // typo in a series name
 		"new-contest/2026", // a series added upstream that we have not classified
 		"2005cw",           // no series component at all
 		"",
