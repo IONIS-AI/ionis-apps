@@ -10,7 +10,7 @@
 #   make clean        # Remove build artifacts
 
 SHELL := /bin/bash
-.PHONY: help all build install uninstall test clean lint fmt vet wspr solar contest pskr check-spec
+.PHONY: help all build install uninstall test clean lint fmt vet wspr solar contest pskr pota check-spec
 
 # =============================================================================
 # Package Metadata
@@ -58,8 +58,9 @@ SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-arch
                 goes-xrs-download goes-xrs-ingest
 CONTEST_CMDS := contest-download rbn-download rbn-ingest contest-ingest
 PSKR_CMDS    := pskr-capture pskr-capture-ingest
+POTA_CMDS    := pota-spots
 UTIL_CMDS    := db-validate
-ALL_CMDS     := $(WSPR_CMDS) $(SOLAR_CMDS) $(CONTEST_CMDS) $(PSKR_CMDS) $(UTIL_CMDS)
+ALL_CMDS     := $(WSPR_CMDS) $(SOLAR_CMDS) $(CONTEST_CMDS) $(PSKR_CMDS) $(POTA_CMDS) $(UTIL_CMDS)
 
 # Shell scripts to install
 SOLAR_SCRIPTS := solar-live-update.sh
@@ -99,6 +100,9 @@ help:
 	@printf "  pskr-capture         MQTT capture, every message exactly as received\n"
 	@printf "  pskr-capture-ingest  capture files -> pskr.capture_bronze (every line a row)\n"
 	@printf "\n"
+	@printf "Parks on the Air Tools:\n"
+	@printf "  pota-spots           Current activator spots -> pota.spots\n"
+	@printf "\n"
 	@printf "Utility Tools:\n"
 	@printf "  db-validate          Validate ClickHouse table row counts\n"
 	@printf "\n"
@@ -111,6 +115,7 @@ help:
 	@printf "  solar         Build Solar binaries only\n"
 	@printf "  contest       Build Contest binaries only\n"
 	@printf "  pskr          Build PSK Reporter binaries only\n"
+	@printf "  pota          Build build/pota-spots\n"
 	@printf "  install       Install to system (PREFIX=$(PREFIX))\n"
 	@printf "  uninstall     Remove installed files\n"
 	@printf "  test          Run Go tests\n"
@@ -172,6 +177,17 @@ contest: $(addprefix $(BINDIR_BUILD)/,$(CONTEST_CMDS))
 pskr: $(addprefix $(BINDIR_BUILD)/,$(PSKR_CMDS))
 	@printf "\nPSK Reporter tools built:\n"
 	@for cmd in $(PSKR_CMDS); do printf "  $(BINDIR_BUILD)/$$cmd\n"; done
+
+pota: $(addprefix build/,$(POTA_CMDS))
+
+# Keep the normal packaging output in bin/ and expose the documented POTA build path.
+ifneq ($(BINDIR_BUILD),build)
+build/pota-spots: $(BINDIR_BUILD)/pota-spots
+	@mkdir -p $(@D)
+	install -m 755 $< $@
+endif
+
+$(BINDIR_BUILD)/pota-spots: $(wildcard internal/bands/*.go) go.mod go.sum
 
 # Generic build rule for all commands
 $(BINDIR_BUILD)/%: cmd/%/main.go | $(BINDIR_BUILD)

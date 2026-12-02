@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.9.0
+Version:        4.10.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -31,6 +31,7 @@ Requires:       %{name}-wspr = %{version}-%{release}
 Requires:       %{name}-solar = %{version}-%{release}
 Requires:       %{name}-contest = %{version}-%{release}
 Requires:       %{name}-pskr = %{version}-%{release}
+Requires:       %{name}-pota = %{version}-%{release}
 
 %description
 High-performance Go applications for IONIS WSPR (Weak Signal
@@ -119,6 +120,15 @@ PSK Reporter data collection and ingestion tools:
                    Writes gzip JSONL to disk with hourly rotation.
                    Forward-only collection from mqtt.pskreporter.info.
 
+%package pota
+Summary:        Parks on the Air spot collector
+Requires:       %{name} = %{version}-%{release}
+%{?systemd_requires}
+
+%description pota
+Polls the Parks on the Air activator spot feed every two minutes and
+inserts spot frequencies, bands and modes into ClickHouse pota.spots.
+
 %prep
 %autosetup -n %{name}-%{version}
 
@@ -188,6 +198,8 @@ install -p -m 0644 systemd/rbn-ingest.timer               %{buildroot}%{_unitdir
 install -p -m 0644 systemd/pskr-capture.service           %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pskr-capture-ingest.service    %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pskr-capture-ingest.timer      %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/pota-spots.service            %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/pota-spots.timer              %{buildroot}%{_unitdir}/
 
 %files
 %config(noreplace) %{_sysconfdir}/%{name}/paths.conf
@@ -344,7 +356,27 @@ fi
 %postun pskr
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
+%files pota
+%{_bindir}/pota-spots
+%{_unitdir}/pota-spots.service
+%{_unitdir}/pota-spots.timer
+
+%post pota
+%systemd_post pota-spots.timer
+
+%preun pota
+%systemd_preun pota-spots.timer
+
+%postun pota
+%systemd_postun_with_restart pota-spots.timer
+
 %changelog
+* Wed Dec 02 2026 Bob <bob@ipa.home.arpa> - 4.10.0-1
+- Add pota-spots and the ionis-apps-pota package: polls the Parks on the Air activator
+  spot feed every two minutes into ClickHouse pota.spots (schema: ionis-core
+  34-pota_spots.sql), to count where activators operate by band and mode. POTA states
+  no request limit; a Retry-After is clamped to between a minute and an hour and kept
+  in IONIS_STATE_DIR, a new paths.conf setting, so no run calls POTA until it passes.
 * Sat Sep 26 2026 Bob <bob@ipa.home.arpa> - 4.9.0-1
 - Retire pskr-collector and pskr-ingest: binaries, units, presets and build targets
   removed. The collector's grid regex erased valid grids on 6.75 B rows over seven
