@@ -23,3 +23,4 @@ enable rbn-ingest.timer
 enable pskr-capture.service
 enable pskr-capture-ingest.timer
 enable pota-spots.timer
+enable ch-results-backup.timer

@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.10.0
+Version:        4.11.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -32,6 +32,7 @@ Requires:       %{name}-solar = %{version}-%{release}
 Requires:       %{name}-contest = %{version}-%{release}
 Requires:       %{name}-pskr = %{version}-%{release}
 Requires:       %{name}-pota = %{version}-%{release}
+Requires:       %{name}-results = %{version}-%{release}
 
 %description
 High-performance Go applications for IONIS WSPR (Weak Signal
@@ -129,6 +130,17 @@ Requires:       %{name} = %{version}-%{release}
 Polls the Parks on the Air activator spot feed every two minutes and
 inserts spot frequencies, bands and modes into ClickHouse pota.spots.
 
+%package results
+Summary:        Daily Parquet copy of the ClickHouse result tables
+Requires:       %{name} = %{version}-%{release}
+%{?systemd_requires}
+
+%description results
+Copies the ClickHouse databases that no archive rebuilds (validation,
+training, pota, messages, dxpedition, akb, data_mgmt) to zstd Parquet with
+their schemas and a SHA-256 manifest, daily, into IONIS_RESULTS_BACKUP_DIR,
+rewriting only tables that changed.
+
 %prep
 %autosetup -n %{name}-%{version}
 
@@ -200,6 +212,8 @@ install -p -m 0644 systemd/pskr-capture-ingest.service    %{buildroot}%{_unitdir
 install -p -m 0644 systemd/pskr-capture-ingest.timer      %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pota-spots.service            %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pota-spots.timer              %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/ch-results-backup.service     %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/ch-results-backup.timer       %{buildroot}%{_unitdir}/
 
 %files
 %config(noreplace) %{_sysconfdir}/%{name}/paths.conf
@@ -370,7 +384,29 @@ fi
 %postun pota
 %systemd_postun_with_restart pota-spots.timer
 
+%files results
+%{_bindir}/ch-results-backup
+%{_unitdir}/ch-results-backup.service
+%{_unitdir}/ch-results-backup.timer
+
+%post results
+%systemd_post ch-results-backup.timer
+
+%preun results
+%systemd_preun ch-results-backup.timer
+
+%postun results
+%systemd_postun_with_restart ch-results-backup.timer
+
 %changelog
+* Wed Dec 09 2026 Bob <bob@ipa.home.arpa> - 4.11.0-1
+- Add ch-results-backup and the ionis-apps-results package: a daily zstd Parquet copy,
+  with schemas and a SHA-256 manifest, of the ClickHouse databases no archive rebuilds
+  (validation, training, pota, messages, dxpedition, akb, data_mgmt; about 0.6 GB) into
+  IONIS_RESULTS_BACKUP_DIR (/mnt/ionis-models/clickhouse-results, sent to TrueNAS by
+  zfs-backup). zfs-backup leaves data-pool/clickhouse out because its spot tables rebuild
+  from the archives; the VOACAP results of Steps I and K did not, and were lost.
+  Unchanged tables are not rewritten. ClickHouse is read over HTTP on loopback only.
 * Wed Dec 02 2026 Bob <bob@ipa.home.arpa> - 4.10.0-1
 - Add pota-spots and the ionis-apps-pota package: polls the Parks on the Air activator
   spot feed every two minutes into ClickHouse pota.spots (schema: ionis-core

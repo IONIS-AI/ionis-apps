@@ -59,8 +59,9 @@ SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-arch
 CONTEST_CMDS := contest-download rbn-download rbn-ingest contest-ingest
 PSKR_CMDS    := pskr-capture pskr-capture-ingest
 POTA_CMDS    := pota-spots
+RESULTS_CMDS := ch-results-backup
 UTIL_CMDS    := db-validate
-ALL_CMDS     := $(WSPR_CMDS) $(SOLAR_CMDS) $(CONTEST_CMDS) $(PSKR_CMDS) $(POTA_CMDS) $(UTIL_CMDS)
+ALL_CMDS     := $(WSPR_CMDS) $(SOLAR_CMDS) $(CONTEST_CMDS) $(PSKR_CMDS) $(POTA_CMDS) $(RESULTS_CMDS) $(UTIL_CMDS)
 
 # Shell scripts to install
 SOLAR_SCRIPTS := solar-live-update.sh
@@ -179,6 +180,7 @@ pskr: $(addprefix $(BINDIR_BUILD)/,$(PSKR_CMDS))
 	@for cmd in $(PSKR_CMDS); do printf "  $(BINDIR_BUILD)/$$cmd\n"; done
 
 pota: $(addprefix build/,$(POTA_CMDS))
+results: $(addprefix build/,$(RESULTS_CMDS))
 
 # Keep the normal packaging output in bin/ and expose the documented POTA build path.
 ifneq ($(BINDIR_BUILD),build)

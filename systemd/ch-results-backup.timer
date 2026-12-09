@@ -1,0 +1,9 @@
+[Unit]
+Description=Copy the ClickHouse result tables to Parquet daily, before zfs-backup's run
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target
