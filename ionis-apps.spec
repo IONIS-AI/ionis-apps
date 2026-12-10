@@ -370,7 +370,7 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
-* Thu Dec 10 2026 Bob <bob@ipa.home.arpa> - 4.11.0-1
+* Thu Dec 10 2026 KI7MT <ki7mt@yahoo.com> - 4.11.0-1
 - Raw layer (data pipeline package A): every polled feed keeps its responses as received, before
   anything is inserted. pota-spots keeps them in $IONIS_POTA_DATA_DIR/spots (a new paths.conf entry),
   dscovr-ingest in $IONIS_SOLAR_DATA_DIR/dscovr-rtsw, and solar-live-update keeps the inputs of each
@@ -379,20 +379,20 @@ fi
   and wspr-live-ingest do the same work and keep the files.
 - New installs: set IONIS_POTA_DATA_DIR; an upgrade keeps the existing paths.conf (noreplace).
 
-* Wed Dec 02 2026 Bob <bob@ipa.home.arpa> - 4.10.0-1
+* Wed Dec 02 2026 KI7MT <ki7mt@yahoo.com> - 4.10.0-1
 - Add pota-spots and the ionis-apps-pota package: polls the Parks on the Air activator
   spot feed every two minutes into ClickHouse pota.spots (schema: ionis-core
   34-pota_spots.sql), to count where activators operate by band and mode. POTA states
   no request limit; a Retry-After is clamped to between a minute and an hour and kept
   in IONIS_STATE_DIR, a new paths.conf setting, so no run calls POTA until it passes.
-* Sat Sep 26 2026 Bob <bob@ipa.home.arpa> - 4.9.0-1
+* Sat Sep 26 2026 KI7MT <ki7mt@yahoo.com> - 4.9.0-1
 - Retire pskr-collector and pskr-ingest: binaries, units, presets and build targets
   removed. The collector's grid regex erased valid grids on 6.75 B rows over seven
   months; pskr-capture replaced it (4.7.0). Both were stopped and disabled on
   2026-09-26 at 15:25 UTC after exact parity on four windows; the last spots file was
   loaded and pskr.bronze is frozen at 7,246,715,981 rows (#37). An upgrade stops and
   disables both before their unit files are removed. Source stays in git history.
-* Sat Sep 26 2026 Bob <bob@ipa.home.arpa> - 4.8.0-1
+* Sat Sep 26 2026 KI7MT <ki7mt@yahoo.com> - 4.8.0-1
 - pskr-capture-ingest: pskr-capture's files into pskr.capture_bronze, one row per line
   (message or event); every payload field its own column, any unknown field or
   unexpected type kept in extra; a crashed hour (.partial untouched for 2 h) loaded up
@@ -400,33 +400,33 @@ fi
   Hourly timer. Requires ionis-core >= 4.5.0 (#37).
 - internal/watermark: LoadWatermarkTable / InsertLogEntriesTable for a watermark
   table not named <db>.ingest_log.
-* Sat Sep 26 2026 Bob <bob@ipa.home.arpa> - 4.7.0-1
+* Sat Sep 26 2026 KI7MT <ki7mt@yahoo.com> - 4.7.0-1
 - pskr-capture: records the PSK Reporter MQTT feed exactly as it arrives -- payload
   bytes, receive time and topic per message; connect/loss/drop events in the file; no
   filtering; TLS to :1884; hourly files written as .partial and renamed on clean close.
   pskr-collector filtered non-HF spots, erased 8/10-character grids (28% of grid
   values), kept 8 of 13 fields and turned a missing timestamp into 1970 (#37).
 - pskr-ingest: load spots-*.jsonl.gz only, so capture files are never read by it.
-* Fri Sep 25 2026 Bob <bob@ipa.home.arpa> - 4.6.0-1
+* Fri Sep 25 2026 KI7MT <ki7mt@yahoo.com> - 4.6.0-1
 - solar-kp-ingest, solar-ssn-ingest: every data line a row with every source column,
   line number and raw text; -1 is NULL (Kp used to SKIP -1 lines); an unreadable line
   is kept with parse_error. Loaded through internal/stagedload (staging, count checked
   against the file, EXCHANGE TABLES); the success line reports the table's count.
   Requires ionis-core >= 4.4.0 (new kp_bronze / ssn_bronze schemas).
 - internal/stagedload: the staged-replace pattern from #46 as a shared package.
-* Fri Sep 25 2026 Bob <bob@ipa.home.arpa> - 4.5.2-1
+* Fri Sep 25 2026 KI7MT <ki7mt@yahoo.com> - 4.5.2-1
 - solar-sfi-ingest: every data line of Penticton's file is a row -- the 49 observations
   that share a rounded fluxtime are no longer collapsed, and fluxjulian is stored. Loads
   into a staging table, checks the staged count equals the file's data lines, then
   EXCHANGE TABLES; reports the count read back from the table, not what was sent.
   Requires ionis-core >= 4.3.1 (new sfi_bronze schema). Fixes #46.
-* Fri Sep 25 2026 Bob <bob@ipa.home.arpa> - 4.5.1-1
+* Fri Sep 25 2026 KI7MT <ki7mt@yahoo.com> - 4.5.1-1
 - dscovr-archive-download: create every directory level (mirror root, product, year,
   month) group-writable with setgid. Only month and year were, so dscovr/f1m and
   dscovr/m1m came out 0755 and a new year would have failed (#35).
 - solar-download: stop fetching goes_xray_7day.json; nothing reads it since the
   GOES X-ray archive replaced the 7-day window (#36).
-* Fri Sep 25 2026 Bob <bob@ipa.home.arpa> - 4.5.0-1
+* Fri Sep 25 2026 KI7MT <ki7mt@yahoo.com> - 4.5.0-1
 - goes-xrs-download / goes-xrs-ingest: GOES X-ray from NOAA NCEI's 1-minute science
   archive (xrsf-l2-avg1m_science), GOES-16/17/18/19 from 2017-02-07: one source, one
   download, one ingest, into solar.goes_xrs_1m_bronze. Files are netCDF-4, read with
@@ -434,7 +434,7 @@ fi
 - Retire solar-xray-download / solar-xray-ingest and solar-xray-refresh: they polled
   SWPC's 7-day window, so solar.xray_bronze never held more than a week. %pre disables
   the old timer on upgrade.
-* Thu Sep 24 2026 Bob <bob@ipa.home.arpa> - 4.4.0-1
+* Thu Sep 24 2026 KI7MT <ki7mt@yahoo.com> - 4.4.0-1
 - dscovr-archive-download: mirror NOAA NCEI's DSCOVR archive (plasma f1m, magnetometer
   m1m; one gzipped netCDF-3 file per day from 2016-07-26) unchanged, via the S3 listing
   behind archive.data.noaa.gov. Incremental; fails if the mirror is incomplete (#35).
@@ -445,13 +445,13 @@ fi
 - dscovr-ingest: the live feed's null is stored as NULL, not 0 (7,049 speed and 6,433
   density zeros had accumulated). Requires the ionis-core 4.2.0 Nullable columns.
 - dscovr-archive-refresh.timer (daily), enabled by the preset.
-* Wed Sep 23 2026 Bob <bob@ipa.home.arpa> - 4.3.2-1
+* Wed Sep 23 2026 KI7MT <ki7mt@yahoo.com> - 4.3.2-1
 - solar-xray-download: a failed dated copy now fails the run. It was a WARN with exit 0,
   so the unit succeeded while the only X-ray history stopped growing; xray-archive/ had
   been created 0755 by a hand run and the service user could not write it (#34). The
   archive directory is created 2775 (group-writable, setgid) and the dated file is
   written beside its name and renamed, so a same-day copy by another account is replaced.
-* Wed Sep 23 2026 Bob <bob@ipa.home.arpa> - 4.3.1-1
+* Wed Sep 23 2026 KI7MT <ki7mt@yahoo.com> - 4.3.1-1
 - solar: the per-source refresh timers (kp, sfi, ssn, xray) shipped in 4.1.x but were
   never enabled -- no preset was shipped, so %%systemd_post left them at the
   distribution default, disabled -- and kp/sfi bronze went stale from 2026-09-21.
@@ -460,7 +460,7 @@ fi
   solar-ingest. All four wrote the retired solar.bronze; the two timers failed on
   every run after it was dropped, and solar-history-load kept recreating
   solar._tmp_history_load. %%pre disables the old timers on upgrade (#34).
-* Wed Sep 23 2026 Bob <bob@ipa.home.arpa> - 4.3.0-1
+* Wed Sep 23 2026 KI7MT <ki7mt@yahoo.com> - 4.3.0-1
 - contest-ingest: bronze gets every QSO: line, good, bad or otherwise (Judge: ingest
   is packaging). Each row carries file_path, line_no, declared_year, the raw line,
   the named patches applied to read it, and parse_error when it could not be read.
@@ -472,7 +472,7 @@ fi
   bronze insert used to be logged and the file watermarked anyway, losing its rows.
 - contest-ingest: Cabrillo band designators (2.3G) and a mode glued to the frequency
   (21170CW) are read, not rejected.
-* Wed Sep 23 2026 Bob <bob@ipa.home.arpa> - 4.2.5-1
+* Wed Sep 23 2026 KI7MT <ki7mt@yahoo.com> - 4.2.5-1
 - contest-ingest: the logging station is no longer held to callsignRe. That regex
   demands a trailing letter and real callsigns do not always have one -- LM1814,
   SZ3PC20, 7Q1 -- and since every QSO line in a file carries the same station, a
@@ -481,7 +481,7 @@ fi
   callsignRe is a LOCATOR for finding the worked station among variable-width
   exchange fields; it is not a validator, and it had twice been used as one.
 
-* Wed Sep 23 2026 Bob <bob@ipa.home.arpa> - 4.2.4-1
+* Wed Sep 23 2026 KI7MT <ki7mt@yahoo.com> - 4.2.4-1
 - contest-ingest: a boundary marker before any QSO no longer ends a log. 893 files
   in the mirror -- 889 of them from 2020 -- put END-OF-LOG after the header block
   and before the first QSO line. Closing the section there reset the headers, so
@@ -503,7 +503,7 @@ fi
   diagnosing recorded nothing -- 'all 106 QSO lines failed to parse' and not one
   word about why.
 
-* Tue Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.2.3-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.2.3-1
 - contest-ingest: a skipped QSO line is now RECORDED, not just counted. parseFile
   returns []ParseReject (line number, category, full parser error, raw line) and
   the ingester writes them to contest.parse_rejects, capped at 100 lines per file.
@@ -513,7 +513,7 @@ fi
 - Rejects are written AFTER the data insert: a diagnostic must never be the reason
   a good file fails to land.
 
-* Tue Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.2.2-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.2.2-1
 - contest-ingest: parseFile walked only the FIRST log in a file. Publishers ship
   bundled logs (116 files in the mirror hold 295 logs between them), so 179 logs
   and 201,463 QSOs were in the archive and not in bronze. The file parsed, reported
@@ -541,7 +541,7 @@ fi
   call_2 for every SS QSO. Indices verified against the mirror, 3,000 lines per
   contest, 100% agreement on one index each.
 
-* Tue Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.2.1-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.2.1-1
 - Makefile: add the eight solar-{kp,sfi,ssn,xray}-{download,ingest} commands to
   SOLAR_CMDS. They were added to cmd/ and to %files in 4.2.0 but never to the
   build list, so %files failed with eight "File not found" errors.
@@ -552,7 +552,7 @@ fi
   VERSION=%{version} explicitly so packaged binaries were stamped correctly, but a
   plain `make` stamped them 3.3.0. Now 4.2.1, matching the spec.
 
-* Tue Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.2.0-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.2.0-1
 - Solar ingest rebuilt: one downloader and one ingester per source, one table per
   source. The old path merged three NOAA streams into a row per (date,time) with
   max() over whatever had staged, so a stream that failed to download became 0 and
@@ -580,7 +580,7 @@ fi
   Date spans 1970-2149 and wrapped SIDC's 1818-1969, losing 10,674 rows with no
   error. Now DateTime64 and Date32.
 
-* Mon Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.1.1-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.1-1
 - contest-ingest takes the contest label from the source DIRECTORY, not the
   CONTEST: header. The header is operator-typed free text and produced 41 labels
   for 15 contests across 37,495 rows -- CQ- WW- CW, CQWW SSB, CQ-WW-CW 2005, and
@@ -602,7 +602,7 @@ fi
   left uncommitted in a worktree while that ran. 4.1.0 was tagged and built
   without it.
 
-* Mon Sep 22 2026 Bob <bob@ipa.home.arpa> - 4.1.0-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.0-1
 - MINOR, not patch: the tools no longer carry site paths, so an upgrade changes
   how every one of them is configured. A host without /etc/ionis-apps/paths.conf has
   tools that refuse to run rather than tools that write somewhere arbitrary --
@@ -631,7 +631,7 @@ fi
   by flag name -- the first sweep enumerated by name and missed five tools using
   -src and -outdir
 
-* Sat Sep 19 2026 Bob <bob@ipa.home.arpa> - 4.0.9-1
+* Sat Sep 19 2026 KI7MT <ki7mt@yahoo.com> - 4.0.9-1
 - sysusers comment no longer carries the uid justification retracted in
   KI7MT/fleet-ops#191: the correction had landed in the playbook but not in
   the file that ships. Records the rule that survives instead — pin only when
@@ -647,7 +647,7 @@ fi
 - Note in sysusers that ionis-report is absent on purpose (it belongs to
   morning-health-check, which lives in fleet-ops)
 
-* Sat Sep 19 2026 Bob <bob@ipa.home.arpa> - 4.0.8-1
+* Sat Sep 19 2026 KI7MT <ki7mt@yahoo.com> - 4.0.8-1
 - Package wspr-download and solar-backfill units, the two missed when the other
   nine moved into this package in 4.0.5 (KI7MT/fleet-ops#183)
 - All 12 units now run as ionis-ingest:ionis-data, not as the interactive ki7mt
@@ -699,7 +699,7 @@ fi
   way to ask how old it was. Adds sfi_observed_at / kp_observed_at (NOAA's own time_tags)
   and updated_at. The table is DROP+CREATEd, since the three-column version is still
   resident wherever ClickHouse has not restarted.
-* Tue Sep 09 2026 Greg Beam <ki7mt@yahoo.com> - 4.0.5-1
+* Wed Sep 09 2026 Greg Beam <ki7mt@yahoo.com> - 4.0.5-1
 - contest-download: discover published years per site; the hardcoded YearMax and the
   hand-kept ARRL instance-ID map are gone. 156 published year-sets discovered against
   122 held -- roughly 115M QSOs that were unreachable by configuration.
