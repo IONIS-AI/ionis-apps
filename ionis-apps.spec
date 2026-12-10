@@ -580,7 +580,7 @@ fi
   Date spans 1970-2149 and wrapped SIDC's 1818-1969, losing 10,674 rows with no
   error. Now DateTime64 and Date32.
 
-* Mon Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.1-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.1-1
 - contest-ingest takes the contest label from the source DIRECTORY, not the
   CONTEST: header. The header is operator-typed free text and produced 41 labels
   for 15 contests across 37,495 rows -- CQ- WW- CW, CQWW SSB, CQ-WW-CW 2005, and
@@ -602,7 +602,7 @@ fi
   left uncommitted in a worktree while that ran. 4.1.0 was tagged and built
   without it.
 
-* Mon Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.0-1
+* Tue Sep 22 2026 KI7MT <ki7mt@yahoo.com> - 4.1.0-1
 - MINOR, not patch: the tools no longer carry site paths, so an upgrade changes
   how every one of them is configured. A host without /etc/ionis-apps/paths.conf has
   tools that refuse to run rather than tools that write somewhere arbitrary --
