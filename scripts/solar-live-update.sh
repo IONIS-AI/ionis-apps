@@ -72,6 +72,40 @@ fail() {
     exit 1
 }
 
+# ── Keep the inputs as received ──────────────────────────────────────────────
+# solar-download overwrites these three files on every run, so without a copy nothing would record
+# what a live_conditions row was computed from. Each run's inputs are kept gzip'd, unmodified, in
+# live-history/YYYY/MM/DD/HHMMSS-<file>.json.gz (UTC). Written to a temporary name and renamed when
+# complete, so a stopped run leaves nothing half-written. If they can't be kept, no row is written.
+keep_raw() {
+    local now dir f snap tmp final
+    SNAP=$(mktemp -d) || fail "could not make a private copy of the inputs"
+    trap 'rm -rf "$SNAP"' EXIT
+    now=$(date -u '+%Y/%m/%d %H%M%S')
+    dir="$SOLAR_DATA_DIR/live-history/${now% *}"
+    mkdir -p "$dir" || fail "could not create $dir for the raw inputs"
+    for f in "$KP_FILE" "$XRAY_FILE" "$SFI_FILE"; do
+        [ -s "$f" ] || continue   # a missing input fails the parse below, by name
+        # One private copy is both archived and parsed, so a refresh replacing the original
+        # between the two can't make the row disagree with its history.
+        snap="$SNAP/$(basename "$f")"
+        cp -- "$f" "$snap" || fail "could not copy the raw input $f"
+        tmp=$(mktemp "$dir/.partial-XXXXXX") || fail "could not keep the raw input $f"
+        final="$dir/${now#* }-$(basename "$f").gz"
+        # ln publishes without replacing: a second run in the same second fails rather than overwrite.
+        if gzip -c "$snap" > "$tmp" && chmod 664 "$tmp" && ln "$tmp" "$final"; then
+            rm -f "$tmp"
+            continue
+        fi
+        rm -f "$tmp"
+        fail "could not keep the raw input $f"
+    done
+    KP_FILE="$SNAP/$(basename "$KP_FILE")"
+    XRAY_FILE="$SNAP/$(basename "$XRAY_FILE")"
+    SFI_FILE="$SNAP/$(basename "$SFI_FILE")"
+}
+keep_raw
+
 # ── Parse SFI (from solar-download: summary/10cm-flux.json) ─────────────────
 # NOAA SWPC switched this endpoint to array-of-objects (~Apr 2026), the same migration
 # already handled in solar-history-load.sh:
