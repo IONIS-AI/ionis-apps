@@ -44,6 +44,7 @@ import (
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/bands"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/rawsave"
 )
 
 var Version = "dev"
@@ -280,7 +281,7 @@ func spotInput(rows []spot) proto.Input {
 	}
 }
 
-func run(ctx context.Context, chHost, stateDir string, dryRun bool) error {
+func run(ctx context.Context, chHost, stateDir, rawDir string, dryRun bool) error {
 	if !dryRun && chHost == "" {
 		return fmt.Errorf("empty -ch-host (set IONIS_CH_HOST in /etc/ionis-apps/paths.conf for systemd)")
 	}
@@ -302,6 +303,15 @@ func run(ctx context.Context, chHost, stateDir string, dryRun bool) error {
 		return fmt.Errorf("spot download failed: %w", err)
 	}
 	log.Printf("  Received %d bytes", len(data))
+	// Keep the response exactly as received before parsing it: raw is how pota.spots is checked and
+	// rebuilt. Nothing is inserted without its raw file.
+	if !dryRun {
+		path, err := rawsave.Save(rawDir, "spots", data, time.Now())
+		if err != nil {
+			return fmt.Errorf("keeping the raw response failed, so nothing was inserted: %w", err)
+		}
+		log.Printf("  Raw response kept in %s", path)
+	}
 	rows, skipped, err := parseSpots(data)
 	if err != nil {
 		return fmt.Errorf("spot parse failed: %w", err)
@@ -354,6 +364,7 @@ func main() {
 	chHost := flag.String("ch-host", "192.168.1.90:9000", "ClickHouse native protocol address")
 	dryRun := flag.Bool("dry-run", false, "Fetch and summarize spots without inserting")
 	stateDir := flag.String("state-dir", "", "Directory that holds POTA's Retry-After wait between runs (default $IONIS_STATE_DIR)")
+	rawFlag := flag.String("raw-dir", "", "Directory that keeps every response as received (default $IONIS_POTA_DATA_DIR/spots)")
 	flag.Parse()
 
 	log.Println("=========================================================")
@@ -364,9 +375,17 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	rawDir := *rawFlag
+	if rawDir == "" {
+		base, err := common.ResolvePath("", "IONIS_POTA_DATA_DIR", "raw-dir", "POTA raw data directory")
+		if err != nil {
+			log.Fatal(err)
+		}
+		rawDir = filepath.Join(base, "spots")
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, *chHost, dir, *dryRun); err != nil {
+	if err := run(ctx, *chHost, dir, rawDir, *dryRun); err != nil {
 		log.Fatal(err)
 	}
 }

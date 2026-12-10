@@ -62,9 +62,9 @@ WSPR (Weak Signal Propagation Reporter) data processing applications:
 - wspr-download:       Parallel archive downloader from wsprnet.org (LEGACY)
 - wspr-live-download: Fetch spots from wspr.live/wsprdaemon to dated .jsonl.gz files
 - wspr-live-ingest:   Load those files into wspr.bronze with ingest_log watermark
-- wspr-backfill:      One-shot recovery tool (fused fetch+insert; superseded by the pair)
 
-wspr-backfill is the PRIMARY WSPR ingest path as of 4.0.4. wsprnet's monthly CSV
+wspr-live-download and wspr-live-ingest are the PRIMARY WSPR ingest path (wspr-backfill,
+which fetched and inserted in one step with no file kept, was removed). wsprnet's monthly CSV
 export has dropped most spots in the first ~10 minutes of every hour since
 2023-10-16, and stopped publishing entirely on 2026-05-25. wspr-download is
 retained for the day the archives return, but the export defect is a separate,
@@ -247,7 +247,6 @@ fi
 %{_bindir}/wspr-turbo
 %{_bindir}/wspr-parquet-native
 %{_bindir}/wspr-download
-%{_bindir}/wspr-backfill
 %{_bindir}/wspr-live-download
 %{_bindir}/wspr-live-ingest
 %{_unitdir}/wspr-download.service
