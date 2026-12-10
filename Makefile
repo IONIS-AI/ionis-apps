@@ -50,7 +50,7 @@ DISTDIR      := dist
 # =============================================================================
 # Note: Legacy tools (wspr-ingest, wspr-ingest-cpu, wspr-ingest-fast) removed
 #       due to clickhouse-go/v2 API incompatibility. Replaced by faster tools.
-WSPR_CMDS    := wspr-shredder wspr-turbo wspr-parquet-native wspr-download wspr-backfill wspr-live-download wspr-live-ingest
+WSPR_CMDS    := wspr-shredder wspr-turbo wspr-parquet-native wspr-download wspr-live-download wspr-live-ingest
 SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-archive-ingest \
                 solar-kp-download solar-kp-ingest \
                 solar-sfi-download solar-sfi-ingest \

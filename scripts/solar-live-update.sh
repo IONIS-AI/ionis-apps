@@ -72,6 +72,28 @@ fail() {
     exit 1
 }
 
+# ── Keep the inputs as received ──────────────────────────────────────────────
+# solar-download overwrites these three files on every run, so without a copy nothing would record
+# what a live_conditions row was computed from. Each run's inputs are kept gzip'd, unmodified, in
+# live-history/YYYY/MM/DD/HHMMSS-<file>.json.gz (UTC). Written to a temporary name and renamed when
+# complete, so a stopped run leaves nothing half-written. If they can't be kept, no row is written.
+keep_raw() {
+    local now dir f tmp
+    now=$(date -u '+%Y/%m/%d %H%M%S')
+    dir="$SOLAR_DATA_DIR/live-history/${now% *}"
+    mkdir -p "$dir" || fail "could not create $dir for the raw inputs"
+    for f in "$KP_FILE" "$XRAY_FILE" "$SFI_FILE"; do
+        [ -s "$f" ] || continue   # a missing input fails the parse below, by name
+        tmp=$(mktemp "$dir/.partial-XXXXXX") || fail "could not keep the raw input $f"
+        if gzip -c "$f" > "$tmp" && chmod 664 "$tmp" && mv -f "$tmp" "$dir/${now#* }-$(basename "$f")"'.gz'; then
+            continue
+        fi
+        rm -f "$tmp"
+        fail "could not keep the raw input $f"
+    done
+}
+keep_raw
+
 # ── Parse SFI (from solar-download: summary/10cm-flux.json) ─────────────────
 # NOAA SWPC switched this endpoint to array-of-objects (~Apr 2026), the same migration
 # already handled in solar-history-load.sh:

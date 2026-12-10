@@ -45,12 +45,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/rawsave"
 )
 
 var Version = "dev"
@@ -324,6 +328,7 @@ func main() {
 	chHost := flag.String("ch-host", "192.168.1.90:9000", "ClickHouse native protocol address")
 	dryRun := flag.Bool("dry-run", false, "Download and parse only, skip insert")
 	httpTimeout := flag.Int("timeout", 60, "HTTP timeout in seconds")
+	rawFlag := flag.String("raw-dir", "", "Directory that keeps every response as received (default $IONIS_SOLAR_DATA_DIR/dscovr-rtsw)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "dscovr-ingest v%s — DSCOVR L1 Solar Wind Ingester\n\n", Version)
@@ -343,6 +348,15 @@ func main() {
 	log.Println("=========================================================")
 	log.Printf("dscovr-ingest v%s — DSCOVR L1 Solar Wind Ingester", Version)
 	log.Println("=========================================================")
+
+	rawDir := *rawFlag
+	if rawDir == "" && !*dryRun {
+		base, err := common.ResolvePath("", "IONIS_SOLAR_DATA_DIR", "raw-dir", "solar raw data directory")
+		if err != nil {
+			log.Fatal(err)
+		}
+		rawDir = filepath.Join(base, "dscovr-rtsw")
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -373,6 +387,22 @@ func main() {
 		log.Fatalf("Plasma download failed: %v", err)
 	}
 	log.Printf("  Received %d bytes", len(plasmaData))
+
+	// Keep both responses exactly as received before parsing them. The endpoint holds only ~24 hours,
+	// so these files are the only lasting record of what was loaded. Nothing is inserted without them.
+	if !*dryRun {
+		now := time.Now()
+		for _, r := range []struct {
+			name string
+			body []byte
+		}{{"mag", magData}, {"plasma", plasmaData}} {
+			path, err := rawsave.Save(rawDir, r.name, r.body, now)
+			if err != nil {
+				log.Fatalf("Keeping the raw %s response failed, so nothing was inserted: %v", r.name, err)
+			}
+			log.Printf("  Raw %s kept in %s", r.name, path)
+		}
+	}
 
 	// Parse into merged map
 	records := make(map[time.Time]*DscovrRecord)

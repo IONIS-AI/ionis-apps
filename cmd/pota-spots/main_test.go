@@ -229,7 +229,7 @@ func TestRetryAfterStopsLaterRuns(t *testing.T) {
 	if _, waiting := waitingUntil(dir, now.Add(11*time.Minute)); waiting {
 		t.Error("a run eleven minutes later must call POTA again")
 	}
-	if err := run(context.Background(), "", dir, true); err != nil {
+	if err := run(context.Background(), "", dir, "", true); err != nil {
 		t.Fatalf("a waiting run must exit cleanly without a request: %v", err)
 	}
 	if requests.Load() != 1 {
