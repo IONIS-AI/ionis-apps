@@ -58,3 +58,26 @@ func TestSaveRefusesAPathInTheName(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveNeverReplacesAnEarlierResponse(t *testing.T) {
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 10, 22, 45, 7, 0, time.UTC)
+	a, err := Save(dir, "spots", []byte("first"), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := Save(dir, "spots", []byte("second"), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == b || filepath.Base(b) != "224507-spots-2.gz" {
+		t.Fatalf("second save went to %s (first %s)", b, a)
+	}
+	f, _ := os.Open(a)
+	defer f.Close()
+	zr, _ := gzip.NewReader(f)
+	got, _ := io.ReadAll(zr)
+	if string(got) != "first" {
+		t.Fatalf("first response replaced: %q", got)
+	}
+}

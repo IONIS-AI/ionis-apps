@@ -3,7 +3,8 @@
 // Raw is how we recover: a table loaded from an API response that was never kept can't be checked
 // or rebuilt. Each response is written gzip'd to <dir>/YYYY/MM/DD/HHMMSS-<name>.gz (UTC). The write
 // goes to a temporary file in the same directory, is synced, and only then renamed into place, so a
-// stopped run never leaves a half-written file where a raw file belongs.
+// stopped run never leaves a half-written file where a raw file belongs. It is published with a hard
+// link, which never replaces a file already there: two polls in the same second get -2, -3 and so on.
 package rawsave
 
 import (
@@ -27,7 +28,6 @@ func Save(dir, name string, body []byte, now time.Time) (string, error) {
 	if err := os.MkdirAll(day, 0o2775); err != nil {
 		return "", fmt.Errorf("rawsave: %w", err)
 	}
-	final := filepath.Join(day, now.Format("150405")+"-"+name+".gz")
 	tmp, err := os.CreateTemp(day, ".partial-*")
 	if err != nil {
 		return "", fmt.Errorf("rawsave: %w", err)
@@ -55,10 +55,21 @@ func Save(dir, name string, body []byte, now time.Time) (string, error) {
 	if err := tmp.Close(); err != nil {
 		return "", fmt.Errorf("rawsave: %w", err)
 	}
-	if err := os.Rename(tmp.Name(), final); err != nil {
-		os.Remove(tmp.Name())
-		return "", fmt.Errorf("rawsave: %w", err)
+	defer os.Remove(tmp.Name())
+	base := now.Format("150405") + "-" + name
+	for i := 1; i <= 100; i++ {
+		final := filepath.Join(day, base+".gz")
+		if i > 1 {
+			final = filepath.Join(day, fmt.Sprintf("%s-%d.gz", base, i))
+		}
+		err := os.Link(tmp.Name(), final)
+		if err == nil {
+			done = true
+			return final, nil
+		}
+		if !os.IsExist(err) {
+			return "", fmt.Errorf("rawsave: %w", err)
+		}
 	}
-	done = true
-	return final, nil
+	return "", fmt.Errorf("rawsave: no free name for %s in %s", base, day)
 }
