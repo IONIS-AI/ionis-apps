@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.10.0
+Version:        4.11.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -370,6 +370,15 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Thu Dec 10 2026 Bob <bob@ipa.home.arpa> - 4.11.0-1
+- Raw layer (data pipeline package A): every polled feed keeps its responses as received, before
+  anything is inserted. pota-spots keeps them in $IONIS_POTA_DATA_DIR/spots (a new paths.conf entry),
+  dscovr-ingest in $IONIS_SOLAR_DATA_DIR/dscovr-rtsw, and solar-live-update keeps the inputs of each
+  live_conditions row in live-history/. If the raw copy can't be written, nothing is inserted.
+- Remove wspr-backfill, which fetched and inserted in one step with no file kept; wspr-live-download
+  and wspr-live-ingest do the same work and keep the files.
+- New installs: set IONIS_POTA_DATA_DIR; an upgrade keeps the existing paths.conf (noreplace).
+
 * Wed Dec 02 2026 Bob <bob@ipa.home.arpa> - 4.10.0-1
 - Add pota-spots and the ionis-apps-pota package: polls the Parks on the Air activator
   spot feed every two minutes into ClickHouse pota.spots (schema: ionis-core
