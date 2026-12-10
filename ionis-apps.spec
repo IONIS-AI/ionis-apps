@@ -699,7 +699,7 @@ fi
   way to ask how old it was. Adds sfi_observed_at / kp_observed_at (NOAA's own time_tags)
   and updated_at. The table is DROP+CREATEd, since the three-column version is still
   resident wherever ClickHouse has not restarted.
-* Tue Sep 09 2026 Greg Beam <ki7mt@yahoo.com> - 4.0.5-1
+* Wed Sep 09 2026 Greg Beam <ki7mt@yahoo.com> - 4.0.5-1
 - contest-download: discover published years per site; the hardcoded YearMax and the
   hand-kept ARRL instance-ID map are gone. 156 published year-sets discovered against
   122 held -- roughly 115M QSOs that were unreachable by configuration.
