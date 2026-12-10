@@ -371,6 +371,21 @@ func main() {
 
 	timeout := time.Duration(*httpTimeout) * time.Second
 
+	// Keep each response exactly as received, as soon as it arrives, before anything parses it. The
+	// endpoint holds only ~24 hours, so these files are the only lasting record of what was loaded:
+	// one that arrived is kept even if the other request then fails. Nothing is inserted without both.
+	now := time.Now()
+	keep := func(name string, body []byte) {
+		if *dryRun {
+			return
+		}
+		path, err := rawsave.Save(rawDir, name, body, now)
+		if err != nil {
+			log.Fatalf("Keeping the raw %s response failed, so nothing was inserted: %v", name, err)
+		}
+		log.Printf("  Raw %s kept in %s", name, path)
+	}
+
 	// Download both JSON files
 	log.Printf("Downloading magnetometer data...")
 	log.Printf("  URL: %s", magURL)
@@ -379,6 +394,7 @@ func main() {
 		log.Fatalf("Magnetometer download failed: %v", err)
 	}
 	log.Printf("  Received %d bytes", len(magData))
+	keep("mag", magData)
 
 	log.Printf("Downloading plasma data...")
 	log.Printf("  URL: %s", plasmaURL)
@@ -387,22 +403,7 @@ func main() {
 		log.Fatalf("Plasma download failed: %v", err)
 	}
 	log.Printf("  Received %d bytes", len(plasmaData))
-
-	// Keep both responses exactly as received before parsing them. The endpoint holds only ~24 hours,
-	// so these files are the only lasting record of what was loaded. Nothing is inserted without them.
-	if !*dryRun {
-		now := time.Now()
-		for _, r := range []struct {
-			name string
-			body []byte
-		}{{"mag", magData}, {"plasma", plasmaData}} {
-			path, err := rawsave.Save(rawDir, r.name, r.body, now)
-			if err != nil {
-				log.Fatalf("Keeping the raw %s response failed, so nothing was inserted: %v", r.name, err)
-			}
-			log.Printf("  Raw %s kept in %s", r.name, path)
-		}
-	}
+	keep("plasma", plasmaData)
 
 	// Parse into merged map
 	records := make(map[time.Time]*DscovrRecord)

@@ -376,7 +376,7 @@ func main() {
 		log.Fatal(err)
 	}
 	rawDir := *rawFlag
-	if rawDir == "" {
+	if rawDir == "" && !*dryRun {
 		base, err := common.ResolvePath("", "IONIS_POTA_DATA_DIR", "raw-dir", "POTA raw data directory")
 		if err != nil {
 			log.Fatal(err)

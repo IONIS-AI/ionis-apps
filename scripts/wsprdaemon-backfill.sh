@@ -49,19 +49,6 @@ ch() {  # ch <sql> [curl args...]: ClickHouse on this machine
   curl -sS --fail-with-body --max-time 600 --data-binary "$sql" "$@" "$CH/"
 }
 
-ch "CREATE TABLE IF NOT EXISTS wspr.wsprdaemon_raw (
-  time DateTime, band Int16, rx_sign LowCardinality(String), rx_lat Float32, rx_lon Float32,
-  rx_loc LowCardinality(String), tx_sign LowCardinality(String), tx_lat Float32, tx_lon Float32,
-  tx_loc LowCardinality(String), distance Int32, azimuth Int16, rx_azimuth Int16, frequency UInt64,
-  power Int8, snr Int8, drift Int8, version LowCardinality(Nullable(String)), code Int8,
-  frequency_mhz Float64, rx_id LowCardinality(String), v_lat Float32, v_lon Float32, c2_noise Float32,
-  sync_quality UInt16, dt Float32, decode_cycles UInt32, jitter Int16, rms_noise Float32,
-  blocksize UInt16, metric Int32, osd_decode UInt8, nhardmin UInt16, ipass UInt8, proxy_upload UInt8,
-  ov_count UInt32, rx_status LowCardinality(String), band_m Int16, id UInt64, ingested_at DateTime,
-  fetched_day Date DEFAULT toDate(time),
-  source LowCardinality(String) DEFAULT 'wsprdaemon'
-) ENGINE = MergeTree PARTITION BY toYYYYMM(time) ORDER BY (time, rx_sign, tx_sign)
-COMMENT 'WSPR spots at minutes 0-9, 2023-10..2025-05, from WsprDaemon receiver uploads (scripts/wsprdaemon-backfill.sh in ionis-apps). Spot and noise data from WsprDaemon (https://wsprdaemon.org), CC BY 4.0. Raw: which of these bronze lacks is in wspr.backfill_wsprdaemon.'"
 
 mkdir -p "$ARCHIVE" "$ARCHIVE/.partial"
 exec 9>"$ARCHIVE/.lock"
@@ -94,9 +81,13 @@ fetch_day() {  # fetch_day <day> <final>: one request (two at most, across the s
       status=$(curl -sS --max-time 600 -A "$UA" -D "$out.headers" -o "$out.part" -w '%{http_code}' \
         "$server/?query=$url" || echo 000)
       if [ "$status" = 200 ]; then
-        clickhouse-local -q "SELECT count() FROM file('$out.part', Parquet)" >/dev/null 2>&1 || {
+        # Decode every column, not only the footer's row count, before the file may enter the archive.
+        clickhouse-local --input-format Parquet -q "SELECT * FROM table FORMAT Null" < "$out.part" >/dev/null 2>&1 || {
           echo "  $day: $server sent a file that is not readable Parquet" >&2; break; }
-        mv -f "$out.part" "$final"; rm -f "$out.headers"; return 0
+        if ! mv "$out.part" "$final"; then
+          echo "wsprdaemon-backfill: could not move $day into $ARCHIVE" >&2; return 1
+        fi
+        rm -f "$out.headers"; return 0
       fi
       retry=$(tr -d '\r' < "$out.headers" 2>/dev/null | awk -F': *' 'tolower($1)=="retry-after"{print $2}' | tail -1)
       if [[ ($status = 429 || $status = 503) && $retry =~ ^[0-9]+$ ]]; then
@@ -137,6 +128,19 @@ download() {
 
 load() {
   local day=$FIRST loaded=0 skipped=0 missing=0 rows_total=0 file have rows got
+  ch "CREATE TABLE IF NOT EXISTS wspr.wsprdaemon_raw (
+    time DateTime, band Int16, rx_sign LowCardinality(String), rx_lat Float32, rx_lon Float32,
+    rx_loc LowCardinality(String), tx_sign LowCardinality(String), tx_lat Float32, tx_lon Float32,
+    tx_loc LowCardinality(String), distance Int32, azimuth Int16, rx_azimuth Int16, frequency UInt64,
+    power Int8, snr Int8, drift Int8, version LowCardinality(Nullable(String)), code Int8,
+    frequency_mhz Float64, rx_id LowCardinality(String), v_lat Float32, v_lon Float32, c2_noise Float32,
+    sync_quality UInt16, dt Float32, decode_cycles UInt32, jitter Int16, rms_noise Float32,
+    blocksize UInt16, metric Int32, osd_decode UInt8, nhardmin UInt16, ipass UInt8, proxy_upload UInt8,
+    ov_count UInt32, rx_status LowCardinality(String), band_m Int16, id UInt64, ingested_at DateTime,
+    fetched_day Date DEFAULT toDate(time),
+    source LowCardinality(String) DEFAULT 'wsprdaemon'
+  ) ENGINE = MergeTree PARTITION BY toYYYYMM(time) ORDER BY (time, rx_sign, tx_sign)
+  COMMENT 'WSPR spots at minutes 0-9, 2023-10..2025-05, from WsprDaemon receiver uploads (scripts/wsprdaemon-backfill.sh in ionis-apps). Spot and noise data from WsprDaemon (https://wsprdaemon.org), CC BY 4.0. Raw: which of these bronze lacks is in wspr.backfill_wsprdaemon.'"
   while [[ $day < $END ]]; do
     file=$ARCHIVE/$day.parquet
     if [ ! -s "$file" ]; then
@@ -146,7 +150,7 @@ load() {
     if (( have > 0 )); then
       skipped=$((skipped + 1)); day=$(date -u -d "$day + 1 day" +%F); continue
     fi
-    rows=$(clickhouse-local -q "SELECT count() FROM file('$file', Parquet)" 2>/dev/null) || {
+    rows=$(clickhouse-local --input-format Parquet -q "SELECT count() FROM table" < "$file" 2>/dev/null) || {
       echo "wsprdaemon-backfill: $file is not readable Parquet; stopping (the raw file is left for inspection)" >&2; exit 1; }
     load_day "$file" || { echo "wsprdaemon-backfill: loading $day failed; stopping" >&2; exit 1; }
     got=$(ch "SELECT count() FROM wspr.wsprdaemon_raw WHERE fetched_day = '$day'")
