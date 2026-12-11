@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.11.0
+Version:        4.12.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -370,6 +370,17 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.12.0-1
+- rbn-ingest rewritten for IONIS Data Spec 2.0.0's rbn.bronze (frequency in Hz, speed Int16): the
+  tenth of a kHz is kept, negative speeds are kept as sent, and band comes from the exact frequency.
+  Each file is counted first and refused if the table already holds its time range without a log
+  record; rows are inserted in bounded blocks; every row read is loaded or rejected for a counted
+  reason, recorded in the load log (rows_read, rejects). It refuses the old table layout: an
+  existing table moves by a reload (requires ionis-core 4.7.0).
+- One WSPR row converter for the archive and wspr.live: Hz, signed code, full version, the archive's
+  backslash escape and exponent frequencies.
+- wspr-download never replaces an archive file with a smaller copy.
+
 * Thu Dec 10 2026 KI7MT <ki7mt@yahoo.com> - 4.11.0-1
 - Raw layer (data pipeline package A): every polled feed keeps its responses as received, before
   anything is inserted. pota-spots keeps them in $IONIS_POTA_DATA_DIR/spots (a new paths.conf entry),
