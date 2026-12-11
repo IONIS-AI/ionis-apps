@@ -35,6 +35,7 @@ func TestRejects(t *testing.T) {
 		"K3FEF,K,NA,1808.5,160m,K2YAZ,K,NA,CQ,6,bad,20,CW":                    "timestamp invalid",
 		"K3FEF,K,NA,1808.5,160m,K2YAZ,K,NA,CQ,6,1969-12-31 23:59:59,20,CW":    "timestamp out of range",
 		"K3FEF,K,NA,1808.5,160m,K2YAZ,K,NA,CQ,6,2106-02-07 06:28:16,20,CW":    "timestamp out of range",
+		"K3FEF,K,NA,1808.5,160m,K2YAZ,K,NA,CQ,6,2026-12-01 00:00:01.5,20,CW":  "timestamp out of range",
 		"K3FEF,K,NA,1808.5,160m,K2YAZ,K,NA,CQ,6,2026-12-01 00:00:01,20":       "not 11 or 13 columns",
 	} {
 		if _, reason := conv(line); reason != want {

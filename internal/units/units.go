@@ -5,15 +5,20 @@ package units
 import (
 	"math"
 	"math/big"
+	"regexp"
 	"strings"
 	"time"
 )
 
-// DateTimeFits reports whether t can be stored in a ClickHouse DateTime (Unix seconds 0 to 2^32-1).
-// Outside that range the native encoder wraps it to a different date.
+// decimal is plain decimal text with an optional exponent: 7032.9, .5, 8.1e-05, 7.0329e+3.
+var decimal = regexp.MustCompile(`^([0-9]+\.?[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?$`)
+
+// DateTimeFits reports whether t can be stored in a ClickHouse DateTime exactly: Unix seconds 0 to
+// 2^32-1, whole seconds. Outside that range the native encoder wraps it to another date; a fraction of
+// a second it drops.
 func DateTimeFits(t time.Time) bool {
 	u := t.Unix()
-	return u >= 0 && u <= math.MaxUint32
+	return u >= 0 && u <= math.MaxUint32 && t.Nanosecond() == 0
 }
 
 // Scaled returns v multiplied by 10^places as an integer: Scaled("7032.9", 3) is 7032900 (kHz text to
@@ -27,7 +32,7 @@ func Scaled(v string, places int, name string) (uint64, string) {
 		return 0, name + " empty"
 	}
 	// Decimal or exponent notation (WSPRnet once sent 8.1e-05 MHz: 81 Hz), parsed exactly as a fraction.
-	if strings.ContainsAny(v, "+/") || strings.Count(strings.ToLower(v), "e") > 1 {
+	if !decimal.MatchString(v) {
 		return 0, name + " invalid"
 	}
 	r, ok := new(big.Rat).SetString(v)

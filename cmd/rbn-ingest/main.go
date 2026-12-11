@@ -62,19 +62,11 @@ var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 const BatchRows = 500_000
 
 // scan reads one day's file and passes each converted row to emit (nil: count only). It returns the
-// reconciliation record and the time range of the rows it would load. It touches no database.
-func scan(ctx context.Context, zipPath, relPath string, emit func(rbn.Row) error) (load watermark.Load, lo, hi time.Time, err error) {
-	fi, err := os.Stat(zipPath)
-	if err != nil {
-		return load, lo, hi, err
-	}
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return load, lo, hi, err
-	}
-	defer zr.Close()
+// reconciliation record and the time range of the rows it would load. It touches no database. Both
+// passes over a file use the same open zip, so a file replaced meanwhile cannot slip in.
+func scan(ctx context.Context, zr *zip.Reader, size int64, zipPath, relPath string, emit func(rbn.Row) error) (load watermark.Load, lo, hi time.Time, err error) {
 	day := strings.TrimSuffix(filepath.Base(zipPath), ".zip")
-	load = watermark.Load{FilePath: relPath, FileSize: uint64(fi.Size()), Rejects: map[string]uint64{}}
+	load = watermark.Load{FilePath: relPath, FileSize: uint64(size), Rejects: map[string]uint64{}}
 
 	var own []*zip.File
 	for _, m := range zr.File {
@@ -194,7 +186,20 @@ func count(ctx context.Context, conn *ch.Client, query string) (uint64, error) {
 // until they are removed: loud, never a silent second copy.
 func loadFile(ctx context.Context, conn *ch.Client, zipPath, relPath, table, logTable string) (watermark.Load, error) {
 	start := time.Now()
-	load, lo, hi, err := scan(ctx, zipPath, relPath, nil)
+	f, err := os.Open(zipPath)
+	if err != nil {
+		return watermark.Load{FilePath: relPath}, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return watermark.Load{FilePath: relPath}, err
+	}
+	zr, err := zip.NewReader(f, fi.Size())
+	if err != nil {
+		return watermark.Load{FilePath: relPath}, err
+	}
+	load, lo, hi, err := scan(ctx, zr, fi.Size(), zipPath, relPath, nil)
 	if err != nil {
 		return load, err
 	}
@@ -219,7 +224,7 @@ func loadFile(ctx context.Context, conn *ch.Client, zipPath, relPath, table, log
 			batch = batch[:0]
 			return nil
 		}
-		again, _, _, err := scan(ctx, zipPath, relPath, func(r rbn.Row) error {
+		again, _, _, err := scan(ctx, zr, fi.Size(), zipPath, relPath, func(r rbn.Row) error {
 			batch = append(batch, r)
 			if len(batch) >= BatchRows {
 				return flush()
@@ -380,6 +385,13 @@ func main() {
 			defer wg.Done()
 			for fp := range jobs {
 				rel := relPathFrom(*src, fp)
+				if c.IsClosed() && ctx.Err() == nil {
+					// ch-go closes a client on a transport error; reconnect rather than fail every later file.
+					if nc, err := ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4}); err == nil {
+						c = nc
+						defer c.Close()
+					}
+				}
 				l, err := loadFile(ctx, c, fp, rel, tableFQN, logFQN)
 				if err != nil {
 					log.Printf("[%s] FAILED: %v", rel, err)
