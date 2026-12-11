@@ -216,7 +216,7 @@ func TestRetryAfterRestsTheServer(t *testing.T) {
 		t.Fatalf("rest until %v, want at least %v", f.servers[0].restUntil, want)
 	}
 	for i := 0; i < 3; i++ {
-		if _, err := f.fetchDay(context.Background(), "spots", "2024-01-0"+string(rune('2'+i)), filepath.Join(dir, string(rune('b'+i))+".parquet")); err != nil {
+		if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(dir, string(rune('b'+i))+".parquet")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -493,8 +493,8 @@ func TestPlanReportsDamagedFiles(t *testing.T) {
 		"cut":               {fixture(t)[:500], &good},
 		"wrong layout":      {fixtureFor(t, "noise"), &good},
 		"no fetch record":   {fixture(t), nil},
-		"record's rows":     {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 24}},
-		"record of another": {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-02", Rows: 25}},
+		"record's rows":     {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 24, Bytes: n}},
+		"record of another": {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-02", Rows: 25, Bytes: n}},
 	} {
 		dest := t.TempDir()
 		os.MkdirAll(filepath.Join(dest, "spots"), 0o755)
@@ -555,10 +555,49 @@ func TestPaceSavedCoversConnect(t *testing.T) {
 	f = &fetcher{client: srv.Client(), pace: 15 * time.Second, now: func() time.Time { return now }, sleep: sleepCtx}
 	f.servers = []*server{{base: srv.URL}}
 	f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "2024-01-01.parquet"))
-	if got := <-saw; !got.Equal(now.Add(connectBound)) {
-		t.Fatalf("saved before sending: %v, want %v", got, now.Add(connectBound))
+	if got := <-saw; !got.Equal(now.Add(stateSlack + connectBound)) {
+		t.Fatalf("saved before sending: %v, want %v", got, now.Add(stateSlack+connectBound))
 	}
 	if !f.lastStart.Equal(now) {
 		t.Fatalf("after: %v, want %v", f.lastStart, now)
+	}
+}
+
+// A file that appears at the day's path while it is being fetched is never replaced, nor its record.
+func TestNeverReplacesAnArchivedDay(t *testing.T) {
+	body := fixture(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer srv.Close()
+	f, _ := newFetcher(t, srv.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	os.WriteFile(final, []byte("theirs"), 0o644)
+	os.WriteFile(final+".fetch.json", []byte("their record"), 0o644)
+	if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final); err == nil {
+		t.Fatal("fetched over a file already there")
+	}
+	if b, _ := os.ReadFile(final); string(b) != "theirs" {
+		t.Fatal("the file was replaced")
+	}
+	if b, _ := os.ReadFile(final + ".fetch.json"); string(b) != "their record" {
+		t.Fatal("the record was replaced")
+	}
+	if m, _ := filepath.Glob(filepath.Join(filepath.Dir(final), ".*.part")); len(m) != 0 {
+		t.Fatalf("left %v", m)
+	}
+}
+
+// Rows timed outside the day asked for are a bad answer: not kept, and the next server is asked.
+func TestRowsOutsideTheDayRefused(t *testing.T) {
+	body := fixture(t) // timed 2024-01-01
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer srv.Close()
+	f, _ := newFetcher(t, srv.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-02.parquet")
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-02", final)
+	if err == nil || !strings.Contains(err.Error(), "timed on 2024-01-01") {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(final); err == nil {
+		t.Fatal("kept")
 	}
 }
