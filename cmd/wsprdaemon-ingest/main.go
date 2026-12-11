@@ -37,9 +37,11 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
+	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
@@ -74,6 +76,11 @@ var (
 )
 
 var dayName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet$`)
+
+// safePath is what a file's relative path may hold. It travels as an HTTP query parameter, which
+// ClickHouse reads as escaped text, so a backslash, tab or newline would arrive changed and the
+// rows would carry a different path from the one counted and recorded. Refused, not escaped.
+var safePath = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 
 // kind is which WsprDaemon table a file holds, by its folder.
 func kind(rel string) (string, []col) {
@@ -153,6 +160,9 @@ func httpInsert(ctx context.Context, endpoint *url.URL, query, rel, day, path st
 	q.Set("param_fp", rel)
 	q.Set("param_day", day)
 	q.Set("send_progress_in_http_headers", "0")
+	// A null in a column the table can't hold NULL in must fail the file, not become a default,
+	// whatever the server profile says.
+	q.Set("input_format_null_as_default", "0")
 	u := *endpoint
 	u.Path = "/"
 	u.RawQuery = q.Encode()
@@ -161,7 +171,12 @@ func httpInsert(ctx context.Context, endpoint *url.URL, query, rel, day, path st
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := (&http.Client{Timeout: 30 * time.Minute}).Do(req)
+	client := &http.Client{Timeout: 30 * time.Minute,
+		// Loopback only, so never follow a redirect somewhere else.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("ClickHouse answered with a redirect; refused")
+		}}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -217,6 +232,16 @@ func main() {
 	}
 	fmt.Printf("wsprdaemon-ingest v%s\n  %s -> %s, %s\n", Version, root, *spotsTable, *noiseTable)
 	ctx := context.Background()
+	// One run at a time over these files, from reading the load log to the last record: two runs
+	// could both find a file unloaded and both insert it.
+	lock, err := os.OpenFile(filepath.Join(root, ".wsprdaemon-ingest.lock"), os.O_CREATE|os.O_RDWR, 0o664)
+	if err != nil {
+		fail("lock: %v", err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		fail("another wsprdaemon-ingest is running over %s (%v) -- nothing loaded", root, err)
+	}
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
 	if err != nil {
 		fail("load log: %v", err)
@@ -228,6 +253,12 @@ func main() {
 	defer conn.Close()
 
 	tables := map[string]string{"spots": *spotsTable, "noise": *noiseTable}
+	// The load log must hold reconciliation, or the first file would be inserted and then refused
+	// a record, leaving its rows without one.
+	ldb, ltab, _ := chparam.SplitTable(*logTable)
+	if err := chparam.RequireColumns(ctx, conn, ldb, ltab, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)"}); err != nil {
+		fail("%v", err)
+	}
 	for _, t := range []string{*spotsTable, *noiseTable} {
 		db, tab, _ := chparam.SplitTable(t)
 		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"wd_ingested_at": "DateTime", "file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
@@ -284,6 +315,11 @@ func main() {
 		k, cols := kind(rel)
 		table := tables[k]
 		start := time.Now()
+		if !safePath.MatchString(rel) {
+			fmt.Fprintf(os.Stderr, "  FAIL %s: the path may hold only letters, digits, . _ / -\n", rel)
+			failed++
+			continue
+		}
 		m := dayName.FindStringSubmatch(filepath.Base(rel))
 		if m == nil {
 			fmt.Fprintf(os.Stderr, "  FAIL %s: the name is not YYYY-MM-DD.parquet\n", rel)
@@ -314,9 +350,13 @@ func main() {
 			failed++
 			continue
 		}
+		// The file's rows, looked for within its day: time is the sort key, so this reads only that
+		// day, not the whole table. A row outside its file's day is not found here, and then the
+		// counts after the insert don't match and the file is not recorded.
+		const inFile = "time >= toDateTime({d:Date}) AND time < toDateTime({d:Date} + 1) AND file_path = {p:String}"
 		// A file not in the load log must not already be in the table: that is a load whose
 		// record was lost, and loading it again would hold its rows twice.
-		have, err := chparam.Count(ctx, conn, table, "file_path = {p:String}", chparam.String("p", rel))
+		have, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel), proto.Parameter{Key: "d", Value: "'" + day + "'"})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for it: %v\n", rel, table, err)
 			unchecked++
@@ -332,7 +372,7 @@ func main() {
 			// Some of its rows may be in: the next run refuses the file until it is reloaded.
 			fail("  FAIL %s: insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
-		after, err := chparam.Count(ctx, conn, table, "file_path = {p:String}", chparam.String("p", rel))
+		after, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel), proto.Parameter{Key: "d", Value: "'" + day + "'"})
 		if err != nil {
 			fail("  FAIL %s: counting its rows after the insert: %v -- stopped; nothing recorded for it", rel, err)
 		}

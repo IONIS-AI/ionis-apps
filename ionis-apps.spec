@@ -26,7 +26,7 @@ BuildRequires:  git
 BuildRequires:  make
 
 # Runtime requirements
-Requires:       ionis-core >= 3.0.0
+Requires:       ionis-core >= 4.10.0
 Requires:       %{name}-wspr = %{version}-%{release}
 Requires:       %{name}-solar = %{version}-%{release}
 Requires:       %{name}-contest = %{version}-%{release}
