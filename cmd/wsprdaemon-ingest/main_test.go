@@ -24,6 +24,19 @@ func TestCheckColumns(t *testing.T) {
 	}
 }
 
+func TestSafePath(t *testing.T) {
+	for _, ok := range []string{"spots-minute-0-9/2023-10-02.parquet", "noise/2026/2026-01-01.parquet"} {
+		if !safePath.MatchString(ok) {
+			t.Errorf("%q refused", ok)
+		}
+	}
+	for _, bad := range []string{"spots/a\\b.parquet", "spots/a\tb.parquet", "spots/a\nb.parquet", "spots/a b.parquet", "spots/a'b.parquet"} {
+		if safePath.MatchString(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
 func TestKind(t *testing.T) {
 	for rel, want := range map[string]string{
 		"spots-minute-0-9/2023-10-02.parquet": "spots", "spots/2026/2026-01-01.parquet": "spots",
