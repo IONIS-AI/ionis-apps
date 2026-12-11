@@ -97,7 +97,8 @@ func holds(file, table string) (whole, ok bool) {
 	switch {
 	case file == table:
 		return false, true
-	case strings.HasPrefix(file, "DateTime64(3") && table == "DateTime":
+	case strings.HasPrefix(file, "DateTime64(3") && (table == "DateTime" || strings.HasPrefix(table, "DateTime('")):
+		// A time zone on the column changes how it is shown, not the seconds it stores.
 		return true, true
 	}
 	return false, false

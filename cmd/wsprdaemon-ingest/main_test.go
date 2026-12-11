@@ -90,6 +90,8 @@ func TestHolds(t *testing.T) {
 		{"String", "LowCardinality(String)", false, true},
 		{"Nullable(String)", "LowCardinality(Nullable(String))", false, true},
 		{"DateTime64(3, 'UTC')", "DateTime", true, true},
+		{"DateTime64(3, 'UTC')", "DateTime('UTC')", true, true},
+		{"DateTime64(3, 'UTC')", "DateTime64(0)", false, false},
 		{"Float32", "Int16", false, false},
 		{"Int32", "Int16", false, false},
 		{"Float64", "Float32", false, false},
