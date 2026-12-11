@@ -259,6 +259,12 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 			}
 		}
 		rec, rest, err := f.once(ctx, s, table, day, q, final)
+		// And from when the answer ended: the most cautious reading of "15 s between requests",
+		// so a slow connect or a long download never brings the next request closer.
+		f.lastStart = f.now()
+		if perr := f.persist(); perr != nil && err == nil {
+			return FetchRecord{}, perr
+		}
 		if err == nil {
 			return rec, nil
 		}
