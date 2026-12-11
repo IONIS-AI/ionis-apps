@@ -45,12 +45,15 @@ func TestCheckTypes(t *testing.T) {
 
 // Whole seconds pass; a timestamp with milliseconds is ErrLayout.
 func TestWholeSeconds(t *testing.T) {
-	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", "time", "ingested_at"); err != nil {
+	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", 5, "time", "ingested_at"); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []string{"testdata/millis.parquet", "testdata/before1970.parquet"} {
-		if err := WholeSeconds(f, "time"); !errors.Is(err, ErrLayout) {
+		if err := WholeSeconds(f, 1, "time"); !errors.Is(err, ErrLayout) {
 			t.Fatalf("%s: err = %v", f, err)
 		}
+	}
+	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", 6, "ingested_at"); err == nil || errors.Is(err, ErrLayout) {
+		t.Fatalf("a short column: err = %v", err)
 	}
 }
