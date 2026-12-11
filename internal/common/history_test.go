@@ -63,3 +63,30 @@ func TestKeepFetch(t *testing.T) {
 		t.Errorf("left %v", m)
 	}
 }
+
+// A URL is kept without user:password; a body whose record can't be written is not left behind.
+func TestKeepFetchSafeAndWhole(t *testing.T) {
+	root := t.TempDir()
+	t0 := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
+	kept, err := KeepFetch(root, "a.txt", "https://user:secret@example.org/a.txt?type=d", nil, []byte("x"), t0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb, _ := os.ReadFile(kept[:len(kept)-len(".gz")] + ".meta.json")
+	var rec FetchRecord
+	if err := json.Unmarshal(mb, &rec); err != nil || rec.URL != "https://example.org/a.txt?type=d" {
+		t.Errorf("url %q err %v", rec.URL, err)
+	}
+
+	// Something already where the record goes: the keep fails, and its body is removed with it.
+	dir := filepath.Join(root, "history/2026/12/11")
+	if err := os.Mkdir(filepath.Join(dir, "060001-b.txt.meta.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := KeepFetch(root, "b.txt", "u", nil, []byte("y"), t0.Add(time.Second)); err == nil {
+		t.Fatal("kept a fetch whose record could not be written")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "060001-b.txt.gz")); !os.IsNotExist(err) {
+		t.Errorf("body left without its record: %v", err)
+	}
+}
