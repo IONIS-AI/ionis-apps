@@ -258,10 +258,6 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 				return FetchRecord{}, err
 			}
 		}
-		f.lastStart = f.now()
-		if err := f.persist(); err != nil {
-			return FetchRecord{}, err
-		}
 		rec, rest, err := f.once(ctx, s, table, day, q, final)
 		if err == nil {
 			return rec, nil
@@ -296,8 +292,13 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		return FetchRecord{}, failRest, err
 	}
 	req.Header.Set("User-Agent", userAgent())
+	// The pace runs from the request itself, and is on disk before it is sent, so a run killed
+	// during the request cannot let the next run send one sooner.
+	f.lastStart = f.now()
+	if err := f.persist(); err != nil {
+		return FetchRecord{}, 0, err
+	}
 	fetched := f.now().UTC()
-	f.lastStart = f.now() // the pace runs from the request itself, not from the state write before it
 	resp, err := f.client.Do(req)
 	if err != nil {
 		return FetchRecord{}, failRest, err
@@ -661,6 +662,9 @@ func main() {
 		t, err := time.Parse("2006-01-02", *fromFlag)
 		if err != nil {
 			usage("-from: %v", err)
+		}
+		if t.After(last) {
+			usage("-from %s is after the last day to fetch, %s", *fromFlag, last.Format("2006-01-02"))
 		}
 		from = t
 	}
