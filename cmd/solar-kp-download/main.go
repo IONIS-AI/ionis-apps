@@ -60,6 +60,7 @@ func main() {
 	req.Header.Set("User-Agent", userAgent)
 	// Redirects are followed by default; log the final URL so a move is visible in
 	// the journal rather than only in a diff months later.
+	fetched := time.Now()
 	resp, err := (&http.Client{Timeout: *timeout}).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fetch: %v\n", err)
@@ -108,6 +109,19 @@ func main() {
 	if err := os.Rename(tmp, out); err != nil {
 		fmt.Fprintf(os.Stderr, "rename: %v\n", err)
 		os.Exit(1)
+	}
+
+	// Kept for good by fetch time, with the server's Last-Modified (the publication time): the
+	// copy above is replaced each run, as GFZ replaces the series.
+	kept, err := common.KeepFetch(dir, filepath.Base(out), *url, resp, body, fetched)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "keeping the fetch: %v\n", err)
+		os.Exit(1)
+	}
+	if kept == "" {
+		fmt.Println("  unchanged since the last fetch kept")
+	} else {
+		fmt.Printf("  kept %s (Last-Modified: %q)\n", kept, resp.Header.Get("Last-Modified"))
 	}
 
 	lines := strings.Count(string(body), "\n")

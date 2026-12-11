@@ -6,6 +6,7 @@ import (
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
+	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 
 	"reflect"
 	"strings"
@@ -92,8 +93,8 @@ func TestStringParamEscaping(t *testing.T) {
 		"tab\there.log":          `'tab\\there.log'`,
 		"all'\\\n.log":           `'all\'\\\\\\n.log'`,
 	} {
-		if got := stringParam("p", in).Value; got != want {
-			t.Errorf("stringParam(%q) = %s, want %s", in, got, want)
+		if got := chparam.String("p", in).Value; got != want {
+			t.Errorf("chparam.String(%q) = %s, want %s", in, got, want)
 		}
 	}
 }
@@ -114,7 +115,7 @@ func TestStringParamRoundTrip(t *testing.T) {
 		var out proto.ColStr
 		if err := c.Do(context.Background(), ch.Query{
 			Body:       "SELECT {p:String} AS v",
-			Parameters: []proto.Parameter{stringParam("p", v)},
+			Parameters: []proto.Parameter{chparam.String("p", v)},
 			Result:     proto.Results{{Name: "v", Data: &out}},
 		}); err != nil {
 			t.Errorf("%q: %v", v, err)
