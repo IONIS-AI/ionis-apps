@@ -15,3 +15,18 @@ func TestDays(t *testing.T) {
 		t.Fatal("a file that is not Parquet gave days")
 	}
 }
+
+// WsprDaemon's own files pass; a layout that wants another type, or no nulls where the file allows them, fails.
+func TestCheckTypes(t *testing.T) {
+	if err := CheckTypes("testdata/spots-timed-next-day.parquet", Spots); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string][]Col{
+		"type":     {{"rx_lat", "Float64"}},
+		"nullable": {{"version", "String"}},
+	} {
+		if err := CheckTypes("testdata/spots-timed-next-day.parquet", want); err == nil {
+			t.Errorf("%s: a different column passed", name)
+		}
+	}
+}
