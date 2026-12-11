@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.14.0
+Version:        4.15.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -372,6 +372,12 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.15.0-1
+- wsprdaemon-ingest (ionis-apps-wspr): loads WsprDaemon's daily Parquet files, spots and noise, as
+  served, through ClickHouse's Parquet reader on this machine; each file's row count is read from its
+  own footer and must equal what is loaded, or nothing is recorded; a file whose columns differ from
+  WsprDaemon's layout is refused; --full loads only into empty tables; a file already in the table is
+  refused (requires ionis-core 4.10.0). Replaces the unmerged wsprdaemon-backfill.sh.
 * Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.14.0-1
 - pskr-capture-ingest: a null for a field with a column no longer also goes to extra; a t/t_tx
   outside 1970..2106 is NULL with its value in extra, never wrapped; every file's load is recorded
