@@ -48,7 +48,9 @@ func TestWholeSeconds(t *testing.T) {
 	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", "time", "ingested_at"); err != nil {
 		t.Fatal(err)
 	}
-	if err := WholeSeconds("testdata/millis.parquet", "time"); !errors.Is(err, ErrLayout) {
-		t.Fatalf("err = %v", err)
+	for _, f := range []string{"testdata/millis.parquet", "testdata/before1970.parquet"} {
+		if err := WholeSeconds(f, "time"); !errors.Is(err, ErrLayout) {
+			t.Fatalf("%s: err = %v", f, err)
+		}
 	}
 }
