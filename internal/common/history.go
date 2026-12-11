@@ -73,14 +73,23 @@ func KeepFetch(root, name, src string, resp *http.Response, body []byte, fetched
 	return base + ".gz", nil
 }
 
-// safeURL is a URL as kept on disk: without user:password, which a configured or redirected URL
-// could carry.
+// safeURL is a URL as kept on disk: without user:password, and with every query value replaced,
+// since a configured or redirected URL could carry a token in either. The query's names are kept,
+// so the record still says which form of the request was made.
 func safeURL(s string) string {
 	u, err := url.Parse(s)
 	if err != nil {
 		return ""
 	}
 	u.User = nil
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		for k := range q {
+			q[k] = []string{"REDACTED"}
+		}
+		u.RawQuery = q.Encode()
+	}
 	return u.String()
 }
 

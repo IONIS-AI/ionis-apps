@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,20 @@ func TestRead(t *testing.T) {
 	}
 	if want := []string{"a", "b", "nested", "flag"}; !reflect.DeepEqual(m.Columns, want) {
 		t.Errorf("columns %v, want %v (a nested column's children are not top-level columns)", m.Columns, want)
+	}
+}
+
+// A footer nested far deeper than any real one (lists inside lists) is an error, not a stack
+// overflow: every container counts against the depth limit, not only structs.
+func TestDeepNesting(t *testing.T) {
+	var b []byte
+	b = append(b, 0x19) // field 1, type list
+	for i := 0; i < 100000; i++ {
+		b = append(b, 0x19) // a list of one element, itself a list
+	}
+	b = append(b, 0x10, 0x00) // innermost: an empty list of bytes; then stop
+	if _, err := parseFooter(b); err == nil || !strings.Contains(err.Error(), "nested too deep") {
+		t.Fatalf("a 100,000-deep footer: %v, want the depth limit to stop it", err)
 	}
 }
 

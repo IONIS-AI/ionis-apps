@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -74,6 +75,11 @@ var (
 )
 
 var dayName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet$`)
+
+// safePath is what a file's relative path may hold. It travels as an HTTP query parameter, which
+// ClickHouse reads as escaped text, so a backslash, tab or newline would arrive changed and the
+// rows would carry a different path from the one counted and recorded. Refused, not escaped.
+var safePath = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
 
 // kind is which WsprDaemon table a file holds, by its folder.
 func kind(rel string) (string, []col) {
@@ -123,8 +129,40 @@ func insertQuery(table string, cols []col) string {
 		}
 	}
 	list := strings.Join(names, ", ")
+	// Every row, as the source has it (bronze): a row outside the file's day is kept and found by
+	// the audit, not dropped here, which would also commit part of a file before failing it.
 	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') FORMAT Parquet",
 		table, list, list, strings.Join(structure, ", "))
+}
+
+// openLock opens a lock file another account may have made. In a sticky, world-writable folder
+// such as /tmp, the kernel refuses O_CREAT on an existing file another user owns
+// (fs.protected_regular), so an existing file is opened read-only, which is enough for flock.
+// It opens without blocking and without following a link, and accepts only a regular file, so a
+// FIFO or link planted at the path is an error, not a hang or someone else's file.
+func openLock(path string) (*os.File, error) {
+	const flags = syscall.O_NONBLOCK | syscall.O_NOFOLLOW
+	f, err := os.OpenFile(path, os.O_RDONLY|flags, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY|flags, 0o644)
+		if err == nil {
+			// Readable by every loader account whatever this one's umask, or the next is refused.
+			if err = f.Chmod(0o644); err != nil {
+				f.Close()
+				return nil, err
+			}
+		} else if errors.Is(err, fs.ErrExist) {
+			f, err = os.OpenFile(path, os.O_RDONLY|flags, 0) // made by another run a moment ago
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, nil
 }
 
 // loopbackHTTP checks the ClickHouse HTTP endpoint is plain HTTP on this machine.
@@ -153,6 +191,9 @@ func httpInsert(ctx context.Context, endpoint *url.URL, query, rel, day, path st
 	q.Set("param_fp", rel)
 	q.Set("param_day", day)
 	q.Set("send_progress_in_http_headers", "0")
+	// A null in a column the table can't hold NULL in must fail the file, not become a default,
+	// whatever the server profile says.
+	q.Set("input_format_null_as_default", "0")
 	u := *endpoint
 	u.Path = "/"
 	u.RawQuery = q.Encode()
@@ -161,7 +202,12 @@ func httpInsert(ctx context.Context, endpoint *url.URL, query, rel, day, path st
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	resp, err := (&http.Client{Timeout: 30 * time.Minute}).Do(req)
+	client := &http.Client{Timeout: 30 * time.Minute,
+		// Loopback only, so never follow a redirect somewhere else.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("ClickHouse answered with a redirect; refused")
+		}}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
 	}
@@ -217,6 +263,27 @@ func main() {
 	}
 	fmt.Printf("wsprdaemon-ingest v%s\n  %s -> %s, %s\n", Version, root, *spotsTable, *noiseTable)
 	ctx := context.Background()
+	// One run at a time over these files, from reading the load log to the last record: two runs
+	// could both find a file unloaded and both insert it.
+	// One lock per table written (spots, noise, log; each once), taken in name order, in /tmp
+	// whatever TMPDIR says: every run writing any of them shares that lock, and the data folder may
+	// be read-only. A systemd unit running this must not set PrivateTmp, which would give it a /tmp
+	// of its own.
+	locked := []string{*spotsTable, *noiseTable, *logTable}
+	sort.Strings(locked)
+	for i, t := range locked {
+		if i > 0 && t == locked[i-1] {
+			continue
+		}
+		lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+t+".lock"))
+		if err != nil {
+			fail("lock: %v", err)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			fail("another wsprdaemon-ingest is loading into %s (%v) -- nothing loaded", t, err)
+		}
+	}
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
 	if err != nil {
 		fail("load log: %v", err)
@@ -228,6 +295,12 @@ func main() {
 	defer conn.Close()
 
 	tables := map[string]string{"spots": *spotsTable, "noise": *noiseTable}
+	// The load log must hold reconciliation, or the first file would be inserted and then refused
+	// a record, leaving its rows without one.
+	ldb, ltab, _ := chparam.SplitTable(*logTable)
+	if err := chparam.RequireColumns(ctx, conn, ldb, ltab, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)"}); err != nil {
+		fail("%v", err)
+	}
 	for _, t := range []string{*spotsTable, *noiseTable} {
 		db, tab, _ := chparam.SplitTable(t)
 		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"wd_ingested_at": "DateTime", "file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
@@ -284,6 +357,11 @@ func main() {
 		k, cols := kind(rel)
 		table := tables[k]
 		start := time.Now()
+		if !safePath.MatchString(rel) {
+			fmt.Fprintf(os.Stderr, "  FAIL %s: the path may hold only letters, digits, . _ / -\n", rel)
+			failed++
+			continue
+		}
 		m := dayName.FindStringSubmatch(filepath.Base(rel))
 		if m == nil {
 			fmt.Fprintf(os.Stderr, "  FAIL %s: the name is not YYYY-MM-DD.parquet\n", rel)
@@ -314,9 +392,12 @@ func main() {
 			failed++
 			continue
 		}
+		// The file's rows, at any time: an earlier loader wrote rows outside the file's day, and a
+		// day-scoped look would miss them. file_path is LowCardinality, so this is a cheap scan.
+		const inFile = "file_path = {p:String}"
 		// A file not in the load log must not already be in the table: that is a load whose
 		// record was lost, and loading it again would hold its rows twice.
-		have, err := chparam.Count(ctx, conn, table, "file_path = {p:String}", chparam.String("p", rel))
+		have, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for it: %v\n", rel, table, err)
 			unchecked++
@@ -332,7 +413,7 @@ func main() {
 			// Some of its rows may be in: the next run refuses the file until it is reloaded.
 			fail("  FAIL %s: insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
-		after, err := chparam.Count(ctx, conn, table, "file_path = {p:String}", chparam.String("p", rel))
+		after, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel))
 		if err != nil {
 			fail("  FAIL %s: counting its rows after the insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
