@@ -28,7 +28,8 @@
 //     would miss them, and a fetch repeated later would cost the servers a whole day again.
 //   - An identifying User-Agent.
 //
-// SAFETY. A download is written under <dest>/.partial and becomes a file only by a rename, once its
+// SAFETY. A download is written beside its file as .<table>-<day>.part (a name the loader ignores, on
+// the same filesystem) and becomes the file only by a rename, once its
 // Parquet footer reads and the bytes match Content-Length when one was sent, so a stopped run
 // leaves nothing half-written where the loader looks. Redirects are refused, and one run at a time on
 // the machine holds /tmp/wsprdaemon-download.lock.
@@ -45,6 +46,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -131,7 +133,6 @@ type fetcher struct {
 	lastStart time.Time
 	now       func() time.Time
 	sleep     func(context.Context, time.Duration) error
-	partial   string
 	statePath string // "" in tests that don't keep state
 }
 
@@ -148,7 +149,7 @@ func (f *fetcher) persist() error {
 var errNoServer = errors.New("no server could deliver it")
 
 // partName is a download in progress, as once names it; cleanup removes nothing else.
-var partName = regexp.MustCompile(`^(spots|noise)-\d{4}-\d{2}-\d{2}\.part$`)
+var partName = regexp.MustCompile(`^\.(spots|noise)-\d{4}-\d{2}-\d{2}\.part$`)
 
 // localError is a failure on this machine (the disk, the folder): no other server can fix it, so
 // the run stops rather than resting a healthy server and asking the next.
@@ -273,10 +274,13 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 		if errors.As(err, &le) || errors.As(err, &lay) {
 			return FetchRecord{}, err
 		}
-		s.restUntil = f.now().Add(rest)
+		if !s.restUntil.After(f.now()) { // a rest set from the answer's headers already stands
+			s.restUntil = f.now().Add(rest)
+		}
 		if err := f.persist(); err != nil {
 			return FetchRecord{}, err
 		}
+		rest = s.restUntil.Sub(f.now())
 		fmt.Printf("  %s %s: %s: %v; resting it %s\n", table, day, host(s.base), err, rest.Round(time.Second))
 		lastErr = err
 	}
@@ -293,6 +297,7 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	}
 	req.Header.Set("User-Agent", userAgent())
 	fetched := f.now().UTC()
+	f.lastStart = f.now() // the pace runs from the request itself, not from the state write before it
 	resp, err := f.client.Do(req)
 	if err != nil {
 		return FetchRecord{}, failRest, err
@@ -311,14 +316,17 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		if perr := f.persist(); perr != nil {
 			return FetchRecord{}, 0, perr
 		}
+		// A few bytes of the answer for the message, and never a long wait for them.
+		stop := time.AfterFunc(10*time.Second, func() { resp.Body.Close() })
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		stop.Stop()
 		return FetchRecord{}, rest, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
 		return FetchRecord{}, failRest, fmt.Errorf("ClickHouse exception %s", code)
 	}
 
-	part := filepath.Join(f.partial, table+"-"+day+".part")
+	part := filepath.Join(filepath.Dir(final), "."+table+"-"+day+".part")
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return FetchRecord{}, 0, localError{err}
@@ -351,6 +359,10 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	// A ClickHouse error after the first bytes arrives inside a 200 answer; the footer would then
 	// be missing or unreadable, so a file whose footer does not read is not kept.
 	meta, err := parquetmeta.Read(part)
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return FetchRecord{}, 0, localError{err} // reading our own file failed, not the answer
+	}
 	if err != nil {
 		return FetchRecord{}, failRest, fmt.Errorf("not a complete Parquet file: %w", err)
 	}
@@ -688,7 +700,6 @@ func main() {
 
 	// A real run plans under the lock, so two runs cannot both decide to fetch the same day.
 	var lk *os.File
-	partial := filepath.Join(dest, ".partial")
 	if !*dryRun {
 		for _, t := range want {
 			if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
@@ -701,18 +712,14 @@ func main() {
 			fail("%v", err)
 		}
 		defer lk.Close()
-		if err := os.MkdirAll(partial, 0o755); err != nil {
-			fail("%v", err)
-		}
-		if fi, err := os.Lstat(partial); err != nil || !fi.IsDir() {
-			fail("%s is not a folder of its own (a link?)", partial)
-		}
 	}
 	clearPartial := func() {
-		ents, _ := os.ReadDir(partial)
-		for _, e := range ents {
-			if partName.MatchString(e.Name()) && e.Type().IsRegular() {
-				os.Remove(filepath.Join(partial, e.Name()))
+		for _, t := range want {
+			ents, _ := os.ReadDir(filepath.Join(dest, t))
+			for _, e := range ents {
+				if partName.MatchString(e.Name()) && e.Type().IsRegular() {
+					os.Remove(filepath.Join(dest, t, e.Name()))
+				}
 			}
 		}
 	}
@@ -746,7 +753,7 @@ func main() {
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
 			return errors.New("redirect refused")
 		}},
-		pace: *pace, now: time.Now, sleep: sleepCtx, partial: partial,
+		pace: *pace, now: time.Now, sleep: sleepCtx,
 	}
 	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
 	// reused connection that fails early, which would be a second request outside the pace.
