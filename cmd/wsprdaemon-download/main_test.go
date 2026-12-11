@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -85,9 +86,12 @@ func TestQueryBoundsAreUTC(t *testing.T) {
 
 func TestFetchKeepsFileAndRecord(t *testing.T) {
 	body := fixture(t)
+	var mu sync.Mutex
 	var gotQuery, gotUA string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotQuery, gotUA = r.URL.Query().Get("query"), r.UserAgent()
+		mu.Unlock()
 		w.Header().Set("X-ClickHouse-Server-Display-Name", "wdtest")
 		w.Write(body)
 	}))
@@ -101,8 +105,11 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	if rec.Rows != 25 || rec.Bytes != int64(len(body)) || rec.ServerName != "wdtest" || rec.Day != "2024-01-01" {
 		t.Fatalf("record %+v", rec)
 	}
-	if !strings.Contains(gotQuery, "wsprdaemon.spots") || !strings.HasPrefix(gotUA, "ionis-wsprdaemon-download/") {
-		t.Fatalf("query %q, user agent %q", gotQuery, gotUA)
+	mu.Lock()
+	q, ua := gotQuery, gotUA
+	mu.Unlock()
+	if !strings.Contains(q, "wsprdaemon.spots") || !strings.HasPrefix(ua, "ionis-wsprdaemon-download/") {
+		t.Fatalf("query %q, user agent %q", q, ua)
 	}
 	got, err := os.ReadFile(final)
 	if err != nil || string(got) != string(body) {
@@ -143,14 +150,14 @@ func TestBadAnswersAreNotKept(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bad := httptest.NewServer(h)
 			defer bad.Close()
-			calls := 0
-			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.Write(body) }))
+			var calls atomic.Int32
+			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(body) }))
 			defer good.Close()
 			f, c := newFetcher(t, bad.URL, good.URL)
 			final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
 			rec, err := f.fetchDay(context.Background(), "noise", "2024-01-01", final)
-			if err != nil || calls != 1 || rec.Server != "127.0.0.1" {
-				t.Fatalf("err %v, good server calls %d, record %+v", err, calls, rec)
+			if err != nil || calls.Load() != 1 || rec.Server != "127.0.0.1" {
+				t.Fatalf("err %v, good server calls %d, record %+v", err, calls.Load(), rec)
 			}
 			if !f.servers[0].restUntil.After(c.now()) {
 				t.Fatalf("bad server not resting: %v", f.servers[0].restUntil)
@@ -160,14 +167,14 @@ func TestBadAnswersAreNotKept(t *testing.T) {
 }
 
 func TestEveryServerFailingStops(t *testing.T) {
-	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; http.Error(w, "down", 502) }))
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "down", 502) }))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL, srv.URL, srv.URL)
 	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
 	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
-	if !errors.Is(err, errNoServer) || calls != 3 {
-		t.Fatalf("err %v after %d calls, want errNoServer after 3", err, calls)
+	if !errors.Is(err, errNoServer) || calls.Load() != 3 {
+		t.Fatalf("err %v after %d calls, want errNoServer after 3", err, calls.Load())
 	}
 	if _, err := os.Stat(final); !os.IsNotExist(err) {
 		t.Fatal("a file was kept")
@@ -181,9 +188,9 @@ func TestEveryServerFailingStops(t *testing.T) {
 // next server, and the resting one is not asked again until its rest is over.
 func TestRetryAfterRestsTheServer(t *testing.T) {
 	body := fixture(t)
-	limited := 0
+	var limited atomic.Int32
 	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		limited++
+		limited.Add(1)
 		w.Header().Set("Retry-After", "600")
 		http.Error(w, "slow down", http.StatusTooManyRequests)
 	}))
@@ -204,8 +211,8 @@ func TestRetryAfterRestsTheServer(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if limited != 1 {
-		t.Fatalf("the resting server was asked %d times", limited)
+	if limited.Load() != 1 {
+		t.Fatalf("the resting server was asked %d times", limited.Load())
 	}
 }
 
@@ -234,6 +241,8 @@ func TestPaceIsTotalAcrossServers(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	for i := 1; i < len(at); i++ {
 		if gap := at[i].Sub(at[i-1]); gap < minPace {
 			t.Fatalf("requests %d and %d only %v apart", i-1, i, gap)
@@ -292,5 +301,61 @@ func TestPlanSkipsWhatIsOnDiskAndInterleaves(t *testing.T) {
 	// spots 06-01 and 06-02, noise 06-01 (06-02 is on disk)
 	if len(todo) != 3 {
 		t.Fatalf("from 2020-06-01: %d days", len(todo))
+	}
+}
+
+// A failure on this machine stops at once: no healthy server is rested, no other server is asked.
+func TestLocalFailureStops(t *testing.T) {
+	body := fixture(t)
+	var calls atomic.Int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(body) })
+	a, b := httptest.NewServer(h), httptest.NewServer(h)
+	defer a.Close()
+	defer b.Close()
+	f, _ := newFetcher(t, a.URL, b.URL)
+	f.partial = filepath.Join(t.TempDir(), "missing") // cannot be written into
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "x.parquet"))
+	var le localError
+	if !errors.As(err, &le) || calls.Load() != 1 || !f.servers[0].restUntil.IsZero() {
+		t.Fatalf("err %v, calls %d, rest %v", err, calls.Load(), f.servers[0].restUntil)
+	}
+}
+
+// Rests and the pace survive a stop: a rerun reads them back.
+func TestStateSurvivesARerun(t *testing.T) {
+	f, c := newFetcher(t, "https://a", "https://b")
+	f.servers[0].restUntil = c.now().Add(40 * time.Minute)
+	f.lastStart = c.now()
+	path := filepath.Join(t.TempDir(), ".download-state.json")
+	if err := f.saveState(path); err != nil {
+		t.Fatal(err)
+	}
+	g, _ := newFetcher(t, "https://a", "https://b")
+	if err := g.loadState(path); err != nil {
+		t.Fatal(err)
+	}
+	if !g.servers[0].restUntil.Equal(f.servers[0].restUntil) || !g.servers[1].restUntil.IsZero() || !g.lastStart.Equal(f.lastStart) {
+		t.Fatalf("state not kept: %v %v %v", g.servers[0].restUntil, g.servers[1].restUntil, g.lastStart)
+	}
+	os.WriteFile(path, []byte("{not json"), 0o644)
+	if err := g.loadState(path); err == nil {
+		t.Fatal("a damaged state file was accepted")
+	}
+}
+
+func TestOtherSourceFolderIsFound(t *testing.T) {
+	dest := t.TempDir()
+	for _, d := range []string{"spots", "noise", ".partial"} {
+		os.MkdirAll(filepath.Join(dest, d), 0o755)
+	}
+	if n, err := otherSource(dest); n != "" || err != nil {
+		t.Fatalf("%q %v", n, err)
+	}
+	os.MkdirAll(filepath.Join(dest, "spots-minute-0-9"), 0o755)
+	if n, _ := otherSource(dest); n != "spots-minute-0-9" {
+		t.Fatalf("found %q", n)
+	}
+	if n, err := otherSource(filepath.Join(dest, "none")); n != "" || err != nil {
+		t.Fatalf("missing dest: %q %v", n, err)
 	}
 }

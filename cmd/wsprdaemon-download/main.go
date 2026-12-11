@@ -122,6 +122,13 @@ type fetcher struct {
 
 var errNoServer = errors.New("no server could deliver it")
 
+// localError is a failure on this machine (the disk, the folder): no other server can fix it, so
+// the run stops rather than resting a healthy server and asking the next.
+type localError struct{ err error }
+
+func (e localError) Error() string { return "on this machine: " + e.err.Error() }
+func (e localError) Unwrap() error { return e.err }
+
 // pick returns the next server in rotation that is not resting, waiting (at most until the
 // earliest rest ends) when every server rests.
 func (f *fetcher) pick(ctx context.Context, tried map[*server]bool) (*server, error) {
@@ -220,6 +227,10 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 		if ctx.Err() != nil {
 			return FetchRecord{}, ctx.Err()
 		}
+		var le localError
+		if errors.As(err, &le) {
+			return FetchRecord{}, err
+		}
 		s.restUntil = f.now().Add(rest)
 		fmt.Printf("  %s %s: %s: %v; resting it %s\n", table, day, host(s.base), err, rest.Round(time.Second))
 		lastErr = err
@@ -259,7 +270,7 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 	part := filepath.Join(f.partial, table+"-"+day+".part")
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return FetchRecord{}, failRest, err
+		return FetchRecord{}, 0, localError{err}
 	}
 	keep := false
 	defer func() {
@@ -268,9 +279,14 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 		}
 	}()
 	h := sha256.New()
-	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxBody+1))
-	if err := out.Close(); copyErr == nil {
-		copyErr = err
+	w := &errWriter{w: out}
+	n, copyErr := io.Copy(io.MultiWriter(w, h), io.LimitReader(resp.Body, maxBody+1))
+	closeErr := out.Close()
+	if w.err != nil {
+		return FetchRecord{}, 0, localError{w.err}
+	}
+	if closeErr != nil {
+		return FetchRecord{}, 0, localError{closeErr}
 	}
 	if copyErr != nil {
 		return FetchRecord{}, failRest, fmt.Errorf("reading the answer: %w", copyErr)
@@ -298,13 +314,92 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 	// The record first, then the file: the file's rename is what makes the day done, and a record
 	// left alone by a crash between the two is replaced by the next run's.
 	if err := writeRecord(final+".fetch.json", rec); err != nil {
-		return FetchRecord{}, failRest, err
+		return FetchRecord{}, 0, localError{err}
 	}
 	if err := os.Rename(part, final); err != nil {
-		return FetchRecord{}, failRest, err
+		return FetchRecord{}, 0, localError{err}
 	}
 	keep = true
 	return rec, 0, nil
+}
+
+// errWriter remembers a write error on our file, so it is told apart from a failed read of the answer.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (e *errWriter) Write(p []byte) (int, error) {
+	n, err := e.w.Write(p)
+	if err != nil && e.err == nil {
+		e.err = err
+	}
+	return n, err
+}
+
+// The servers' rests and the last request's start, kept under the lock between runs, so a rerun
+// straight after a stop still honours a Retry-After and the pace.
+type restState struct {
+	LastStart time.Time            `json:"last_start"`
+	RestUntil map[string]time.Time `json:"rest_until"`
+}
+
+func (f *fetcher) loadState(path string) error {
+	b, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var st restState
+	if err := json.Unmarshal(b, &st); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	f.lastStart = st.LastStart
+	for _, s := range f.servers {
+		s.restUntil = st.RestUntil[host(s.base)]
+	}
+	return nil
+}
+
+func (f *fetcher) saveState(path string) error {
+	st := restState{LastStart: f.lastStart, RestUntil: map[string]time.Time{}}
+	for _, s := range f.servers {
+		if s.restUntil.After(f.now()) {
+			st.RestUntil[host(s.base)] = s.restUntil
+		}
+	}
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".part"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// otherSource names a folder under dest the loader would also load as spots or noise (it loads
+// every spots* and noise* folder), such as the old minute 0-9 extract: full days beside it would
+// put the same spots in the table twice.
+func otherSource(dest string) (string, error) {
+	ents, err := os.ReadDir(dest)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	for _, e := range ents {
+		n := e.Name()
+		if (strings.HasPrefix(n, "spots") || strings.HasPrefix(n, "noise")) && n != "spots" && n != "noise" {
+			return n, nil
+		}
+	}
+	return "", nil
 }
 
 func writeRecord(path string, rec FetchRecord) error {
@@ -427,6 +522,11 @@ func main() {
 		if _, ok := tables[t]; !ok {
 			usage("unknown table %q (spots, noise)", t)
 		}
+		for _, w := range want {
+			if w == t {
+				usage("table %q named twice", t)
+			}
+		}
 		want = append(want, t)
 	}
 	today := time.Now().UTC().Truncate(24 * time.Hour)
@@ -460,10 +560,47 @@ func main() {
 		dest = filepath.Join(base, "wsprdaemon")
 	}
 
+	fail := func(format string, a ...any) {
+		fmt.Fprintf(os.Stderr, "wsprdaemon-download: "+format+"\n", a...)
+		os.Exit(1)
+	}
+	if n, err := otherSource(dest); err != nil {
+		fail("%v", err)
+	} else if n != "" {
+		fail("%s/%s is also loaded as WsprDaemon data; full days beside it would load its spots twice. "+
+			"Move it out of %s first (and reload the table from the full days)", dest, n, dest)
+	}
+
+	// A real run plans under the lock, so two runs cannot both decide to fetch the same day.
+	var lk *os.File
+	partial := filepath.Join(dest, ".partial")
+	if !*dryRun {
+		for _, t := range want {
+			if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
+				fail("%v", err)
+			}
+		}
+		var err error
+		if lk, err = lock(filepath.Join(dest, ".download.lock")); err != nil {
+			fail("%v", err)
+		}
+		defer lk.Close()
+		if err := os.MkdirAll(partial, 0o755); err != nil {
+			fail("%v", err)
+		}
+	}
+	clearPartial := func() {
+		ents, _ := os.ReadDir(partial)
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".part") {
+				os.Remove(filepath.Join(partial, e.Name()))
+			}
+		}
+	}
+
 	todo, have, err := plan(dest, want, from, last)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
-		os.Exit(1)
+		fail("%v", err)
 	}
 	if *maxDays > 0 && len(todo) > *maxDays {
 		todo = todo[:*maxDays]
@@ -481,32 +618,6 @@ func main() {
 	if len(todo) == 0 {
 		return
 	}
-
-	for _, t := range want {
-		if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
-			fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
-			os.Exit(1)
-		}
-	}
-	lk, err := lock(filepath.Join(dest, ".download.lock"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
-		os.Exit(1)
-	}
-	defer lk.Close()
-	partial := filepath.Join(dest, ".partial")
-	if err := os.MkdirAll(partial, 0o755); err != nil {
-		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
-		os.Exit(1)
-	}
-	clearPartial := func() {
-		ents, _ := os.ReadDir(partial)
-		for _, e := range ents {
-			if strings.HasSuffix(e.Name(), ".part") {
-				os.Remove(filepath.Join(partial, e.Name()))
-			}
-		}
-	}
 	clearPartial()
 	defer clearPartial()
 
@@ -521,11 +632,18 @@ func main() {
 	for _, s := range servers {
 		f.servers = append(f.servers, &server{base: s})
 	}
+	statePath := filepath.Join(dest, ".download-state.json")
+	if err := f.loadState(statePath); err != nil {
+		fail("%v", err)
+	}
 
 	fetched, rows, bytes := 0, int64(0), int64(0)
 	code := 0
 	for _, d := range todo {
 		rec, err := f.fetchDay(ctx, d.table, d.date, d.path)
+		if serr := f.saveState(statePath); serr != nil && err == nil {
+			err = localError{serr}
+		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "wsprdaemon-download: %s %s: %v; stopping (rerun to resume)\n", d.table, d.date, err)
 			code = 1
