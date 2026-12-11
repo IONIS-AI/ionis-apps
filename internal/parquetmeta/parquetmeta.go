@@ -264,8 +264,16 @@ func (r *reader) element() (element, error) {
 	return e, err
 }
 
-// skip passes over a value of the given type.
+// skip passes over a value of the given type. Every nesting (struct, list, set, map) counts
+// against the depth limit, so a malformed footer is an error, never a stack overflow.
 func (r *reader) skip(typ byte) error {
+	if typ == tList || typ == tSet || typ == tMap {
+		r.depth++
+		defer func() { r.depth-- }()
+		if r.depth > 64 {
+			return errors.New("nested too deep")
+		}
+	}
 	switch typ {
 	case tTrue, tFalse:
 		return nil // a field's boolean is in its header

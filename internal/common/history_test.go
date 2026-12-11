@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,17 +65,17 @@ func TestKeepFetch(t *testing.T) {
 	}
 }
 
-// A URL is kept without user:password; a body whose record can't be written is not left behind.
+// A URL is kept without user:password and without query values (a token can ride in either); a body whose record can't be written is not left behind.
 func TestKeepFetchSafeAndWhole(t *testing.T) {
 	root := t.TempDir()
 	t0 := time.Date(2026, 12, 11, 6, 0, 0, 0, time.UTC)
-	kept, err := KeepFetch(root, "a.txt", "https://user:secret@example.org/a.txt?type=d", nil, []byte("x"), t0)
+	kept, err := KeepFetch(root, "a.txt", "https://user:secret@example.org/a.txt?type=d&token=t0ps3cret#frag", nil, []byte("x"), t0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	mb, _ := os.ReadFile(kept[:len(kept)-len(".gz")] + ".meta.json")
 	var rec FetchRecord
-	if err := json.Unmarshal(mb, &rec); err != nil || rec.URL != "https://example.org/a.txt?type=d" {
+	if err := json.Unmarshal(mb, &rec); err != nil || rec.URL != "https://example.org/a.txt?token=REDACTED&type=REDACTED" || strings.Contains(string(mb), "t0ps3cret") {
 		t.Errorf("url %q err %v", rec.URL, err)
 	}
 
