@@ -53,14 +53,13 @@ func TestInsertQuery(t *testing.T) {
 	for _, want := range []string{
 		"INSERT INTO wspr.wsprdaemon_noise (time, site,", "ov, wd_ingested_at, file_path, fetched_day)",
 		"SELECT time, site,", "ov, ingested_at, {fp:String}, {day:Date} FROM input('", `DateTime64(3, \'UTC\')`, "FORMAT Parquet",
-		"WHERE time >= toDateTime64({day:Date}, 3, 'UTC') AND time < toDateTime64({day:Date} + 1, 3, 'UTC') FORMAT",
 	} {
 		if !strings.Contains(q, want) {
 			t.Errorf("query lacks %q:\n%s", want, q)
 		}
 	}
 	// The input() structure is one quoted string: no unescaped quote may end it early.
-	inner := q[strings.Index(q, "input('")+7 : strings.Index(q, "') WHERE ")]
+	inner := q[strings.Index(q, "input('")+7 : strings.LastIndex(q, "')")]
 	if strings.Contains(strings.ReplaceAll(inner, `\'`, ""), "'") {
 		t.Errorf("unescaped quote in input(): %s", inner)
 	}
