@@ -79,3 +79,34 @@ func TestTruncatedFile(t *testing.T) {
 		}
 	}
 }
+
+// A JSON null for a known field is the column's NULL and nothing else (OURS-1); a null for a
+// field without a column is still kept, like any unknown field.
+func TestNullIsNotExtra(t *testing.T) {
+	r := parseLine(1, []byte(`{"rx":"2026-09-26T14:11:29Z","topic":"x","payload":{"sq":1,"rp":null,"ra":null,"sl":null,"new_field":null}}`))
+	if r.parseErr != "" {
+		t.Fatal(r.parseErr)
+	}
+	if r.rp != nil || r.ra != nil || r.sl != "" {
+		t.Errorf("rp %v ra %v sl %q, want NULL, NULL, empty", r.rp, r.ra, r.sl)
+	}
+	if len(r.extra) != 1 || r.extra["new_field"] != "null" {
+		t.Errorf("extra %v, want only new_field", r.extra)
+	}
+}
+
+// A time DateTime can't hold is NULL with the value in extra, never wrapped (OURS-2: t_tx -15
+// became 2106-02-07). 0 is 1970-01-01, which it can hold.
+func TestTimeOutOfRangeKept(t *testing.T) {
+	r := parseLine(1, []byte(`{"rx":"2026-11-20T13:34:02Z","topic":"x","payload":{"t":0,"t_tx":-15}}`))
+	if r.ttx != nil || r.extra["t_tx"] != "-15" {
+		t.Errorf("t_tx %v extra %v, want NULL and -15 in extra", r.ttx, r.extra)
+	}
+	if r.t == nil || r.t.Unix() != 0 || r.extra["t"] != "" {
+		t.Errorf("t %v extra %v, want 1970-01-01 in the column", r.t, r.extra)
+	}
+	r = parseLine(1, []byte(`{"rx":"2026-11-20T13:34:02Z","topic":"x","payload":{"t":4294967296}}`))
+	if r.t != nil || r.extra["t"] != "4294967296" {
+		t.Errorf("t %v extra %v, want NULL and the value in extra", r.t, r.extra)
+	}
+}

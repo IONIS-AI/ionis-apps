@@ -60,6 +60,7 @@ func main() {
 	req.Header.Set("User-Agent", userAgent)
 	// Redirects are followed by default; log the final URL so a move is visible in
 	// the journal rather than only in a diff months later.
+	fetched := time.Now()
 	resp, err := (&http.Client{Timeout: *timeout}).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fetch: %v\n", err)
@@ -100,6 +101,19 @@ func main() {
 	// Write to a temp file and rename, so an interrupted run never leaves a partial
 	// archive where the ingester will find it.
 	out := filepath.Join(dir, "gfz_kp_ap_since_1932.txt")
+	// Kept for good by fetch time, with the server's Last-Modified (the publication time): kept
+	// first, so a fetch is never in the live copy without being kept; that copy is replaced each run.
+	kept, err := common.KeepFetch(dir, filepath.Base(out), *url, resp, body, fetched)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "keeping the fetch: %v\n", err)
+		os.Exit(1)
+	}
+	if kept == "" {
+		fmt.Println("  unchanged since the last fetch kept")
+	} else {
+		fmt.Printf("  kept %s (Last-Modified: %q)\n", kept, resp.Header.Get("Last-Modified"))
+	}
+
 	tmp := out + ".partial"
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "write: %v\n", err)

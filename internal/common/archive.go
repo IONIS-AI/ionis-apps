@@ -19,7 +19,9 @@ import (
 // a caller-supplied marker string to appear near the top of the body.
 //
 // It writes to <dest>.partial and renames, so an interrupted transfer never leaves a
-// truncated archive where an ingester will find it and load half a series.
+// truncated archive where an ingester will find it and load half a series. Every good fetch is
+// also kept for good under <dest's dir>/history (KeepFetch), with the server's Last-Modified:
+// the copy at <dest> is replaced each time, as the publisher replaces the series.
 func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Duration, ua string) (int, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
@@ -27,6 +29,7 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	}
 	req.Header.Set("User-Agent", ua)
 
+	fetched := time.Now()
 	resp, err := (&http.Client{Timeout: timeout}).Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("fetch: %w", err)
@@ -58,6 +61,16 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return 0, err
+	}
+	// Kept for good first, so a fetch is never in the live copy without being kept.
+	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched)
+	if err != nil {
+		return 0, fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
+	}
+	if kept == "" {
+		fmt.Println("  unchanged since the last fetch kept")
+	} else {
+		fmt.Printf("  kept %s (Last-Modified: %q)\n", kept, resp.Header.Get("Last-Modified"))
 	}
 	tmp := destPath + ".partial"
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {

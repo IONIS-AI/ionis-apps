@@ -13,7 +13,13 @@
 // suffix so the loss is visible in bronze. A .partial that is later completed would be a
 // different path; that cannot happen, because pskr-capture never reopens a file.
 //
-// Watermarked per file in pskr.capture_ingest_log, only after the file's rows are in.
+// Watermarked per file in pskr.capture_ingest_log, only after the file's rows are in, with its
+// reconciliation: every line read is a row (rows_read = row_count, no rejects).
+//
+// A JSON null for a known field is that column's NULL and nothing else: it used to go to `extra`
+// too (106,991,392 rows of "rp":null / "ra":null), which hid any genuinely new field there. A
+// time the column can't hold (t or t_tx before 1970 or past 2106) is NULL with the value in
+// `extra`, never wrapped: the feed once sent t_tx -15, which became 2106-02-07.
 package main
 
 import (
@@ -26,6 +32,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +44,7 @@ import (
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/bands"
+	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/watermark"
 )
@@ -106,8 +114,15 @@ func parseLine(n uint32, raw []byte) row {
 	return r
 }
 
+// known are the payload fields with a column of their own.
+var known = map[string]bool{"sq": true, "f": true, "rp": true, "t": true, "t_tx": true, "sa": true, "ra": true,
+	"md": true, "sc": true, "sl": true, "rc": true, "rl": true, "b": true}
+
 // field stores one known payload field; false means "keep it in extra instead".
 func field(r *row, k string, v json.RawMessage) bool {
+	if known[k] && string(v) == "null" {
+		return true // the column's NULL (or empty string) says it; nothing for extra
+	}
 	u := func(bits int) (uint64, bool) {
 		x, err := strconv.ParseUint(string(v), 10, bits)
 		return x, err == nil
@@ -137,6 +152,9 @@ func field(r *row, k string, v json.RawMessage) bool {
 		return ok
 	case "t", "t_tx":
 		x, ok := i(64)
+		if ok && (x < 0 || x > math.MaxUint32) {
+			return false // DateTime holds 1970..2106: kept as sent in extra, the column NULL
+		}
 		if ok {
 			ts := time.Unix(x, 0).UTC()
 			if k == "t" {
@@ -229,7 +247,7 @@ type batch struct {
 	extra                         *proto.ColMap[string, string]
 	bandADIF                      *proto.ColNullable[int32]
 	payloadText, raw, parseErr    proto.ColStr
-	entries                       []watermark.LogEntry
+	entries                       []watermark.Load
 	rows                          int
 }
 
@@ -306,7 +324,10 @@ func (b *batch) commit(ctx context.Context, conn *ch.Client, table, logTable str
 	if err := conn.Do(ctx, ch.Query{Body: fmt.Sprintf("INSERT INTO %s (%s) VALUES", table, strings.Join(names, ", ")), Input: in}); err != nil {
 		return fmt.Errorf("insert %d rows: %w (none of these %d files watermarked)", b.rows, err, len(b.entries))
 	}
-	return watermark.InsertLogEntriesTable(ctx, conn, logTable, b.entries)
+	if err := watermark.InsertLoads(ctx, conn, logTable, b.entries); err != nil {
+		return fmt.Errorf("load log: %w (the rows of these %d files are in %s without a record: the next run refuses them; reload)", err, len(b.entries), table)
+	}
+	return nil
 }
 
 func main() {
@@ -318,8 +339,19 @@ func main() {
 		batchSz  = flag.Int("batch", 500000, "Rows per INSERT")
 		workers  = flag.Int("workers", 8, "Files decompressed and parsed concurrently")
 		stale    = flag.Duration("stale-partial", 2*time.Hour, "Load a .partial file once untouched this long (a crashed hour)")
+		full     = flag.Bool("full", false, "Load every file into an EMPTY table and load log (a reload); refuses a table that holds rows")
 	)
 	flag.Parse()
+	if *workers < 1 || *batchSz < 1 {
+		fmt.Fprintln(os.Stderr, "-workers and -batch must be at least 1")
+		os.Exit(1)
+	}
+	for _, t := range []string{*table, *logTable} {
+		if _, _, err := chparam.SplitTable(t); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
 	root := *src
 	if root == "" {
 		d, err := common.ResolvePath("", "IONIS_PSKR_DATA_DIR", "src", "PSKR data directory")
@@ -348,10 +380,31 @@ func main() {
 	}
 	defer conn.Close()
 
+	// The load log must hold reconciliation (ionis-core src/51), or every record would be refused.
+	ldb, ltab, _ := chparam.SplitTable(*logTable)
+	if err := chparam.RequireColumns(ctx, conn, ldb, ltab, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)"}); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if *full {
+		for _, t := range []string{*table, *logTable} {
+			n, err := chparam.Count(ctx, conn, t, "")
+			if err != nil || n != 0 {
+				fmt.Fprintf(os.Stderr, "--full loads only into an empty table: %s holds %d rows (%v)\n", t, n, err)
+				os.Exit(1)
+			}
+		}
+	}
+
 	var todo []string
-	onDisk, done, active := 0, 0, 0
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") {
+	onDisk, done, active, refused, unchecked := 0, 0, 0, 0, 0
+	// An unreadable folder stops the run: a missing or half-mounted capture volume must never look
+	// like "nothing to load", least of all to a --full reload that is about to replace the table.
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") {
 			return nil
 		}
 		complete := strings.HasSuffix(path, ".jsonl.gz")
@@ -374,7 +427,36 @@ func main() {
 		todo = append(todo, path)
 		return nil
 	})
+	if walkErr != nil {
+		fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", root, walkErr)
+		os.Exit(1)
+	}
+	if *full && len(todo) == 0 {
+		fmt.Fprintf(os.Stderr, "--full found no capture files to load under %s -- nothing loaded\n", root)
+		os.Exit(1)
+	}
 	sort.Strings(todo)
+
+	// A file not in the load log must not already be in the table: that is a load whose record
+	// was lost, and loading it again would hold its lines twice. (A --full run has an empty table.)
+	if !*full {
+		kept := todo[:0]
+		for _, path := range todo {
+			rel, _ := filepath.Rel(root, path)
+			n, err := chparam.Count(ctx, conn, *table, "file_path = {p:String}", chparam.String("p", rel))
+			switch {
+			case err != nil:
+				fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for it: %v\n", rel, *table, err)
+				unchecked++
+			case n > 0:
+				fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %d rows from it but the load log has no record\n", rel, *table, n)
+				refused++
+			default:
+				kept = append(kept, path)
+			}
+		}
+		todo = kept
+	}
 
 	type result struct {
 		rel       string
@@ -424,8 +506,10 @@ func main() {
 			fmt.Printf("  %s: gzip stream cut short (crashed hour) -- %d lines readable, loaded as such\n", r.rel, len(r.rows))
 		}
 		b.add(r.rel, r.rows)
-		b.entries = append(b.entries, watermark.LogEntry{FilePath: r.rel, FileSize: uint64(r.size),
-			RowCount: uint64(len(r.rows)), ElapsedMs: uint32(r.elapsed.Milliseconds())})
+		// One row per line, nothing rejected: read = loaded.
+		b.entries = append(b.entries, watermark.Load{FilePath: r.rel, FileSize: uint64(r.size),
+			RowsRead: uint64(len(r.rows)), RowsLoaded: uint64(len(r.rows)), Rejects: map[string]uint64{},
+			ElapsedMs: uint32(r.elapsed.Milliseconds())})
 		loaded++
 		rows += len(r.rows)
 		if b.rows >= *batchSz {
@@ -444,6 +528,14 @@ func main() {
 		onDisk, done, active, loaded, rows, truncated)
 	if failed > 0 {
 		fmt.Fprintf(os.Stderr, "%d file(s) could not be read -- not loaded, not watermarked\n", failed)
+	}
+	if refused > 0 {
+		fmt.Fprintf(os.Stderr, "%d file(s) refused: rows in the table without a load record (reload)\n", refused)
+	}
+	if unchecked > 0 {
+		fmt.Fprintf(os.Stderr, "%d file(s) not loaded: the check for rows already in the table failed (the next run tries again)\n", unchecked)
+	}
+	if failed > 0 || refused > 0 || unchecked > 0 {
 		os.Exit(1)
 	}
 }

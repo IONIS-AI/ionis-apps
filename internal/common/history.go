@@ -1,0 +1,143 @@
+package common
+
+import (
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// FetchRecord is what we know about one fetch of a published file. LastModified is the server's
+// Last-Modified header as sent (empty when there was none): it is the publication time of what
+// the fetch holds, so a value's publication time is the LastModified of the first fetch that
+// holds it.
+type FetchRecord struct {
+	File         string `json:"file"`
+	URL          string `json:"url"`
+	FinalURL     string `json:"final_url"`
+	FetchedAt    string `json:"fetched_at"`
+	LastModified string `json:"last_modified"`
+	ETag         string `json:"etag"`
+	Bytes        int    `json:"bytes"`
+	SHA256       string `json:"sha256"`
+}
+
+// KeepFetch keeps one fetch for good: <root>/history/YYYY/MM/DD/HHMMSS-<name>.gz and its
+// .meta.json beside it, by fetch time (UTC). A published series is replaced in place by its
+// publisher, so the copy at the top of <root> (which the ingesters read) only ever holds the
+// latest; these hold every one, and nothing here is ever overwritten. A fetch identical to the
+// last one kept is not kept again (it returns ""): the first fetch holding a value is the one that
+// dates it, and the frequent downloads would otherwise store the same bytes every few minutes.
+func KeepFetch(root, name, src string, resp *http.Response, body []byte, fetched time.Time) (string, error) {
+	sum := sha256.Sum256(body)
+	if last, ok := lastKept(filepath.Join(root, "history"), name); ok && last.SHA256 == hex.EncodeToString(sum[:]) {
+		return "", nil
+	}
+	t := fetched.UTC()
+	dir := filepath.Join(root, "history", t.Format("2006"), t.Format("01"), t.Format("02"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	base := filepath.Join(dir, t.Format("150405")+"-"+name)
+	rec := FetchRecord{File: name, URL: safeURL(src), FetchedAt: t.Format(time.RFC3339), Bytes: len(body), SHA256: hex.EncodeToString(sum[:])}
+	if resp != nil {
+		rec.FinalURL = safeURL(resp.Request.URL.String())
+		rec.LastModified = resp.Header.Get("Last-Modified")
+		rec.ETag = resp.Header.Get("ETag")
+	}
+	meta, _ := json.MarshalIndent(rec, "", "  ")
+	if err := writeNew(base+".gz", func(f *os.File) error {
+		zw := gzip.NewWriter(f)
+		if _, err := zw.Write(body); err != nil {
+			return err
+		}
+		return zw.Close()
+	}); err != nil {
+		return "", err
+	}
+	if err := writeNew(base+".meta.json", func(f *os.File) error {
+		_, err := f.Write(append(meta, '\n'))
+		return err
+	}); err != nil {
+		os.Remove(base + ".gz") // ours, written a moment ago: a body without its record is no entry
+		return "", err
+	}
+	return base + ".gz", nil
+}
+
+// safeURL is a URL as kept on disk: without user:password, which a configured or redirected URL
+// could carry.
+func safeURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	return u.String()
+}
+
+// writeNew writes a file that must not exist yet, through a temp name and a hard link, so it is
+// never overwritten and never seen half-written.
+func writeNew(path string, fill func(*os.File) error) error {
+	tmp := path + ".partial"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if err := fill(f); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	defer os.Remove(tmp)
+	if err := os.Link(tmp, path); err != nil {
+		return fmt.Errorf("keep %s: %w (a fetch at the same second already kept?)", path, err)
+	}
+	return nil
+}
+
+// lastKept reads the record of the newest fetch of name kept under hist (YYYY/MM/DD, newest day first).
+func lastKept(hist, name string) (FetchRecord, bool) {
+	suffix := "-" + name + ".meta.json"
+	var walk func(dir string, depth int) (FetchRecord, bool)
+	walk = func(dir string, depth int) (FetchRecord, bool) {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return FetchRecord{}, false
+		}
+		names := make([]string, 0, len(ents))
+		for _, e := range ents {
+			if (depth < 3) == e.IsDir() {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Sort(sort.Reverse(sort.StringSlice(names)))
+		for _, n := range names {
+			if depth < 3 {
+				if r, ok := walk(filepath.Join(dir, n), depth+1); ok {
+					return r, true
+				}
+			} else if strings.HasSuffix(n, suffix) {
+				b, err := os.ReadFile(filepath.Join(dir, n))
+				var r FetchRecord
+				if err == nil && json.Unmarshal(b, &r) == nil {
+					return r, true
+				}
+			}
+		}
+		return FetchRecord{}, false
+	}
+	return walk(hist, 0)
+}

@@ -95,6 +95,7 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		Timeout: timeout,
 	}
 
+	fetched := time.Now()
 	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("HTTP GET failed: %w", err)
@@ -105,11 +106,16 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		return fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 	}
 
-	// Create temp file
-	tmpPath := destPath + ".tmp"
-	f, err := os.Create(tmpPath)
+	// A temp file of this run's own, so an overlapping run can't swap the bytes kept below.
+	f, err := os.CreateTemp(filepath.Dir(destPath), filepath.Base(destPath)+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("create file failed: %w", err)
+	}
+	tmpPath := f.Name()
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return fmt.Errorf("chmod failed: %w", err)
 	}
 
 	n, err := io.Copy(f, resp.Body)
@@ -118,6 +124,18 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("download failed: %w", err)
+	}
+
+	// Kept for good first, from this run's own bytes, with the server's Last-Modified (the
+	// publication time); unchanged content is not kept again. Then the live copy is replaced.
+	body, err := os.ReadFile(tmpPath)
+	if err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("re-read for history: %w", err)
+	}
+	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}
 
 	// Atomic rename
