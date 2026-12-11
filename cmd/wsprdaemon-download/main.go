@@ -824,7 +824,8 @@ func main() {
 	}
 	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
 	// reused connection that fails early, which would be a second request outside the pace.
-	f.client.Transport = &http.Transport{Proxy: http.ProxyFromEnvironment, DisableKeepAlives: true,
+	// Direct, never through a proxy: a proxy's CONNECT is a step the saved pace bound does not cover.
+	f.client.Transport = &http.Transport{Proxy: nil, DisableKeepAlives: true,
 		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
 		TLSHandshakeTimeout: tlsTimeout, ResponseHeaderTimeout: reqTimeout}
 	for _, s := range servers {
