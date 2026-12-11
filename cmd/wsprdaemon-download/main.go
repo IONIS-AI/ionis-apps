@@ -30,8 +30,8 @@
 //
 // SAFETY. A download is written under <dest>/.partial and becomes a file only by a rename, once its
 // Parquet footer reads and the bytes match Content-Length when one was sent, so a stopped run
-// leaves nothing half-written where the loader looks. Redirects are refused, and one run at a time
-// holds <dest>/.download.lock.
+// leaves nothing half-written where the loader looks. Redirects are refused, and one run at a time on
+// the machine holds /tmp/wsprdaemon-download.lock.
 //
 // Spot and noise data from WsprDaemon (https://wsprdaemon.org), CC BY 4.0.
 package main
@@ -118,6 +118,17 @@ type fetcher struct {
 	now       func() time.Time
 	sleep     func(context.Context, time.Duration) error
 	partial   string
+	statePath string // "" in tests that don't keep state
+}
+
+func (f *fetcher) persist() error {
+	if f.statePath == "" {
+		return nil
+	}
+	if err := f.saveState(f.statePath); err != nil {
+		return localError{err}
+	}
+	return nil
 }
 
 var errNoServer = errors.New("no server could deliver it")
@@ -220,6 +231,9 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 			}
 		}
 		f.lastStart = f.now()
+		if err := f.persist(); err != nil {
+			return FetchRecord{}, err
+		}
 		rec, rest, err := f.once(ctx, s, table, day, q, final)
 		if err == nil {
 			return rec, nil
@@ -232,6 +246,9 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 			return FetchRecord{}, err
 		}
 		s.restUntil = f.now().Add(rest)
+		if err := f.persist(); err != nil {
+			return FetchRecord{}, err
+		}
 		fmt.Printf("  %s %s: %s: %v; resting it %s\n", table, day, host(s.base), err, rest.Round(time.Second))
 		lastErr = err
 	}
@@ -374,18 +391,39 @@ func (f *fetcher) saveState(path string) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		os.Remove(tmp)
+	return replaceFile(path, append(b, '\n'))
+}
+
+// replaceFile writes data to path through a temp file it creates itself in the same folder (never
+// a predictable name, which could already be a link to something else), then renames it over path.
+func replaceFile(path string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	_, err = f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(tmp, 0o644)
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 // otherSource names a folder under dest the loader would also load as spots or noise (it loads
 // every spots* and noise* folder), such as the old minute 0-9 extract: full days beside it would
 // put the same spots in the table twice.
-func otherSource(dest string) (string, error) {
+// The loader also walks into subfolders, so a folder inside spots/ or noise/ counts too. Only the
+// tables being fetched are checked: noise files can't duplicate spots.
+func otherSource(dest string, which []string) (string, error) {
 	ents, err := os.ReadDir(dest)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
@@ -393,10 +431,23 @@ func otherSource(dest string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, e := range ents {
-		n := e.Name()
-		if (strings.HasPrefix(n, "spots") || strings.HasPrefix(n, "noise")) && n != "spots" && n != "noise" {
-			return n, nil
+	for _, t := range which {
+		for _, e := range ents {
+			if n := e.Name(); strings.HasPrefix(n, t) && n != t {
+				return n, nil
+			}
+		}
+		sub, err := os.ReadDir(filepath.Join(dest, t))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		for _, e := range sub {
+			if e.IsDir() {
+				return filepath.Join(t, e.Name()), nil
+			}
 		}
 	}
 	return "", nil
@@ -407,12 +458,7 @@ func writeRecord(path string, rec FetchRecord) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".part"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
+	return replaceFile(path, append(b, '\n'))
 }
 
 func host(base string) string {
@@ -475,7 +521,7 @@ func sortDays(ds []day) {
 }
 
 func lock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o644)
+	f, err := common.OpenLock(path)
 	if err != nil {
 		return nil, err
 	}
@@ -564,7 +610,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "wsprdaemon-download: "+format+"\n", a...)
 		os.Exit(1)
 	}
-	if n, err := otherSource(dest); err != nil {
+	if n, err := otherSource(dest, want); err != nil {
 		fail("%v", err)
 	} else if n != "" {
 		fail("%s/%s is also loaded as WsprDaemon data; full days beside it would load its spots twice. "+
@@ -581,7 +627,8 @@ func main() {
 			}
 		}
 		var err error
-		if lk, err = lock(filepath.Join(dest, ".download.lock")); err != nil {
+		// One run on this machine at a time, whatever its -dest: the pace is a total, not per folder.
+		if lk, err = lock(filepath.Join("/tmp", "wsprdaemon-download.lock")); err != nil {
 			fail("%v", err)
 		}
 		defer lk.Close()
@@ -629,11 +676,15 @@ func main() {
 		}},
 		pace: *pace, now: time.Now, sleep: sleepCtx, partial: partial,
 	}
+	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
+	// reused connection that fails early, which would be a second request outside the pace.
+	f.client.Transport = &http.Transport{Proxy: http.ProxyFromEnvironment, DisableKeepAlives: true,
+		TLSHandshakeTimeout: 30 * time.Second, ResponseHeaderTimeout: reqTimeout}
 	for _, s := range servers {
 		f.servers = append(f.servers, &server{base: s})
 	}
-	statePath := filepath.Join(dest, ".download-state.json")
-	if err := f.loadState(statePath); err != nil {
+	f.statePath = filepath.Join(dest, ".download-state.json")
+	if err := f.loadState(f.statePath); err != nil {
 		fail("%v", err)
 	}
 
@@ -641,8 +692,8 @@ func main() {
 	code := 0
 	for _, d := range todo {
 		rec, err := f.fetchDay(ctx, d.table, d.date, d.path)
-		if serr := f.saveState(statePath); serr != nil && err == nil {
-			err = localError{serr}
+		if serr := f.persist(); serr != nil && err == nil {
+			err = serr
 		}
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "wsprdaemon-download: %s %s: %v; stopping (rerun to resume)\n", d.table, d.date, err)

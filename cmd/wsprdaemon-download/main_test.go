@@ -348,14 +348,53 @@ func TestOtherSourceFolderIsFound(t *testing.T) {
 	for _, d := range []string{"spots", "noise", ".partial"} {
 		os.MkdirAll(filepath.Join(dest, d), 0o755)
 	}
-	if n, err := otherSource(dest); n != "" || err != nil {
+	both := []string{"spots", "noise"}
+	if n, err := otherSource(dest, both); n != "" || err != nil {
 		t.Fatalf("%q %v", n, err)
 	}
 	os.MkdirAll(filepath.Join(dest, "spots-minute-0-9"), 0o755)
-	if n, _ := otherSource(dest); n != "spots-minute-0-9" {
+	if n, _ := otherSource(dest, both); n != "spots-minute-0-9" {
 		t.Fatalf("found %q", n)
 	}
-	if n, err := otherSource(filepath.Join(dest, "none")); n != "" || err != nil {
+	if n, err := otherSource(dest, []string{"noise"}); n != "" || err != nil {
+		t.Fatalf("noise only, beside a spots extract: %q %v", n, err)
+	}
+	os.RemoveAll(filepath.Join(dest, "spots-minute-0-9"))
+	os.MkdirAll(filepath.Join(dest, "spots", "legacy"), 0o755)
+	if n, _ := otherSource(dest, both); n != filepath.Join("spots", "legacy") {
+		t.Fatalf("a folder inside spots/: found %q", n)
+	}
+	if n, err := otherSource(filepath.Join(dest, "none"), both); n != "" || err != nil {
 		t.Fatalf("missing dest: %q %v", n, err)
+	}
+}
+
+// A 429's rest is on disk before the next server is asked, so a run killed mid-failover still
+// honours it when restarted.
+func TestRestIsSavedBeforeFailover(t *testing.T) {
+	body := fixture(t)
+	state := filepath.Join(t.TempDir(), "state.json")
+	var sawRest atomic.Bool
+	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "900")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer lim.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := os.ReadFile(state)
+		var st restState
+		if json.Unmarshal(b, &st) == nil && len(st.RestUntil) == 1 {
+			sawRest.Store(true)
+		}
+		w.Write(body)
+	}))
+	defer ok.Close()
+	f, _ := newFetcher(t, lim.URL, ok.URL)
+	f.statePath = state
+	if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "a.parquet")); err != nil {
+		t.Fatal(err)
+	}
+	if !sawRest.Load() {
+		t.Fatal("the rest was not on disk when the next server was asked")
 	}
 }
