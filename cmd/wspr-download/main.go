@@ -120,11 +120,22 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 	}
 
 	n, err := io.Copy(f, resp.Body)
+	if err == nil {
+		err = f.Sync()
+	}
 	f.Close()
 
 	if err != nil {
 		os.Remove(tmpPath)
 		return 0, fmt.Errorf("write: %w", err)
+	}
+
+	// A monthly archive only grows. If the server now sends LESS than we hold, keep ours: on
+	// 2026-05-24 a 2.28 GB wsprspots-2026-05.csv.gz was replaced by a 14 MB one and May 2-21 lost
+	// their only raw copy. Even with --force.
+	if old, statErr := os.Stat(destPath); statErr == nil && n < old.Size() {
+		os.Remove(tmpPath)
+		return 0, fmt.Errorf("%w: server sent %d bytes, we hold %d; kept ours", errShrank, n, old.Size())
 	}
 
 	if err := os.Rename(tmpPath, destPath); err != nil {
@@ -139,6 +150,9 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 
 	return n, nil
 }
+
+// errShrank: the server's copy is smaller than ours, so ours was kept.
+var errShrank = errors.New("refused a smaller copy")
 
 // errNotPublished marks an archive wsprnet.org has not published. It is NOT a failure:
 // generateFileList always enumerates through the CURRENT month, so the in-progress month
