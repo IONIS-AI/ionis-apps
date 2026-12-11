@@ -465,7 +465,7 @@ files:
 		}
 		// Every day the file touches, by its name and by its rows' times, must be held by no other
 		// file, by either measure: checked before anything of it is inserted.
-		touches, err := wdlayout.Days(path)
+		touches, _, err := wdlayout.Days(path)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  FAIL %s: reading its rows' times: %v\n", rel, err)
 			failed++
