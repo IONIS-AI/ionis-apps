@@ -26,6 +26,7 @@ import (
 	"archive/zip"
 	"context"
 	"encoding/csv"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -56,26 +57,24 @@ const DefaultWorkers = 8
 // identifier is what -db, -table and -log-table may be: they are written into SQL.
 var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
-// fileResult is one zip read in full: its rows, and the reconciliation record to log once inserted.
-type fileResult struct {
-	rows []rbn.Row
-	load watermark.Load
-}
+// BatchRows bounds memory: a file is inserted in blocks of this many rows, never held whole (the
+// largest RBN day, 2026-11-28, has about 8 million spots).
+const BatchRows = 500_000
 
-// readZIP reads and converts one day's file. It touches no database.
-func readZIP(zipPath, relPath string) (fileResult, error) {
-	var res fileResult
+// scan reads one day's file and passes each converted row to emit (nil: count only). It returns the
+// reconciliation record and the time range of the rows it would load. It touches no database.
+func scan(ctx context.Context, zipPath, relPath string, emit func(rbn.Row) error) (load watermark.Load, lo, hi time.Time, err error) {
 	fi, err := os.Stat(zipPath)
 	if err != nil {
-		return res, err
+		return load, lo, hi, err
 	}
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		return res, err
+		return load, lo, hi, err
 	}
 	defer zr.Close()
 	day := strings.TrimSuffix(filepath.Base(zipPath), ".zip")
-	res.load = watermark.Load{FilePath: relPath, FileSize: uint64(fi.Size()), Rejects: map[string]uint64{}}
+	load = watermark.Load{FilePath: relPath, FileSize: uint64(fi.Size()), Rejects: map[string]uint64{}}
 
 	var own []*zip.File
 	for _, m := range zr.File {
@@ -84,54 +83,69 @@ func readZIP(zipPath, relPath string) (fileResult, error) {
 		}
 	}
 	if len(own) != 1 {
-		return res, fmt.Errorf("%d members, none (or several) named %s.csv", len(zr.File), day)
+		return load, lo, hi, fmt.Errorf("%d members, none (or several) named %s.csv", len(zr.File), day)
 	}
 	for _, m := range zr.File {
 		rc, err := m.Open()
 		if err != nil {
-			return res, fmt.Errorf("%s: %w", m.Name, err)
+			return load, lo, hi, fmt.Errorf("%s: %w", m.Name, err)
 		}
-		err = readMember(rc, m == own[0], &res)
+		cr := csv.NewReader(rc)
+		cr.FieldsPerRecord = -1
+		cr.LazyQuotes = true
+		cr.ReuseRecord = true
+		err = func() error {
+			for n := 0; ; n++ {
+				if n%100_000 == 0 && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				rec, err := cr.Read()
+				if err == io.EOF {
+					return nil
+				}
+				var pe *csv.ParseError
+				if errors.As(err, &pe) {
+					// The CSV layer could not split a line: count it (0 in the archive today).
+					load.RowsRead++
+					load.Rejects["csv unreadable"]++
+					continue
+				}
+				if err != nil {
+					return err // the zip itself (a bad checksum, a short read): the file fails
+				}
+				if rbn.Header(rec) {
+					continue
+				}
+				load.RowsRead++
+				if m != own[0] {
+					load.Rejects["member for another day"]++
+					continue
+				}
+				row, reason := rbn.Convert(rec)
+				if reason != "" {
+					load.Rejects[reason]++
+					continue
+				}
+				load.RowsLoaded++
+				if lo.IsZero() || row.Timestamp.Before(lo) {
+					lo = row.Timestamp
+				}
+				if row.Timestamp.After(hi) {
+					hi = row.Timestamp
+				}
+				if emit != nil {
+					if err := emit(row); err != nil {
+						return err
+					}
+				}
+			}
+		}()
 		rc.Close()
 		if err != nil {
-			return res, fmt.Errorf("%s: %w", m.Name, err)
+			return load, lo, hi, fmt.Errorf("%s: %w", m.Name, err)
 		}
 	}
-	return res, nil
-}
-
-func readMember(r io.Reader, load bool, res *fileResult) error {
-	cr := csv.NewReader(r)
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = true
-	cr.ReuseRecord = true
-	for {
-		rec, err := cr.Read()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			// The CSV layer could not split a line; count it rather than stop (0 in the archive today).
-			res.load.RowsRead++
-			res.load.Rejects["csv unreadable"]++
-			continue
-		}
-		if rbn.Header(rec) {
-			continue
-		}
-		res.load.RowsRead++
-		if !load {
-			res.load.Rejects["member for another day"]++
-			continue
-		}
-		row, reason := rbn.Convert(rec)
-		if reason != "" {
-			res.load.Rejects[reason]++
-			continue
-		}
-		res.rows = append(res.rows, row)
-		res.load.RowsLoaded++
-	}
+	return load, lo, hi, nil
 }
 
 func input(rows []rbn.Row) proto.Input {
@@ -174,45 +188,59 @@ func count(ctx context.Context, conn *ch.Client, query string) (uint64, error) {
 	return col.Row(0), nil
 }
 
-// loadFile reads, checks, inserts and logs one file.
+// loadFile checks, inserts and logs one file. A first pass only counts, so the time range can be
+// checked before anything is inserted; the second inserts in blocks of BatchRows. If an insert fails
+// part-way, the rows already sent stay and the file is not logged, so the next run refuses the file
+// until they are removed: loud, never a silent second copy.
 func loadFile(ctx context.Context, conn *ch.Client, zipPath, relPath, table, logTable string) (watermark.Load, error) {
 	start := time.Now()
-	res, err := readZIP(zipPath, relPath)
+	load, lo, hi, err := scan(ctx, zipPath, relPath, nil)
 	if err != nil {
-		return res.load, err
+		return load, err
 	}
-	if len(res.rows) > 0 {
-		lo, hi := res.rows[0].Timestamp, res.rows[0].Timestamp
-		for _, r := range res.rows {
-			if r.Timestamp.Before(lo) {
-				lo = r.Timestamp
-			}
-			if r.Timestamp.After(hi) {
-				hi = r.Timestamp
-			}
-		}
+	if load.RowsLoaded > 0 {
 		held, err := count(ctx, conn, fmt.Sprintf("SELECT count() AS c FROM %s WHERE timestamp BETWEEN %d AND %d", table, lo.Unix(), hi.Unix()))
 		if err != nil {
-			return res.load, fmt.Errorf("checking for rows already held: %w", err)
+			return load, fmt.Errorf("checking for rows already held: %w", err)
 		}
 		if held > 0 {
-			return res.load, fmt.Errorf("%s already holds %d rows in %s..%s but the log has no record of this file; "+
+			return load, fmt.Errorf("%s already holds %d rows in %s..%s but the log has no record of this file; "+
 				"remove them first (refusing to load a second copy)", table, held, lo.UTC().Format(time.DateTime), hi.UTC().Format(time.DateTime))
 		}
-		err = conn.Do(ctx, ch.Query{
-			Body:     fmt.Sprintf("INSERT INTO %s (timestamp, de_call, de_pfx, de_cont, frequency, band, dx_call, dx_pfx, dx_cont, spot_type, snr, speed, tx_mode) VALUES", table),
-			Input:    input(res.rows),
-			Settings: []ch.Setting{ch.SettingInt("max_insert_block_size", len(res.rows)+1)},
+		body := fmt.Sprintf("INSERT INTO %s (timestamp, de_call, de_pfx, de_cont, frequency, band, dx_call, dx_pfx, dx_cont, spot_type, snr, speed, tx_mode) VALUES", table)
+		var batch []rbn.Row
+		flush := func() error {
+			if len(batch) == 0 {
+				return nil
+			}
+			if err := conn.Do(ctx, ch.Query{Body: body, Input: input(batch)}); err != nil {
+				return fmt.Errorf("insert: %w", err)
+			}
+			batch = batch[:0]
+			return nil
+		}
+		again, _, _, err := scan(ctx, zipPath, relPath, func(r rbn.Row) error {
+			batch = append(batch, r)
+			if len(batch) >= BatchRows {
+				return flush()
+			}
+			return nil
 		})
+		if err == nil {
+			err = flush()
+		}
 		if err != nil {
-			return res.load, fmt.Errorf("insert: %w", err)
+			return load, err
+		}
+		if again.RowsRead != load.RowsRead || again.RowsLoaded != load.RowsLoaded {
+			return load, fmt.Errorf("the file changed while loading (%d rows, then %d)", load.RowsRead, again.RowsRead)
 		}
 	}
-	res.load.ElapsedMs = uint32(time.Since(start).Milliseconds())
-	if err := watermark.InsertLoads(ctx, conn, logTable, []watermark.Load{res.load}); err != nil {
-		return res.load, fmt.Errorf("inserted %d rows but could not log them: %w", res.load.RowsLoaded, err)
+	load.ElapsedMs = uint32(time.Since(start).Milliseconds())
+	if err := watermark.InsertLoads(ctx, conn, logTable, []watermark.Load{load}); err != nil {
+		return load, fmt.Errorf("inserted %d rows but could not log them: %w", load.RowsLoaded, err)
 	}
-	return res.load, nil
+	return load, nil
 }
 
 func relPathFrom(srcDir, fullPath string) string {
@@ -254,6 +282,9 @@ func main() {
 	fullMode := flag.Bool("full", false, "Load every file into an EMPTY table and log (a reload built alongside, then swapped in)")
 	dryRun := flag.Bool("dry-run", false, "List files that would be loaded, then exit")
 	flag.Parse()
+	if *workers < 1 {
+		log.Fatalf("-workers must be at least 1")
+	}
 
 	v, err := common.ResolvePath(*src, "IONIS_RBN_DATA_DIR", "src", "RBN archive directory")
 	if err != nil {
@@ -309,6 +340,9 @@ func main() {
 	if err != nil {
 		log.Fatalf("file discovery: %v", err)
 	}
+	if len(files) == 0 {
+		log.Fatalf("no RBN files under %s: is the archive mounted?", *src)
+	}
 	wm, err := watermark.LoadWatermarkTable(ctx, *host, logFQN)
 	if err != nil {
 		log.Fatalf("load log: %v", err)
@@ -327,23 +361,23 @@ func main() {
 		return
 	}
 
+	// Every worker connects before any file is handed out: a worker that cannot connect must not
+	// take files and fail them while others could have loaded them.
+	conns := make([]*ch.Client, *workers)
+	for i := range conns {
+		if conns[i], err = ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4}); err != nil {
+			log.Fatalf("ClickHouse (worker %d): %v", i, err)
+		}
+		defer conns[i].Close()
+	}
 	var loaded, rejected, failed, done atomic.Uint64
 	start := time.Now()
 	jobs := make(chan string)
 	var wg sync.WaitGroup
-	for i := 0; i < *workers; i++ {
+	for _, c := range conns {
 		wg.Add(1)
-		go func() {
+		go func(c *ch.Client) {
 			defer wg.Done()
-			c, err := ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4})
-			if err != nil {
-				log.Printf("ClickHouse: %v", err)
-				for range jobs {
-					failed.Add(1)
-				}
-				return
-			}
-			defer c.Close()
 			for fp := range jobs {
 				rel := relPathFrom(*src, fp)
 				l, err := loadFile(ctx, c, fp, rel, tableFQN, logFQN)
@@ -359,7 +393,7 @@ func main() {
 					log.Printf("[%s] %d loaded, rejected %v", rel, l.RowsLoaded, l.Rejects)
 				}
 			}
-		}()
+		}(c)
 	}
 	for _, fp := range todo {
 		if ctx.Err() != nil {

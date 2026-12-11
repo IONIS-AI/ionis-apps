@@ -48,7 +48,9 @@ func Convert(f []string) (r Row, reason string) {
 	if err != nil {
 		return r, "timestamp invalid"
 	}
-	r.Timestamp = ts
+	if r.Timestamp = ts; !units.DateTimeFits(ts) {
+		return r, "timestamp out of range"
+	}
 	r.DeCall, r.DePfx, r.DxCall, r.DxPfx, r.SpotType = f[0], f[1], f[5], f[6], f[8]
 	if r.DeCont = f[2]; len(r.DeCont) > ContWidth {
 		return r, "de_cont too long"
