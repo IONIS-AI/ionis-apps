@@ -363,7 +363,7 @@ func main() {
 	}
 	for _, t := range []string{*spotsTable, *noiseTable} {
 		db, tab, _ := chparam.SplitTable(t)
-		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"wd_ingested_at": "DateTime", "file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
+		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
 			fail("%v", err)
 		}
 	}
