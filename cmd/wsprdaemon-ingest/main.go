@@ -113,15 +113,39 @@ func insertQuery(table string, cols []col) string {
 		table, list, list, strings.Join(structure, ", "))
 }
 
-// loadedDays reads, once, which files each day of a table holds rows from: day -> file paths. A day
+// heldDays reads which files hold rows for the given days of a table: day -> file paths. A day
 // counts as held both by the file named for it and by any file with rows timed in it, so a file
-// whose rows run past midnight also holds the next day.
-func loadedDays(ctx context.Context, conn *ch.Client, table string) (map[string]map[string]bool, error) {
+// whose rows run past midnight also holds the next day. It reads only around those days: rows by
+// time through the table's sort key, and the day each file was named for. A file path alone
+// (days nil, path set) gives the days that file's rows are timed in.
+func heldDays(ctx context.Context, conn *ch.Client, table string, days []string, path string) (map[string]map[string]bool, error) {
 	out := map[string]map[string]bool{}
 	d, p := new(proto.ColStr), new(proto.ColStr)
+	var body string
+	var params []proto.Parameter
+	if path != "" {
+		body = "SELECT DISTINCT toString(toDate(time, 'UTC')) AS d, CAST(file_path AS String) AS p FROM " + table +
+			" WHERE file_path = {p:String}"
+		params = []proto.Parameter{chparam.String("p", path)}
+	} else {
+		if len(days) == 0 {
+			return out, nil
+		}
+		sorted := append([]string(nil), days...)
+		sort.Strings(sorted)
+		lo, _ := time.Parse("2006-01-02", sorted[0])
+		hi, _ := time.Parse("2006-01-02", sorted[len(sorted)-1])
+		const set = "(SELECT toDate(arrayJoin(splitByChar(',', {ds:String}))))"
+		body = "SELECT toString(d) AS d, CAST(p AS String) AS p FROM (" +
+			"SELECT toDate(time, 'UTC') AS d, file_path AS p FROM " + table +
+			" WHERE time >= toDateTime({lo:String}, 'UTC') AND time < toDateTime({hi:String}, 'UTC') AND d IN " + set + " GROUP BY d, p" +
+			" UNION ALL SELECT fetched_day AS d, file_path AS p FROM " + table + " WHERE fetched_day IN " + set + " GROUP BY d, p" +
+			") GROUP BY d, p"
+		params = []proto.Parameter{chparam.String("ds", strings.Join(sorted, ",")),
+			chparam.String("lo", lo.Format("2006-01-02")+" 00:00:00"), chparam.String("hi", hi.AddDate(0, 0, 1).Format("2006-01-02")+" 00:00:00")}
+	}
 	err := conn.Do(ctx, ch.Query{
-		Body: "SELECT toString(arrayJoin([fetched_day, toDate(time, 'UTC')])) AS d, CAST(file_path AS String) AS p FROM " +
-			table + " GROUP BY d, p",
+		Body: body, Parameters: params,
 		Result: proto.Results{{Name: "d", Data: d}, {Name: "p", Data: p}},
 		OnResult: func(context.Context, proto.Block) error {
 			for i := 0; i < d.Rows(); i++ {
@@ -353,17 +377,22 @@ func main() {
 		}
 	}
 	occupied := map[string]map[string]map[string]bool{}
-	pending := map[string]bool{}
+	pending := map[string][]string{} // table kind -> the days of its files to load
 	for _, path := range todo {
 		rel, _ := filepath.Rel(root, path)
-		k, _ := kind(filepath.ToSlash(rel))
-		pending[k] = true
+		rel = filepath.ToSlash(rel)
+		k, _ := kind(rel)
+		if day := dayOf(rel); day != "" {
+			if _, err := time.Parse("2006-01-02", day); err == nil {
+				pending[k] = append(pending[k], day)
+			}
+		}
 	}
 	for k, t := range tables {
-		if !pending[k] {
+		if len(pending[k]) == 0 {
 			continue // nothing to load into it, so nothing to look up
 		}
-		m, err := loadedDays(ctx, conn, t)
+		m, err := heldDays(ctx, conn, t, pending[k], "")
 		if err != nil {
 			fail("reading which days %s holds: %v -- nothing loaded", t, err)
 		}
@@ -461,10 +490,19 @@ files:
 			fail("  FAIL %s: load log: %v (its rows are in %s without a record: the next run refuses it; reload)", rel, err, table)
 		}
 		fmt.Printf("  %s: %d rows\n", rel, after)
-		if occupied[k][day] == nil {
-			occupied[k][day] = map[string]bool{}
+		// Every day its rows are timed in is now held by it, as well as the day it is named for, so a
+		// later file in this run is checked against the same as a later run would be.
+		held, err := heldDays(ctx, conn, table, nil, rel)
+		if err != nil {
+			fail("  FAIL %s: reading the days it holds: %v -- loaded and recorded; stopped so no later file is checked without it", rel, err)
 		}
-		occupied[k][day][rel] = true
+		held[day] = map[string]bool{rel: true}
+		for d := range held {
+			if occupied[k][d] == nil {
+				occupied[k][d] = map[string]bool{}
+			}
+			occupied[k][d][rel] = true
+		}
 		loaded++
 		rows += after
 	}

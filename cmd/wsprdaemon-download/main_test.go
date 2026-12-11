@@ -289,7 +289,7 @@ func TestPlanSkipsWhatIsOnDiskAndInterleaves(t *testing.T) {
 	for _, p := range []string{"spots/2020-03-29.parquet", "noise/2020-06-02.parquet"} {
 		os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755)
 		os.WriteFile(filepath.Join(dest, p), fixtureFor(t, filepath.Dir(p)), 0o644)
-		writeRecord(filepath.Join(dest, p)+".fetch.json", FetchRecord{Table: filepath.Dir(p), Day: strings.TrimSuffix(filepath.Base(p), ".parquet"), Rows: 25})
+		writeRecord(filepath.Join(dest, p)+".fetch.json", FetchRecord{Table: filepath.Dir(p), Day: strings.TrimSuffix(filepath.Base(p), ".parquet"), Rows: 25, Bytes: int64(len(fixtureFor(t, filepath.Dir(p))))})
 	}
 	last, _ := time.Parse("2006-01-02", "2020-06-02")
 	todo, have, err := plan(dest, []string{"spots", "noise"}, time.Time{}, last)
@@ -484,7 +484,8 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 // A file on disk that no longer reads, or is in the wrong layout, stops the plan with its name.
 func TestPlanReportsDamagedFiles(t *testing.T) {
 	last, _ := time.Parse("2006-01-02", "2020-06-01")
-	good := FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 25}
+	n := int64(len(fixture(t)))
+	good := FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 25, Bytes: n}
 	for name, c := range map[string]struct {
 		data []byte
 		rec  *FetchRecord
