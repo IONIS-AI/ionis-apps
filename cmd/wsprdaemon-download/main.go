@@ -517,6 +517,22 @@ func otherSource(dest string, which []string) (string, error) {
 	return "", nil
 }
 
+// ownRecord checks the fetch record beside a file: this table and day, the same row count.
+func ownRecord(path, table, day string, rows int64) error {
+	b, err := os.ReadFile(path + ".fetch.json")
+	if err != nil {
+		return fmt.Errorf("no fetch record from wsprdaemon-download beside it (%v)", err)
+	}
+	var rec FetchRecord
+	if err := json.Unmarshal(b, &rec); err != nil {
+		return fmt.Errorf("its fetch record does not read: %v", err)
+	}
+	if rec.Table != table || rec.Day != day || rec.Rows != rows {
+		return fmt.Errorf("its fetch record is for %s %s with %d rows, not %s %s with %d", rec.Table, rec.Day, rec.Rows, table, day, rows)
+	}
+	return nil
+}
+
 func writeRecord(path string, rec FetchRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -568,6 +584,11 @@ func plan(dest string, which []string, from, last time.Time) ([]day, int, error)
 				}
 				if err == nil && meta.Rows < 0 {
 					err = fmt.Errorf("the footer gives %d rows", meta.Rows)
+				}
+				// Done only if this program fetched it, as a whole day: its own record says so. A
+				// file put here another way (the minute 0-9 extract, say) passes the checks above.
+				if err == nil {
+					err = ownRecord(p, t, d.Format("2006-01-02"), meta.Rows)
 				}
 				if err != nil {
 					return nil, 0, fmt.Errorf("%s is on disk but not a good file: %v (move it aside to fetch the day again)", p, err)

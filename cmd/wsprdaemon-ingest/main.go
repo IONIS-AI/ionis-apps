@@ -113,12 +113,15 @@ func insertQuery(table string, cols []col) string {
 		table, list, list, strings.Join(structure, ", "))
 }
 
-// loadedDays reads, once, which file each day of a table was loaded from: day -> file paths.
+// loadedDays reads, once, which files each day of a table holds rows from: day -> file paths. A day
+// counts as held both by the file named for it and by any file with rows timed in it, so a file
+// whose rows run past midnight also holds the next day.
 func loadedDays(ctx context.Context, conn *ch.Client, table string) (map[string]map[string]bool, error) {
 	out := map[string]map[string]bool{}
 	d, p := new(proto.ColStr), new(proto.ColStr)
 	err := conn.Do(ctx, ch.Query{
-		Body:   "SELECT toString(fetched_day) AS d, CAST(file_path AS String) AS p FROM " + table + " GROUP BY d, p",
+		Body: "SELECT toString(arrayJoin([fetched_day, toDate(time, 'UTC')])) AS d, CAST(file_path AS String) AS p FROM " +
+			table + " GROUP BY d, p",
 		Result: proto.Results{{Name: "d", Data: d}, {Name: "p", Data: p}},
 		OnResult: func(context.Context, proto.Block) error {
 			for i := 0; i < d.Rows(); i++ {
@@ -350,7 +353,16 @@ func main() {
 		}
 	}
 	occupied := map[string]map[string]map[string]bool{}
+	pending := map[string]bool{}
+	for _, path := range todo {
+		rel, _ := filepath.Rel(root, path)
+		k, _ := kind(filepath.ToSlash(rel))
+		pending[k] = true
+	}
 	for k, t := range tables {
+		if !pending[k] {
+			continue // nothing to load into it, so nothing to look up
+		}
 		m, err := loadedDays(ctx, conn, t)
 		if err != nil {
 			fail("reading which days %s holds: %v -- nothing loaded", t, err)

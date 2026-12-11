@@ -289,6 +289,7 @@ func TestPlanSkipsWhatIsOnDiskAndInterleaves(t *testing.T) {
 	for _, p := range []string{"spots/2020-03-29.parquet", "noise/2020-06-02.parquet"} {
 		os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755)
 		os.WriteFile(filepath.Join(dest, p), fixtureFor(t, filepath.Dir(p)), 0o644)
+		writeRecord(filepath.Join(dest, p)+".fetch.json", FetchRecord{Table: filepath.Dir(p), Day: strings.TrimSuffix(filepath.Base(p), ".parquet"), Rows: 25})
 	}
 	last, _ := time.Parse("2006-01-02", "2020-06-02")
 	todo, have, err := plan(dest, []string{"spots", "noise"}, time.Time{}, last)
@@ -483,10 +484,24 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 // A file on disk that no longer reads, or is in the wrong layout, stops the plan with its name.
 func TestPlanReportsDamagedFiles(t *testing.T) {
 	last, _ := time.Parse("2006-01-02", "2020-06-01")
-	for name, data := range map[string][]byte{"cut": fixture(t)[:500], "wrong layout": fixtureFor(t, "noise")} {
+	good := FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 25}
+	for name, c := range map[string]struct {
+		data []byte
+		rec  *FetchRecord
+	}{
+		"cut":               {fixture(t)[:500], &good},
+		"wrong layout":      {fixtureFor(t, "noise"), &good},
+		"no fetch record":   {fixture(t), nil},
+		"record's rows":     {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-01", Rows: 24}},
+		"record of another": {fixture(t), &FetchRecord{Table: "spots", Day: "2020-04-02", Rows: 25}},
+	} {
 		dest := t.TempDir()
 		os.MkdirAll(filepath.Join(dest, "spots"), 0o755)
-		os.WriteFile(filepath.Join(dest, "spots", "2020-04-01.parquet"), data, 0o644)
+		f := filepath.Join(dest, "spots", "2020-04-01.parquet")
+		os.WriteFile(f, c.data, 0o644)
+		if c.rec != nil {
+			writeRecord(f+".fetch.json", *c.rec)
+		}
 		if _, _, err := plan(dest, []string{"spots"}, time.Time{}, last); err == nil || !strings.Contains(err.Error(), "2020-04-01.parquet") {
 			t.Errorf("%s: %v", name, err)
 		}
