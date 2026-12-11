@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"log"
+	"math"
 	"net"
 	"os"
 	"os/signal"
@@ -118,15 +119,20 @@ type Stats struct {
 	LabelMismatches atomic.Uint64
 	OffYear         atomic.Uint64
 	FailedFiles     atomic.Uint64
-	GridsFound      atomic.Uint64
-	StartTime       time.Time
+	// MetaUnrecorded counts files whose log_metadata rows went in but whose load record didn't.
+	// log_metadata has no file key (by design), so a rerun can't tell they are there: a file with
+	// QSOs is refused by the bronze check, but one without would get a second row. Reload instead.
+	MetaUnrecorded atomic.Uint64
+	GridsFound     atomic.Uint64
+	StartTime      time.Time
 }
 
 // CabrilloHeaders holds parsed header values from a Cabrillo log.
 type CabrilloHeaders struct {
 	Callsign string
 	Contest  string
-	Grid     string // from GRID-LOCATOR or HQ-GRID-LOCATOR
+	Grid     string  // from GRID-LOCATOR or HQ-GRID-LOCATOR
+	Meta     logMeta // the header values contest.log_metadata keeps, and the QSO count
 }
 
 // QSO represents a single parsed contest QSO.
@@ -299,6 +305,34 @@ func baseCall(s string) string {
 	return best
 }
 
+// asciiUpper upper-cases a-z and leaves every other byte as it is. strings.ToUpper would replace
+// bytes that are not valid UTF-8 with U+FFFD, changing a value the log holds (SOURCE-5's callsigns)
+// without a trace; bronze keeps them as sent.
+func asciiUpper(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'a' && s[i] <= 'z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'a' && b[j] <= 'z' {
+					b[j] -= 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
+}
+
+// addPatch appends a tag once.
+func addPatch(patches []string, tag string) []string {
+	for _, p := range patches {
+		if p == tag {
+			return patches
+		}
+	}
+	return append(patches, tag)
+}
+
 func isCallsign(s string) bool {
 	return baseCall(s) != ""
 }
@@ -372,29 +406,51 @@ func parseQSOLine(fields []string, myCall, contestID string) (*QSO, error) {
 		if err != nil {
 			return nil, fmt.Errorf("bad freq %q: %w", f[0], err)
 		}
+		// frequency is UInt32 kHz: a value it can't hold is refused, never wrapped. ParseFloat also
+		// takes NaN and Inf, which no log means as a frequency.
+		if math.IsNaN(freqFloat) || freqFloat < 0 || freqFloat > math.MaxUint32 {
+			return nil, fmt.Errorf("bad freq %q: out of range", f[0])
+		}
 		freqKHz = uint64(freqFloat)
+		if float64(freqKHz) != freqFloat {
+			// The fraction of a kHz is dropped from the column; raw_line keeps it.
+			patches = append(patches, "frequency-fraction-dropped")
+		}
 	}
 
-	mode := strings.ToUpper(f[1])
+	mode := asciiUpper(f[1])
+	if mode != f[1] {
+		patches = append(patches, "mode-upcased")
+	}
 
-	// Parse date + time → timestamp
-	// Strip trailing 'Z' or 'z' from time (some logs use "1257Z" instead of "1257")
+	// Parse date + time → timestamp. Every change to the time text is tagged.
 	timeStr := strings.TrimRight(f[3], "Zz")
-	// Truncate 6-digit HHMMSS to 4-digit HHMM (some loggers emit seconds)
-	if len(timeStr) > 4 {
+	if timeStr != f[3] {
+		patches = append(patches, "time-z-dropped") // "1257Z"
+	}
+	switch {
+	case len(timeStr) == 6 && timeStr[4] >= '0' && timeStr[4] <= '5' && timeStr[5] >= '0' && timeStr[5] <= '9':
+		patches = append(patches, "time-seconds-dropped") // HHMMSS
+		timeStr = timeStr[:4]
+	case len(timeStr) > 4:
+		// 18105 cut to 1810 is a guess about which digit is extra; silver can refuse the tag.
+		patches = append(patches, "time-digits-cut")
 		timeStr = timeStr[:4]
 	}
-	// Zero-pad short times (old Cabrillo v1 logs may have "1" instead of "0001")
-	for len(timeStr) < 4 {
-		timeStr = "0" + timeStr
+	if len(timeStr) < 4 {
+		patches = append(patches, "time-zero-padded") // Cabrillo v1 "1" for "0001"
+		for len(timeStr) < 4 {
+			timeStr = "0" + timeStr
+		}
 	}
-	// Try ISO date first (2006-01-02), then MM/DD/YYYY (old Cabrillo v1)
+	// ISO date first (2006-01-02), then MM/DD/YYYY (old Cabrillo v1)
 	ts, err := time.Parse("2006-01-02 1504", f[2]+" "+timeStr)
 	if err != nil {
 		ts, err = time.Parse("01/02/2006 1504", f[2]+" "+timeStr)
 		if err != nil {
 			return nil, fmt.Errorf("bad timestamp %q %q: %w", f[2], f[3], err)
 		}
+		patches = append(patches, "date-us-format")
 	}
 
 	// THE LINE CARRIES THE LOGGING STATION, NOT THE HEADER. Cabrillo puts the sent
@@ -418,10 +474,14 @@ func parseQSOLine(fields []string, myCall, contestID string) (*QSO, error) {
 	//
 	// The only refusal is a field with nothing callsign-like in it at all -- the
 	// "*************" template placeholder -- which is not a spelling of a station.
-	logCall := strings.ToUpper(f[4])
+	logCall := asciiUpper(f[4])
+	if logCall != f[4] {
+		patches = addPatch(patches, "call-upcased")
+	}
 	if !hasAlnum(logCall) {
-		if mc := strings.ToUpper(strings.TrimSpace(myCall)); hasAlnum(mc) {
+		if mc := asciiUpper(strings.TrimSpace(myCall)); hasAlnum(mc) {
 			logCall = mc
+			patches = append(patches, "call-from-header")
 		} else {
 			return nil, fmt.Errorf("no logging station: %q", f[4])
 		}
@@ -463,13 +523,17 @@ func parseQSOLine(fields []string, myCall, contestID string) (*QSO, error) {
 	if theirIdx < 0 {
 		if i := specTheirCallIdx(contestID); i < len(f) && strings.TrimSpace(f[i]) != "" {
 			theirIdx = i
+			patches = append(patches, "their-call-positional")
 		}
 	}
 	if theirIdx < 0 {
 		return nil, fmt.Errorf("no their_call found")
 	}
 
-	theirCall := strings.ToUpper(f[theirIdx])
+	theirCall := asciiUpper(f[theirIdx])
+	if theirCall != f[theirIdx] {
+		patches = addPatch(patches, "call-upcased")
+	}
 
 	// Extract RST and exchange fields
 	rstSent := ""
@@ -590,6 +654,7 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 	// Whether this section has produced a QSO yet. A boundary marker only ENDS a log
 	// that actually contained QSOs -- see closeSection.
 	sectionHasQSO := false
+	sectionEnded := false // an END-OF-LOG closed this section before any QSO
 	closeSection := func() {
 		// A MARKER BEFORE ANY QSO DOES NOT END A LOG, IT IS MISPLACED.
 		//
@@ -624,6 +689,7 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 		headers = &CabrilloHeaders{}
 		seen = false
 		sectionHasQSO = false
+		sectionEnded = false
 	}
 
 	scanner := bufio.NewScanner(file)
@@ -648,18 +714,35 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 		// Section boundaries. END-OF-LOG closes the current log; START-OF-LOG opens
 		// the next one and also closes any log that never wrote an END-OF-LOG.
 		if strings.HasPrefix(upper, "END-OF-LOG") {
+			sectionEnded = !sectionHasQSO
 			closeSection()
 			continue
 		}
 		if strings.HasPrefix(upper, "START-OF-LOG") {
+			// A log with no QSO line that wrote its END-OF-LOG is still a log. Without the END-OF-LOG
+			// it is the same log's header written again (73 files restart theirs), so it goes on.
+			if seen && !sectionHasQSO && sectionEnded {
+				sections = append(sections, headers)
+				headers = &CabrilloHeaders{}
+				seen = false
+				sectionEnded = false
+			}
 			closeSection()
 			continue
+		}
+
+		// Every header line's value, for contest.log_metadata, read from the line as written: a 0xA0
+		// byte can be part of a character (à is C3 A0), so the NBSP-replaced copy would corrupt it.
+		if raw := strings.TrimSpace(rawLine); !strings.HasPrefix(upper, "QSO:") {
+			if i := strings.IndexByte(raw, ':'); i > 0 {
+				headers.Meta.setHeader(asciiUpper(strings.TrimSpace(raw[:i])), strings.TrimSpace(raw[i+1:]))
+			}
 		}
 
 		// Parse headers
 		if strings.HasPrefix(upper, "CALLSIGN:") {
 			seen = true
-			headers.Callsign = strings.ToUpper(strings.TrimSpace(trimmed[9:]))
+			headers.Callsign = asciiUpper(strings.TrimSpace(trimmed[9:]))
 		} else if strings.HasPrefix(upper, "CONTEST:") {
 			seen = true
 			headers.Contest = strings.ToUpper(strings.TrimSpace(trimmed[8:]))
@@ -680,10 +763,17 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 			if myCallOverride != "" {
 				myCall = myCallOverride
 			}
+			headers.Meta.QSOCount++
 			qso, err := parseQSOLine(fields, myCall, contestID)
 			if err != nil {
 				reject(rejectReason(err), err.Error(), rawLine)
+				// An unreadable QSO line is still the log's: its section is real.
+				seen = true
+				sectionHasQSO = true
 				continue
+			}
+			if line != rawLine {
+				qso.Patches = append(qso.Patches, "nbsp-replaced")
 			}
 			qso.LineNo = lineNo
 			qso.RawLine = rawLine
@@ -695,6 +785,11 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 
 	// The last log usually has an END-OF-LOG and is already closed; some do not.
 	closeSection()
+	// A log with a header and no QSO line is still a log (log_metadata counts it, with 0 QSOs): the
+	// file's only one, or one that wrote its END-OF-LOG.
+	if seen && (len(sections) == 0 || sectionEnded) {
+		sections = append(sections, headers)
+	}
 
 	if err := scanner.Err(); err != nil {
 		return sections, qsos, rejects, fmt.Errorf("scanner error: %w", err)
@@ -1000,11 +1095,8 @@ func processFile(ctx context.Context, conn *ch.Client, path, srcDir string, pend
 		rejectWriter.Write(relPath, err.Error())
 		return 0
 	}
-	if len(qsos) == 0 && len(rejects) == 0 {
-		stats.FailedFiles.Add(1)
-		rejectWriter.Write(relPath, "0 QSO lines")
-		return 0
-	}
+	// A file with no QSO: line at all (an empty log, a printed one) is recorded as read with 0 rows,
+	// so the load log accounts for every file in the archive (bronze OURS-2).
 
 	// The directory names the contest; the header only gets to disagree in the log.
 	// See the Contest label block above for why the header is not trusted here.
@@ -1102,14 +1194,25 @@ func processFile(ctx context.Context, conn *ch.Client, path, srcDir string, pend
 		fileSize = uint64(fi.Size())
 	}
 
-	pend.entries = append(pend.entries, watermark.LogEntry{
+	// Every QSO: line becomes a row, the unreadable ones as parse-failed, so nothing is rejected:
+	// rows read = rows loaded. InsertLoads still checks it, so a regression that drops a line can't
+	// be recorded as a clean load.
+	skipped := uint64(len(rejects))
+	pend.entries = append(pend.entries, watermark.Load{
 		FilePath:    relPathFrom(srcDir, path),
 		FileSize:    fileSize,
-		RowCount:    rowCount,
-		SkippedRows: uint64(len(rejects)),
+		RowsRead:    uint64(len(qsos) + len(rejects)),
+		RowsLoaded:  rowCount,
+		Rejects:     map[string]uint64{},
 		ElapsedMs:   elapsedMs,
+		SkippedRows: &skipped,
 	})
 	pend.rows += rowCount
+
+	// One log_metadata row per log section.
+	for _, hdr := range sections {
+		pend.meta.add(&hdr.Meta, src, dy)
+	}
 
 	// Grid enrichment -- one entry per log section. A concatenated file used to
 	// enrich only its first station and drop the grids of every station after it.
@@ -1138,7 +1241,8 @@ func processFile(ctx context.Context, conn *ch.Client, path, srcDir string, pend
 // batch, none is watermarked, and the next run picks them up.
 type pendingBatch struct {
 	batch   *ContestBatch
-	entries []watermark.LogEntry
+	entries []watermark.Load
+	meta    *metaBatch
 	grids   []GridEntry
 	rows    uint64
 
@@ -1148,6 +1252,7 @@ type pendingBatch struct {
 
 func (p *pendingBatch) reset() {
 	p.batch.Reset()
+	p.meta.reset()
 	p.entries = p.entries[:0]
 	p.grids = p.grids[:0]
 	p.rows = 0
@@ -1156,7 +1261,7 @@ func (p *pendingBatch) reset() {
 }
 
 // commit writes the batch, then the watermark for every file in it, then any grids.
-func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, db, tableFQN string, stats *Stats, rejectWriter *RejectWriter) {
+func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, logFQN, tableFQN, metaFQN string, stats *Stats, rejectWriter *RejectWriter) {
 	defer p.reset()
 	if len(p.entries) == 0 {
 		return
@@ -1173,8 +1278,25 @@ func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, db, tableFQN
 		}
 	}
 
-	if err := watermark.InsertLogEntries(ctx, conn, db, p.entries); err != nil {
-		log.Printf("watermark insert error for %d file(s): %v", len(p.entries), err)
+	// The headers go in before the files are recorded: a recorded file has its metadata.
+	if err := p.meta.insert(ctx, conn, metaFQN); err != nil {
+		log.Printf("log_metadata insert FAILED for %d file(s): %v", len(p.entries), err)
+		for _, e := range p.entries {
+			stats.FailedFiles.Add(1)
+			rejectWriter.Write(e.FilePath, fmt.Sprintf("log_metadata insert failed: %v", err))
+		}
+		return
+	}
+	if err := watermark.InsertLoads(ctx, conn, logFQN, p.entries); err != nil {
+		// The rows are in bronze without a record: the next run refuses these files (their
+		// file_path is in the table) rather than load them twice. Count it as a failure.
+		log.Printf("load log insert FAILED for %d file(s): %v", len(p.entries), err)
+		stats.MetaUnrecorded.Add(uint64(len(p.entries)))
+		for _, e := range p.entries {
+			stats.FailedFiles.Add(1)
+			rejectWriter.Write(e.FilePath, fmt.Sprintf("load log insert failed: %v", err))
+		}
+		return
 	}
 
 	stats.TotalRows.Add(p.rows)
@@ -1191,35 +1313,62 @@ func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, db, tableFQN
 	}
 }
 
-// worker processes files from a channel using a persistent ClickHouse connection.
-func worker(ctx context.Context, id int, files <-chan string, srcDir, host, db, table string, batchSize int, enrich bool, stats *Stats, rejectWriter *RejectWriter, wg *sync.WaitGroup) {
+// stringParam is a String query parameter, quoted and escaped. ch.Parameters quotes a value without
+// escaping it, and file names come from a public archive: a quote or backslash in one would change
+// the query.
+func stringParam(key, v string) proto.Parameter {
+	// The server reads a parameter value twice: first as a quoted literal, then the result as an
+	// escaped text field, where a raw tab or newline ends the value. So it is escaped for the
+	// second reading, then quoted for the first. One layer alone breaks on a tab or newline, and
+	// reads a backslash before a newline wrongly.
+	inner := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\t", `\t`, "\r", `\r`, "\x00", `\0`, "\b", `\b`, "\f", `\f`).Replace(v)
+	outer := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(inner)
+	return proto.Parameter{Key: key, Value: "'" + outer + "'"}
+}
+
+// worker processes files from a channel on its own ClickHouse connection, dialled before any work
+// is handed out.
+func worker(ctx context.Context, conn *ch.Client, files <-chan string, srcDir, tableFQN, logFQN, metaFQN string, guard bool, batchSize int, enrich bool, stats *Stats, rejectWriter *RejectWriter, wg *sync.WaitGroup) {
 	defer wg.Done()
-
-	conn, err := ch.Dial(ctx, ch.Options{
-		Address:     host,
-		Database:    db,
-		Compression: ch.CompressionLZ4,
-	})
-	if err != nil {
-		log.Printf("[worker-%d] ClickHouse connect error: %v", id, err)
-		return
-	}
-	defer conn.Close()
-
-	tableFQN := fmt.Sprintf("%s.%s", db, table)
-	pend := &pendingBatch{batch: NewContestBatch()}
-
+	pend := &pendingBatch{batch: NewContestBatch(), meta: newMetaBatch()}
 	for path := range files {
 		if ctx.Err() != nil {
-			return // pending files are unwatermarked, so the next run retries them
+			continue // drain: pending files are unrecorded, so the next run retries them
+		}
+		if guard {
+			// A file not in the load log must not already be in bronze: that is a load whose record
+			// was lost, and loading it again would hold its QSOs twice.
+			rel := relPathFrom(srcDir, path)
+			var n proto.ColUInt64
+			err := conn.Do(ctx, ch.Query{
+				// source leads bronze's sort key, so the lookup reads only this archive directory's granules.
+				Body:       fmt.Sprintf("SELECT count() FROM %s WHERE source = {s:String} AND file_path = {p:String}", tableFQN),
+				Parameters: []proto.Parameter{stringParam("s", sourceKey(path, srcDir)), stringParam("p", rel)},
+				Result:     proto.Results{{Name: "count()", Data: &n}},
+			})
+			var reason string
+			switch {
+			case err != nil:
+				reason = fmt.Sprintf("checking %s: %v", tableFQN, err)
+			case n.Rows() != 1:
+				reason = fmt.Sprintf("checking %s: %d result rows", tableFQN, n.Rows())
+			case n.Row(0) > 0:
+				reason = fmt.Sprintf("%s already holds %d rows from it but the load log has no record", tableFQN, n.Row(0))
+			}
+			if reason != "" {
+				stats.FailedFiles.Add(1)
+				log.Printf("[%s] refused: %s", rel, reason)
+				rejectWriter.Write(rel, reason)
+				continue
+			}
 		}
 		processFile(ctx, conn, path, srcDir, pend, enrich, stats, rejectWriter)
 		if pend.batch.Len() >= batchSize {
-			pend.commit(ctx, conn, db, tableFQN, stats, rejectWriter)
+			pend.commit(ctx, conn, logFQN, tableFQN, metaFQN, stats, rejectWriter)
 		}
 	}
 	if ctx.Err() == nil {
-		pend.commit(ctx, conn, db, tableFQN, stats, rejectWriter)
+		pend.commit(ctx, conn, logFQN, tableFQN, metaFQN, stats, rejectWriter)
 	}
 }
 
@@ -1276,13 +1425,14 @@ func main() {
 	host := flag.String("host", "192.168.1.90:9000", "ClickHouse host:port")
 	db := flag.String("db", "contest", "ClickHouse database")
 	table := flag.String("table", "bronze", "ClickHouse table")
+	logTable := flag.String("log-table", "ingest_log", "Load log table (a reload loads into its own)")
+	metaTable := flag.String("meta-table", "log_metadata", "Log header table (a reload loads into its own)")
 	workers := flag.Int("workers", DefaultWorkers, "Parallel file workers")
 	batchSize := flag.Int("batch", DefaultBatchSize, "Rows per INSERT batch")
 	contest := flag.String("contest", "", "Process only this contest key (empty = all)")
 	enrich := flag.Bool("enrich", false, "Also insert GRID-LOCATOR into wspr.callsign_grid")
 	rejectLog := flag.String("reject-log", "", "Append failed files to this reject log (empty = disabled)")
-	fullMode := flag.Bool("full", false, "Full reload: re-ingest all files, update watermark")
-	prime := flag.Bool("prime", false, "Bootstrap watermark for existing log files without loading data")
+	fullMode := flag.Bool("full", false, "Load every file; only into an empty table and load log (a reload)")
 	dryRun := flag.Bool("dry-run", false, "List files that would be processed, then exit")
 
 	flag.Usage = func() {
@@ -1295,16 +1445,23 @@ func main() {
 		fmt.Fprintf(os.Stderr, "for incremental processing.\n\n")
 		flag.PrintDefaults()
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
-		fmt.Fprintf(os.Stderr, "  contest-ingest --prime                   # Bootstrap watermark\n")
 		fmt.Fprintf(os.Stderr, "  contest-ingest --dry-run                 # Show new files\n")
 		fmt.Fprintf(os.Stderr, "  contest-ingest                           # Incremental load\n")
-		fmt.Fprintf(os.Stderr, "  contest-ingest --full                    # Full reload\n")
+		fmt.Fprintf(os.Stderr, "  contest-ingest --full --table bronze_reload --log-table ingest_log_reload\n")
 		fmt.Fprintf(os.Stderr, "  contest-ingest --contest cq-ww --workers 4\n")
 		fmt.Fprintf(os.Stderr, "  contest-ingest --enrich\n")
 		fmt.Fprintf(os.Stderr, "  contest-ingest --host 10.60.1.1:9000\n")
 	}
 
 	flag.Parse()
+	for name, v := range map[string]string{"db": *db, "table": *table, "log-table": *logTable, "meta-table": *metaTable} {
+		if !identifier.MatchString(v) {
+			log.Fatalf("-%s %q: not a plain table name", name, v)
+		}
+	}
+	if *workers < 1 {
+		log.Fatalf("-workers must be at least 1")
+	}
 
 	if v, err := common.ResolvePath(*src, "IONIS_CONTEST_LOGS_DIR", "src", "contest log directory"); err != nil {
 		log.Fatal(err)
@@ -1330,8 +1487,6 @@ func main() {
 	}
 	if *dryRun {
 		log.Printf("Mode:     DRY-RUN (no data will be loaded)")
-	} else if *prime {
-		log.Printf("Mode:     PRIME (bootstrap watermark only)")
 	} else if *fullMode {
 		log.Printf("Mode:     FULL (re-ingest all files)")
 	} else {
@@ -1355,17 +1510,41 @@ func main() {
 		cancel()
 	}()
 
-	// Test ClickHouse connection
-	log.Printf("Connecting to ClickHouse at %s...", *host)
-	testConn, err := ch.Dial(ctx, ch.Options{
-		Address:  *host,
-		Database: *db,
-	})
-	if err != nil {
-		log.Fatalf("ClickHouse connection failed: %v", err)
+	tableFQN := *db + "." + *table
+	logFQN := *db + "." + *logTable
+	metaFQN := *db + "." + *metaTable
+
+	// Every worker's connection is dialled before any work is handed out, so a worker can't take
+	// files it has no connection to load.
+	conns := make([]*ch.Client, *workers)
+	for i := range conns {
+		c, err := ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4})
+		if err != nil {
+			log.Fatalf("ClickHouse connection failed: %v", err)
+		}
+		defer c.Close()
+		conns[i] = c
 	}
-	testConn.Close()
 	log.Println("Connection OK")
+
+	// The load log must record reconciliation, so a load is never recorded without it.
+	if err := requireColumns(ctx, conns[0], *db, *logTable, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)", "skipped_rows": "UInt64"}); err != nil {
+		log.Fatal(err)
+	}
+	if err := requireColumns(ctx, conns[0], *db, *metaTable, map[string]string{"claimed_score": "Nullable(Int64)"}); err != nil {
+		log.Fatal(err)
+	}
+	if *fullMode {
+		for _, t := range []string{tableFQN, logFQN, metaFQN} {
+			var n proto.ColUInt64
+			if err := conns[0].Do(ctx, ch.Query{Body: "SELECT count() FROM " + t, Result: proto.Results{{Name: "count()", Data: &n}}}); err != nil {
+				log.Fatalf("counting %s: %v", t, err)
+			}
+			if n.Row(0) > 0 {
+				log.Fatalf("--full loads only into an empty table and log; %s holds %d rows", t, n.Row(0))
+			}
+		}
+	}
 
 	// Discover .log files
 	allFiles, err := discoverFiles(*src, *contest)
@@ -1377,32 +1556,7 @@ func main() {
 	}
 	log.Printf("Found %d .log file(s) on disk", len(allFiles))
 
-	// Prime mode: mark existing files and exit
-	if *prime {
-		log.Println("=========================================================")
-		log.Println("Priming watermark...")
-		var primeFiles []watermark.FileInfo
-		for _, fp := range allFiles {
-			fi, err := os.Stat(fp)
-			if err != nil {
-				continue
-			}
-			primeFiles = append(primeFiles, watermark.FileInfo{
-				RelPath: relPathFrom(*src, fp),
-				Size:    uint64(fi.Size()),
-			})
-		}
-		primed, err := watermark.PrimeFiles(ctx, *host, *db, primeFiles)
-		if err != nil {
-			log.Fatalf("Prime failed: %v", err)
-		}
-		log.Printf("Primed %d file(s) in watermark (row_count=0)", primed)
-		log.Println("=========================================================")
-		return
-	}
-
-	// Load watermark
-	wm, err := watermark.LoadWatermark(ctx, *host, *db)
+	wm, err := watermark.LoadWatermarkTable(ctx, *host, logFQN)
 	if err != nil {
 		log.Fatalf("Load watermark failed: %v", err)
 	}
@@ -1453,9 +1607,9 @@ func main() {
 	fileChan := make(chan string, *workers*2)
 	var wg sync.WaitGroup
 
-	for i := 0; i < *workers; i++ {
+	for _, c := range conns {
 		wg.Add(1)
-		go worker(ctx, i, fileChan, *src, *host, *db, *table, *batchSize, *enrich, stats, rejectWriter, &wg)
+		go worker(ctx, c, fileChan, *src, tableFQN, logFQN, metaFQN, !*fullMode, *batchSize, *enrich, stats, rejectWriter, &wg)
 	}
 
 	for _, logPath := range filesToProcess {
@@ -1499,7 +1653,40 @@ func main() {
 	if *rejectLog != "" && failedFiles > 0 {
 		log.Printf("Reject log:     %s (%d entries)", *rejectLog, failedFiles)
 	}
+	if n := stats.MetaUnrecorded.Load(); n > 0 {
+		log.Printf("WARNING: %d file(s) have log_metadata rows but no load record. Do not rerun", n)
+		log.Printf("         incrementally (a log without QSOs would be counted twice): reload instead.")
+	}
 	log.Println("=========================================================")
+	if failedFiles > 0 || ctx.Err() != nil {
+		os.Exit(1)
+	}
+}
+
+// identifier is a plain ClickHouse name, safe to put in a query.
+var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// requireColumns refuses a table that lacks any of the named columns with the named type.
+func requireColumns(ctx context.Context, conn *ch.Client, db, table string, want map[string]string) error {
+	var name, typ proto.ColStr
+	err := conn.Do(ctx, ch.Query{
+		Body:       "SELECT name, type FROM system.columns WHERE database = {d:String} AND table = {t:String}",
+		Parameters: []proto.Parameter{stringParam("d", db), stringParam("t", table)},
+		Result:     proto.Results{{Name: "name", Data: &name}, {Name: "type", Data: &typ}},
+	})
+	if err != nil {
+		return fmt.Errorf("reading %s.%s's columns: %w", db, table, err)
+	}
+	have := map[string]string{}
+	for i := 0; i < name.Rows(); i++ {
+		have[name.Row(i)] = typ.Row(i)
+	}
+	for c, t := range want {
+		if have[c] != t {
+			return fmt.Errorf("%s.%s: column %s must be %s (it is %q); apply ionis-core's ddl first", db, table, c, t, have[c])
+		}
+	}
+	return nil
 }
 
 // Ensure net import is used (for ch-go).
