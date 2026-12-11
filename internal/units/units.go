@@ -3,9 +3,18 @@
 package units
 
 import (
+	"math"
 	"math/big"
 	"strings"
+	"time"
 )
+
+// DateTimeFits reports whether t can be stored in a ClickHouse DateTime (Unix seconds 0 to 2^32-1).
+// Outside that range the native encoder wraps it to a different date.
+func DateTimeFits(t time.Time) bool {
+	u := t.Unix()
+	return u >= 0 && u <= math.MaxUint32
+}
 
 // Scaled returns v multiplied by 10^places as an integer: Scaled("7032.9", 3) is 7032900 (kHz text to
 // Hz). reason is "" on success; otherwise "<name> negative", "<name> empty", "<name> invalid" or

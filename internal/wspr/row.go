@@ -62,7 +62,9 @@ func Convert(s Source) (r Row, reason string) {
 	if r.ID, ok = parseUint(s.ID, 64); !ok || r.ID == 0 {
 		return r, "id invalid"
 	}
-	r.Timestamp = s.Time.UTC()
+	if r.Timestamp = s.Time.UTC(); !units.DateTimeFits(r.Timestamp) {
+		return r, "timestamp out of range"
+	}
 	if r.Reporter, ok = fits(s.Reporter, CallWidth); !ok {
 		return r, "reporter too long"
 	}
