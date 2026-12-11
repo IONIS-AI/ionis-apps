@@ -1,0 +1,545 @@
+// wsprdaemon-download fetches WsprDaemon's spots and noise, one UTC day of one table per request,
+// into the files wsprdaemon-ingest loads:
+//
+//	<dest>/spots/YYYY-MM-DD.parquet   wsprdaemon.spots, every column as served (SELECT *)
+//	<dest>/noise/YYYY-MM-DD.parquet   wsprdaemon.noise, the same
+//
+// <dest> defaults to $IONIS_WSPR_DATA_DIR/wsprdaemon. Beside each file, YYYY-MM-DD.parquet.fetch.json
+// records which server answered, when, the query, the byte count, the SHA-256 and the row count
+// from the file's footer. The Parquet file is kept exactly as served.
+//
+// WHERE. WsprDaemon serves all its spot and noise data from three redundant ClickHouse servers,
+// wd10, wd20 and wd30.wsprdaemon.org (Rob Robinett, AI6VN, 2026-12-11), anonymously over HTTPS.
+// Requests rotate across them; a server that fails rests and the next request goes to another.
+//
+// HOW HARD WE ASK. WsprDaemon is run by volunteers and publishes no request limit (checked
+// 2026-12-11: none on wsprdaemon.org, its documentation or its repository). This is our judgement,
+// recorded so it can be revisited rather than rediscovered:
+//   - At most one request every 15 seconds (4 a minute) IN TOTAL, across all three servers: rotating
+//     spreads the load, it does not multiply it. wspr.live publishes 20 a minute for the same kind of
+//     data, and an earlier exchange with WsprDaemon put its nginx at 40 a minute per address; this
+//     is a fifth and a tenth of those. -pace can be raised, never lowered below 15 s.
+//   - One request at a time, never parallel. One day of one table per request.
+//   - A 429 or 503 with Retry-After rests that server for as long as asked, clamped to [60 s, 1 h].
+//     Any other failure rests it for 15 minutes. A day no server can deliver stops the run.
+//   - A day is fetched once, when it is -settle-days old (default 8), and never again. Spots reach
+//     WsprDaemon late (measured over the 60 days to 2026-12-11: 4% of those with a real arrival time
+//     more than 2 days after the spot, 12 thousand of 158 million more than 7), so an earlier fetch
+//     would miss them, and a fetch repeated later would cost the servers a whole day again.
+//   - An identifying User-Agent.
+//
+// SAFETY. A download is written under <dest>/.partial and becomes a file only by a rename, once its
+// Parquet footer reads and the bytes match Content-Length when one was sent, so a stopped run
+// leaves nothing half-written where the loader looks. Redirects are refused, and one run at a time
+// holds <dest>/.download.lock.
+//
+// Spot and noise data from WsprDaemon (https://wsprdaemon.org), CC BY 4.0.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
+)
+
+var Version = "dev"
+
+const (
+	minPace       = 15 * time.Second
+	failRest      = 15 * time.Minute
+	minRetryAfter = time.Minute
+	maxRetryAfter = time.Hour
+	maxBody       = 4 << 30 // a day of spots is tens of MB; this only bounds a runaway answer
+	reqTimeout    = 20 * time.Minute
+)
+
+// The servers, in rotation order. Fixed here: a configurable host would let a typo send our
+// requests, and our User-Agent, somewhere else.
+var servers = []string{"https://wd10.wsprdaemon.org", "https://wd20.wsprdaemon.org", "https://wd30.wsprdaemon.org"}
+
+// Each table's first day on WsprDaemon (measured 2026-12-11), the default start.
+var tables = map[string]string{"spots": "2020-03-29", "noise": "2020-06-01"}
+
+func userAgent() string {
+	return "ionis-wsprdaemon-download/" + Version + " (+https://github.com/IONIS-AI/ionis-apps)"
+}
+
+// FetchRecord is the sidecar kept beside each file.
+type FetchRecord struct {
+	File       string `json:"file"`
+	Table      string `json:"table"`
+	Day        string `json:"day"`
+	Server     string `json:"server"`
+	Query      string `json:"query"`
+	FetchedAt  string `json:"fetched_at"`
+	ServerName string `json:"server_display_name,omitempty"`
+	Bytes      int64  `json:"bytes"`
+	SHA256     string `json:"sha256"`
+	Rows       int64  `json:"rows"`
+	Downloader string `json:"downloader"`
+}
+
+// query is the request for one day of one table. The day is a validated date, so it cannot carry
+// SQL; the bounds are UTC whatever the server's time zone.
+func query(table, day, next string) string {
+	return fmt.Sprintf("SELECT * FROM wsprdaemon.%s WHERE time >= toDateTime('%s 00:00:00', 'UTC') "+
+		"AND time < toDateTime('%s 00:00:00', 'UTC') FORMAT Parquet", table, day, next)
+}
+
+type server struct {
+	base      string
+	restUntil time.Time
+}
+
+type fetcher struct {
+	client    *http.Client
+	servers   []*server
+	next      int
+	pace      time.Duration
+	lastStart time.Time
+	now       func() time.Time
+	sleep     func(context.Context, time.Duration) error
+	partial   string
+}
+
+var errNoServer = errors.New("no server could deliver it")
+
+// pick returns the next server in rotation that is not resting, waiting (at most until the
+// earliest rest ends) when every server rests.
+func (f *fetcher) pick(ctx context.Context, tried map[*server]bool) (*server, error) {
+	for {
+		var soonest *server
+		for i := 0; i < len(f.servers); i++ {
+			s := f.servers[(f.next+i)%len(f.servers)]
+			if tried[s] {
+				continue
+			}
+			if !f.now().Before(s.restUntil) {
+				f.next = (f.next + i + 1) % len(f.servers)
+				return s, nil
+			}
+			if soonest == nil || s.restUntil.Before(soonest.restUntil) {
+				soonest = s
+			}
+		}
+		if soonest == nil {
+			return nil, errNoServer
+		}
+		wait := soonest.restUntil.Sub(f.now())
+		fmt.Printf("  every server is resting; waiting %s for %s\n", wait.Round(time.Second), host(soonest.base))
+		if err := f.sleep(ctx, wait); err != nil {
+			return nil, err
+		}
+	}
+}
+
+// retryAfter reads a Retry-After in seconds or as an HTTP date, clamped to [60 s, 1 h]; ok is false
+// when there is none.
+func retryAfter(h http.Header, now time.Time) (time.Duration, bool) {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0, false
+	}
+	var d time.Duration
+	if allDigits(v) {
+		// Seconds. A number too large to parse is a long wait, not no wait: it clamps to the most.
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n > int64(maxRetryAfter/time.Second) {
+			n = int64(maxRetryAfter / time.Second)
+		}
+		d = time.Duration(n) * time.Second
+	} else if t, err := http.ParseTime(v); err == nil {
+		d = t.Sub(now)
+	} else {
+		return 0, false
+	}
+	if d < minRetryAfter {
+		d = minRetryAfter
+	}
+	if d > maxRetryAfter {
+		d = maxRetryAfter
+	}
+	return d, true
+}
+
+func allDigits(s string) bool {
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// fetchDay fetches one day of one table into final, trying each server at most once.
+func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (FetchRecord, error) {
+	d, err := time.Parse("2006-01-02", day)
+	if err != nil {
+		return FetchRecord{}, err
+	}
+	q := query(table, day, d.AddDate(0, 0, 1).Format("2006-01-02"))
+	tried := map[*server]bool{}
+	var lastErr error
+	for {
+		s, err := f.pick(ctx, tried)
+		if errors.Is(err, errNoServer) {
+			return FetchRecord{}, fmt.Errorf("%w (last: %v)", errNoServer, lastErr)
+		}
+		if err != nil {
+			return FetchRecord{}, err
+		}
+		tried[s] = true
+		if wait := f.lastStart.Add(f.pace).Sub(f.now()); wait > 0 {
+			if err := f.sleep(ctx, wait); err != nil {
+				return FetchRecord{}, err
+			}
+		}
+		f.lastStart = f.now()
+		rec, rest, err := f.once(ctx, s, table, day, q, final)
+		if err == nil {
+			return rec, nil
+		}
+		if ctx.Err() != nil {
+			return FetchRecord{}, ctx.Err()
+		}
+		s.restUntil = f.now().Add(rest)
+		fmt.Printf("  %s %s: %s: %v; resting it %s\n", table, day, host(s.base), err, rest.Round(time.Second))
+		lastErr = err
+	}
+}
+
+// once makes one request. On failure it returns how long the server should rest.
+func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final string) (FetchRecord, time.Duration, error) {
+	u := s.base + "/?" + url.Values{"query": {q}}.Encode()
+	rctx, cancel := context.WithTimeout(ctx, reqTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
+	if err != nil {
+		return FetchRecord{}, failRest, err
+	}
+	req.Header.Set("User-Agent", userAgent())
+	fetched := f.now().UTC()
+	resp, err := f.client.Do(req)
+	if err != nil {
+		return FetchRecord{}, failRest, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		err := fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			if d, ok := retryAfter(resp.Header, f.now()); ok {
+				return FetchRecord{}, d, err
+			}
+		}
+		return FetchRecord{}, failRest, err
+	}
+	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
+		return FetchRecord{}, failRest, fmt.Errorf("ClickHouse exception %s", code)
+	}
+
+	part := filepath.Join(f.partial, table+"-"+day+".part")
+	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return FetchRecord{}, failRest, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			os.Remove(part)
+		}
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(resp.Body, maxBody+1))
+	if err := out.Close(); copyErr == nil {
+		copyErr = err
+	}
+	if copyErr != nil {
+		return FetchRecord{}, failRest, fmt.Errorf("reading the answer: %w", copyErr)
+	}
+	if n > maxBody {
+		return FetchRecord{}, failRest, fmt.Errorf("the answer is over %d bytes", int64(maxBody))
+	}
+	if resp.ContentLength >= 0 && n != resp.ContentLength {
+		return FetchRecord{}, failRest, fmt.Errorf("got %d of %d bytes", n, resp.ContentLength)
+	}
+	// A ClickHouse error after the first bytes arrives inside a 200 answer; the footer would then
+	// be missing or unreadable, so a file whose footer does not read is not kept.
+	meta, err := parquetmeta.Read(part)
+	if err != nil {
+		return FetchRecord{}, failRest, fmt.Errorf("not a complete Parquet file: %w", err)
+	}
+	if len(meta.Columns) == 0 || meta.Columns[0] != "time" {
+		return FetchRecord{}, failRest, fmt.Errorf("unexpected columns %v", meta.Columns)
+	}
+	rec := FetchRecord{
+		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base), Query: q,
+		FetchedAt: fetched.Format(time.RFC3339), ServerName: resp.Header.Get("X-ClickHouse-Server-Display-Name"),
+		Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Rows: meta.Rows, Downloader: userAgent(),
+	}
+	// The record first, then the file: the file's rename is what makes the day done, and a record
+	// left alone by a crash between the two is replaced by the next run's.
+	if err := writeRecord(final+".fetch.json", rec); err != nil {
+		return FetchRecord{}, failRest, err
+	}
+	if err := os.Rename(part, final); err != nil {
+		return FetchRecord{}, failRest, err
+	}
+	keep = true
+	return rec, 0, nil
+}
+
+func writeRecord(path string, rec FetchRecord) error {
+	b, err := json.MarshalIndent(rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".part"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func host(base string) string {
+	if u, err := url.Parse(base); err == nil {
+		return u.Hostname()
+	}
+	return base
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// day is one day of one table still to fetch.
+type day struct{ table, date, path string }
+
+// plan lists, in date order, the days not yet on disk from each table's start to the last settled day.
+func plan(dest string, which []string, from, last time.Time) ([]day, int, error) {
+	var todo []day
+	have := 0
+	for _, t := range which {
+		start, _ := time.Parse("2006-01-02", tables[t])
+		if from.After(start) {
+			start = from
+		}
+		for d := start; !d.After(last); d = d.AddDate(0, 0, 1) {
+			p := filepath.Join(dest, t, d.Format("2006-01-02")+".parquet")
+			fi, err := os.Stat(p)
+			switch {
+			case err == nil && fi.Mode().IsRegular():
+				have++
+			case err == nil:
+				return nil, 0, fmt.Errorf("%s is not a regular file", p)
+			case errors.Is(err, os.ErrNotExist):
+				todo = append(todo, day{t, d.Format("2006-01-02"), p})
+			default:
+				return nil, 0, err
+			}
+		}
+	}
+	// Interleave the tables by date, so a run that stops leaves both covering the same days.
+	sortDays(todo)
+	return todo, have, nil
+}
+
+func sortDays(ds []day) {
+	sort.Slice(ds, func(i, j int) bool {
+		if ds[i].date != ds[j].date {
+			return ds[i].date < ds[j].date
+		}
+		return ds[i].table < ds[j].table
+	})
+}
+
+func lock(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another run holds %s", path)
+	}
+	return f, nil
+}
+
+func main() {
+	var (
+		destFlag = flag.String("dest", "", "Data folder (default: $IONIS_WSPR_DATA_DIR/wsprdaemon)")
+		which    = flag.String("tables", "spots,noise", "Tables to fetch: spots, noise or both")
+		fromFlag = flag.String("from", "", "First day, YYYY-MM-DD (default: each table's first day on WsprDaemon)")
+		toFlag   = flag.String("to", "", "Last day, YYYY-MM-DD, inclusive (default and latest: the last settled day)")
+		settle   = flag.Int("settle-days", 8, "A day is fetched once it is this many days old (at least 8)")
+		pace     = flag.Duration("pace", minPace, "Least time between two requests, across all servers (at least 15s)")
+		maxDays  = flag.Int("max-days", 0, "Fetch at most this many days in this run (0: no limit)")
+		dryRun   = flag.Bool("dry-run", false, "List what would be fetched; send nothing")
+		version  = flag.Bool("version", false, "Print the version")
+	)
+	flag.Parse()
+	if *version {
+		fmt.Println("wsprdaemon-download", Version)
+		return
+	}
+	usage := func(format string, a ...any) {
+		fmt.Fprintf(os.Stderr, "wsprdaemon-download: "+format+"\n", a...)
+		os.Exit(2)
+	}
+	if *pace < minPace {
+		usage("-pace is at least %s", minPace)
+	}
+	if *settle < 8 {
+		usage("-settle-days is at least 8")
+	}
+	if *maxDays < 0 {
+		usage("-max-days is 0 or more")
+	}
+	var want []string
+	for _, t := range strings.Split(*which, ",") {
+		t = strings.TrimSpace(t)
+		if _, ok := tables[t]; !ok {
+			usage("unknown table %q (spots, noise)", t)
+		}
+		want = append(want, t)
+	}
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	last := today.AddDate(0, 0, -*settle)
+	if *toFlag != "" {
+		t, err := time.Parse("2006-01-02", *toFlag)
+		if err != nil {
+			usage("-to: %v", err)
+		}
+		if t.After(last) {
+			usage("-to %s is not settled yet: the last settled day is %s", *toFlag, last.Format("2006-01-02"))
+		}
+		last = t
+	}
+	var from time.Time
+	if *fromFlag != "" {
+		t, err := time.Parse("2006-01-02", *fromFlag)
+		if err != nil {
+			usage("-from: %v", err)
+		}
+		from = t
+	}
+
+	dest := *destFlag
+	if dest == "" {
+		base, err := common.ResolvePath("", "IONIS_WSPR_DATA_DIR", "dest", "WSPR data directory")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(2)
+		}
+		dest = filepath.Join(base, "wsprdaemon")
+	}
+
+	todo, have, err := plan(dest, want, from, last)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
+		os.Exit(1)
+	}
+	if *maxDays > 0 && len(todo) > *maxDays {
+		todo = todo[:*maxDays]
+	}
+	fmt.Printf("wsprdaemon-download %s: %d days to fetch, %d already on disk, through %s\n",
+		Version, len(todo), have, last.Format("2006-01-02"))
+	if *dryRun {
+		if len(todo) > 0 {
+			fmt.Printf("  first %s %s, last %s %s; at least %s at one request every %s\n",
+				todo[0].table, todo[0].date, todo[len(todo)-1].table, todo[len(todo)-1].date,
+				(time.Duration(len(todo)) * *pace).Round(time.Minute), *pace)
+		}
+		return
+	}
+	if len(todo) == 0 {
+		return
+	}
+
+	for _, t := range want {
+		if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
+			fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	lk, err := lock(filepath.Join(dest, ".download.lock"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
+		os.Exit(1)
+	}
+	defer lk.Close()
+	partial := filepath.Join(dest, ".partial")
+	if err := os.MkdirAll(partial, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "wsprdaemon-download: %v\n", err)
+		os.Exit(1)
+	}
+	clearPartial := func() {
+		ents, _ := os.ReadDir(partial)
+		for _, e := range ents {
+			if strings.HasSuffix(e.Name(), ".part") {
+				os.Remove(filepath.Join(partial, e.Name()))
+			}
+		}
+	}
+	clearPartial()
+	defer clearPartial()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+	f := &fetcher{
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirect refused")
+		}},
+		pace: *pace, now: time.Now, sleep: sleepCtx, partial: partial,
+	}
+	for _, s := range servers {
+		f.servers = append(f.servers, &server{base: s})
+	}
+
+	fetched, rows, bytes := 0, int64(0), int64(0)
+	code := 0
+	for _, d := range todo {
+		rec, err := f.fetchDay(ctx, d.table, d.date, d.path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "wsprdaemon-download: %s %s: %v; stopping (rerun to resume)\n", d.table, d.date, err)
+			code = 1
+			break
+		}
+		fetched++
+		rows += rec.Rows
+		bytes += rec.Bytes
+		fmt.Printf("  %s %s: %d rows, %d bytes, from %s\n", d.table, d.date, rec.Rows, rec.Bytes, rec.Server)
+	}
+	fmt.Printf("wsprdaemon-download: %d of %d days fetched, %d rows, %d bytes\n", fetched, len(todo), rows, bytes)
+	if code != 0 {
+		clearPartial()
+		lk.Close()
+		os.Exit(code)
+	}
+}

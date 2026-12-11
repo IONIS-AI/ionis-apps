@@ -1,0 +1,296 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// testdata/day.parquet: 25 rows, columns time and band. Made by clickhouse-local.
+func fixture(t *testing.T) []byte {
+	t.Helper()
+	b, err := os.ReadFile("testdata/day.parquet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// clock is a fake clock: sleeping advances it, and every sleep is recorded.
+type clock struct {
+	mu    sync.Mutex
+	t     time.Time
+	slept []time.Duration
+}
+
+func (c *clock) now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.t }
+func (c *clock) sleep(ctx context.Context, d time.Duration) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.slept = append(c.slept, d)
+	c.t = c.t.Add(d)
+	return ctx.Err()
+}
+
+func newFetcher(t *testing.T, bases ...string) (*fetcher, *clock) {
+	t.Helper()
+	c := &clock{t: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
+	f := &fetcher{
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }},
+		pace:   minPace, now: c.now, sleep: c.sleep, partial: t.TempDir(),
+	}
+	for _, b := range bases {
+		f.servers = append(f.servers, &server{base: b})
+	}
+	return f, c
+}
+
+func TestRetryAfter(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	for v, want := range map[string]time.Duration{
+		"5": time.Minute, "120": 2 * time.Minute, "999999": time.Hour, "99999999999999999999": time.Hour,
+		now.Add(10 * time.Minute).Format(http.TimeFormat): 10 * time.Minute,
+		now.Add(-time.Hour).Format(http.TimeFormat):       time.Minute,
+	} {
+		h := http.Header{}
+		h.Set("Retry-After", v)
+		if got, ok := retryAfter(h, now); !ok || got != want {
+			t.Errorf("Retry-After %q: %v %v, want %v", v, got, ok, want)
+		}
+	}
+	for _, v := range []string{"", "soon", "-5"} {
+		h := http.Header{}
+		h.Set("Retry-After", v)
+		if _, ok := retryAfter(h, now); ok {
+			t.Errorf("Retry-After %q accepted", v)
+		}
+	}
+}
+
+func TestQueryBoundsAreUTC(t *testing.T) {
+	q := query("spots", "2024-02-28", "2024-02-29")
+	want := "SELECT * FROM wsprdaemon.spots WHERE time >= toDateTime('2024-02-28 00:00:00', 'UTC') AND time < toDateTime('2024-02-29 00:00:00', 'UTC') FORMAT Parquet"
+	if q != want {
+		t.Fatalf("query\n got %s\nwant %s", q, want)
+	}
+}
+
+func TestFetchKeepsFileAndRecord(t *testing.T) {
+	body := fixture(t)
+	var gotQuery, gotUA string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotQuery, gotUA = r.URL.Query().Get("query"), r.UserAgent()
+		w.Header().Set("X-ClickHouse-Server-Display-Name", "wdtest")
+		w.Write(body)
+	}))
+	defer srv.Close()
+	f, _ := newFetcher(t, srv.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	rec, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Rows != 25 || rec.Bytes != int64(len(body)) || rec.ServerName != "wdtest" || rec.Day != "2024-01-01" {
+		t.Fatalf("record %+v", rec)
+	}
+	if !strings.Contains(gotQuery, "wsprdaemon.spots") || !strings.HasPrefix(gotUA, "ionis-wsprdaemon-download/") {
+		t.Fatalf("query %q, user agent %q", gotQuery, gotUA)
+	}
+	got, err := os.ReadFile(final)
+	if err != nil || string(got) != string(body) {
+		t.Fatalf("file not kept as served: %v", err)
+	}
+	var side FetchRecord
+	b, err := os.ReadFile(final + ".fetch.json")
+	if err != nil || json.Unmarshal(b, &side) != nil || side.SHA256 != rec.SHA256 || side.Server == "" {
+		t.Fatalf("sidecar %s: %v", b, err)
+	}
+	if ents, _ := os.ReadDir(f.partial); len(ents) != 0 {
+		t.Fatalf("partial left behind: %v", ents)
+	}
+}
+
+// Anything but a complete Parquet answer is not kept, the server rests, and the next one is asked.
+func TestBadAnswersAreNotKept(t *testing.T) {
+	body := fixture(t)
+	cases := map[string]http.HandlerFunc{
+		"cut short": func(w http.ResponseWriter, r *http.Request) { w.Write(body[:len(body)-40]) },
+		"error inside a 200": func(w http.ResponseWriter, r *http.Request) {
+			w.Write(body[:200])
+			w.Write([]byte("Code: 241. DB::Exception: Memory limit exceeded"))
+		},
+		"exception header": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-ClickHouse-Exception-Code", "241")
+			w.Write(body)
+		},
+		"short of Content-Length": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "99999")
+			w.Write(body)
+		},
+		"HTTP 500": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "boom", 500) },
+		"redirect": func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "https://example.com/", 302) },
+		"not ours": func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("<html>maintenance</html>")) },
+	}
+	for name, h := range cases {
+		t.Run(name, func(t *testing.T) {
+			bad := httptest.NewServer(h)
+			defer bad.Close()
+			calls := 0
+			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; w.Write(body) }))
+			defer good.Close()
+			f, c := newFetcher(t, bad.URL, good.URL)
+			final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+			rec, err := f.fetchDay(context.Background(), "noise", "2024-01-01", final)
+			if err != nil || calls != 1 || rec.Server != "127.0.0.1" {
+				t.Fatalf("err %v, good server calls %d, record %+v", err, calls, rec)
+			}
+			if !f.servers[0].restUntil.After(c.now()) {
+				t.Fatalf("bad server not resting: %v", f.servers[0].restUntil)
+			}
+		})
+	}
+}
+
+func TestEveryServerFailingStops(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; http.Error(w, "down", 502) }))
+	defer srv.Close()
+	f, _ := newFetcher(t, srv.URL, srv.URL, srv.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+	if !errors.Is(err, errNoServer) || calls != 3 {
+		t.Fatalf("err %v after %d calls, want errNoServer after 3", err, calls)
+	}
+	if _, err := os.Stat(final); !os.IsNotExist(err) {
+		t.Fatal("a file was kept")
+	}
+	if _, err := os.Stat(final + ".fetch.json"); !os.IsNotExist(err) {
+		t.Fatal("a record was kept")
+	}
+}
+
+// A 429 with Retry-After rests that server for as long as asked (clamped); the request goes to the
+// next server, and the resting one is not asked again until its rest is over.
+func TestRetryAfterRestsTheServer(t *testing.T) {
+	body := fixture(t)
+	limited := 0
+	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limited++
+		w.Header().Set("Retry-After", "600")
+		http.Error(w, "slow down", http.StatusTooManyRequests)
+	}))
+	defer lim.Close()
+	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer ok.Close()
+	f, c := newFetcher(t, lim.URL, ok.URL)
+	dir := t.TempDir()
+	start := c.now()
+	if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(dir, "a.parquet")); err != nil {
+		t.Fatal(err)
+	}
+	if want := start.Add(10 * time.Minute); f.servers[0].restUntil.Before(want) {
+		t.Fatalf("rest until %v, want at least %v", f.servers[0].restUntil, want)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := f.fetchDay(context.Background(), "spots", "2024-01-0"+string(rune('2'+i)), filepath.Join(dir, string(rune('b'+i))+".parquet")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if limited != 1 {
+		t.Fatalf("the resting server was asked %d times", limited)
+	}
+}
+
+// Requests are paced across all servers together: rotating does not multiply the rate.
+func TestPaceIsTotalAcrossServers(t *testing.T) {
+	body := fixture(t)
+	var mu sync.Mutex
+	var at []time.Time
+	var c *clock
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		at = append(at, c.now())
+		mu.Unlock()
+		w.Write(body)
+	})
+	a, b, d := httptest.NewServer(h), httptest.NewServer(h), httptest.NewServer(h)
+	defer a.Close()
+	defer b.Close()
+	defer d.Close()
+	var f *fetcher
+	f, c = newFetcher(t, a.URL, b.URL, d.URL)
+	dir := t.TempDir()
+	for i := 0; i < 6; i++ {
+		p := filepath.Join(dir, string(rune('a'+i))+".parquet")
+		if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap < minPace {
+			t.Fatalf("requests %d and %d only %v apart", i-1, i, gap)
+		}
+	}
+}
+
+func TestRotation(t *testing.T) {
+	f, _ := newFetcher(t, "https://a", "https://b", "https://c")
+	var got []string
+	for i := 0; i < 4; i++ {
+		s, err := f.pick(context.Background(), map[*server]bool{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, host(s.base))
+	}
+	if strings.Join(got, ",") != "a,b,c,a" {
+		t.Fatalf("rotation %v", got)
+	}
+}
+
+func TestAllRestingWaitsForTheFirst(t *testing.T) {
+	f, c := newFetcher(t, "https://a", "https://b")
+	f.servers[0].restUntil = c.now().Add(30 * time.Minute)
+	f.servers[1].restUntil = c.now().Add(5 * time.Minute)
+	s, err := f.pick(context.Background(), map[*server]bool{})
+	if err != nil || host(s.base) != "b" || len(c.slept) != 1 || c.slept[0] != 5*time.Minute {
+		t.Fatalf("picked %v err %v slept %v", s, err, c.slept)
+	}
+}
+
+func TestPlanSkipsWhatIsOnDiskAndInterleaves(t *testing.T) {
+	dest := t.TempDir()
+	for _, p := range []string{"spots/2020-03-29.parquet", "noise/2020-06-02.parquet"} {
+		os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755)
+		os.WriteFile(filepath.Join(dest, p), []byte("x"), 0o644)
+	}
+	last, _ := time.Parse("2006-01-02", "2020-06-02")
+	todo, have, err := plan(dest, []string{"spots", "noise"}, time.Time{}, last)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// spots 2020-03-29..2020-06-02 is 66 days, one on disk; noise 2020-06-01..02 is 2, one on disk.
+	if have != 2 || len(todo) != 66 {
+		t.Fatalf("have %d, todo %d", have, len(todo))
+	}
+	// By date, and on one date noise before spots.
+	tail := todo[len(todo)-3:]
+	if todo[0].date != "2020-03-30" || tail[0].table != "noise" || tail[0].date != "2020-06-01" ||
+		tail[1].table != "spots" || tail[1].date != "2020-06-01" || tail[2].date != "2020-06-02" {
+		t.Fatalf("order: first %+v, last three %+v", todo[0], tail)
+	}
+	from, _ := time.Parse("2006-01-02", "2020-06-01")
+	todo, _, _ = plan(dest, []string{"spots", "noise"}, from, last)
+	// spots 06-01 and 06-02, noise 06-01 (06-02 is on disk)
+	if len(todo) != 3 {
+		t.Fatalf("from 2020-06-01: %d days", len(todo))
+	}
+}
