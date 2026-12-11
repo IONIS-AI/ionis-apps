@@ -47,6 +47,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -73,6 +74,9 @@ const (
 	maxRetryAfter = time.Hour
 	maxBody       = 4 << 30 // a day of spots is tens of MB; this only bounds a runaway answer
 	reqTimeout    = 20 * time.Minute
+	dialTimeout   = 30 * time.Second
+	tlsTimeout    = 30 * time.Second
+	connectBound  = dialTimeout + tlsTimeout
 )
 
 // The servers, in rotation order. Fixed here: a configurable host would let a typo send our
@@ -299,8 +303,10 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	}
 	req.Header.Set("User-Agent", userAgent())
 	// The pace runs from the request itself, and is on disk before it is sent, so a run killed
-	// during the request cannot let the next run send one sooner.
-	f.lastStart = f.now()
+	// during the request cannot let the next run send one sooner. What is saved is the latest the
+	// request can leave (after the longest connect and TLS handshake allowed), so a run killed
+	// during a slow connect is covered too; the caller saves the true time once it returns.
+	f.lastStart = f.now().Add(connectBound)
 	if err := f.persist(); err != nil {
 		return FetchRecord{}, 0, err
 	}
@@ -536,6 +542,31 @@ func ownRecord(path, table, day string, rows int64) error {
 		return fmt.Errorf("its size is not the %d bytes its fetch record gives", rec.Bytes)
 	}
 	return nil
+}
+
+// stateRoot holds the request state: fixed, machine-wide, kept across reboots.
+const stateRoot = "/var/tmp/ionis-wsprdaemon-download"
+
+// stateDir makes or checks the state folder: a real folder, this account's, closed to others.
+func stateDir(dir string) (string, error) {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !fi.IsDir() || !ok {
+		return "", fmt.Errorf("%s is not a folder", dir)
+	}
+	if int(st.Uid) != os.Getuid() {
+		return "", fmt.Errorf("%s belongs to another account (uid %d): run as that account", dir, st.Uid)
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return "", fmt.Errorf("%s is mode %o, not 700", dir, fi.Mode().Perm())
+	}
+	return dir, nil
 }
 
 func writeRecord(path string, rec FetchRecord) error {
@@ -794,19 +825,19 @@ func main() {
 	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
 	// reused connection that fails early, which would be a second request outside the pace.
 	f.client.Transport = &http.Transport{Proxy: http.ProxyFromEnvironment, DisableKeepAlives: true,
-		TLSHandshakeTimeout: 30 * time.Second, ResponseHeaderTimeout: reqTimeout}
+		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSHandshakeTimeout: tlsTimeout, ResponseHeaderTimeout: reqTimeout}
 	for _, s := range servers {
 		f.servers = append(f.servers, &server{base: s})
 	}
-	// The rests and the pace are this machine's account's, whatever -dest is: one state for every run.
-	cache, err := os.UserCacheDir()
+	// The rests and the pace are the machine's, like the lock, whatever -dest or the environment:
+	// one fixed place. It is this account's own; a run under another account is refused rather
+	// than starting without them.
+	dir, err := stateDir(stateRoot)
 	if err != nil {
-		fail("no place for the request state: %v", err)
+		fail("request state: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(cache, "ionis-wsprdaemon-download"), 0o700); err != nil {
-		fail("%v", err)
-	}
-	f.statePath = filepath.Join(cache, "ionis-wsprdaemon-download", "state.json")
+	f.statePath = filepath.Join(dir, "state.json")
 	if err := f.loadState(f.statePath); err != nil {
 		fail("%v", err)
 	}
