@@ -103,6 +103,8 @@ func TestRejectsWhatTheTypeCannotHold(t *testing.T) {
 		"1,1446336000,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,v":                "not 15 columns",
 		"1,1446336000,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,v,1,extra":        "not 15 columns",
 		"1,x,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,v,1":                       "timestamp invalid",
+		"1,-5,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,v,1":                      "timestamp out of range",
+		"1,4294967296,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,v,1":              "timestamp out of range",
 	} {
 		if _, reason := archive(t, line); reason != want {
 			t.Errorf("%s: reason %q, want %q", line, reason, want)
