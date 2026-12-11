@@ -3,7 +3,14 @@
 // (which loads by them).
 package wdlayout
 
-import "fmt"
+import (
+	"fmt"
+	"io"
+	"os"
+	"time"
+
+	"github.com/parquet-go/parquet-go"
+)
 
 // Col is a column as WsprDaemon's files hold it: its name and the type ClickHouse reads it as.
 type Col struct{ Name, Type string }
@@ -53,4 +60,65 @@ func Check(have []string, want []Col) error {
 		return fmt.Errorf("columns differ from WsprDaemon's layout: missing %v, not in the table %v", missing, extra)
 	}
 	return nil
+}
+
+// Days gives the UTC days a WsprDaemon file's rows are timed in, from its time column: the
+// layouts above make it milliseconds since the epoch, UTC. It reads that one column only.
+func Days(path string) (map[string]bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		return nil, err
+	}
+	leaf, ok := pf.Schema().Lookup("time")
+	if !ok {
+		return nil, fmt.Errorf("no time column")
+	}
+	if lt := leaf.Node.Type().LogicalType(); lt == nil || lt.Timestamp == nil || lt.Timestamp.Unit.Millis == nil || !lt.Timestamp.IsAdjustedToUTC {
+		return nil, fmt.Errorf("its time column is not UTC milliseconds")
+	}
+	days := map[string]bool{}
+	buf := make([]parquet.Value, 4096)
+	for _, rg := range pf.RowGroups() {
+		pages := rg.ColumnChunks()[leaf.ColumnIndex].Pages()
+		for {
+			p, err := pages.ReadPage()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				pages.Close()
+				return nil, err
+			}
+			vr := p.Values()
+			for {
+				n, err := vr.ReadValues(buf)
+				for _, v := range buf[:n] {
+					if v.IsNull() {
+						return nil, fmt.Errorf("a null time")
+					}
+					days[time.UnixMilli(v.Int64()).UTC().Format("2006-01-02")] = true
+				}
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					parquet.Release(p)
+					pages.Close()
+					return nil, err
+				}
+			}
+			parquet.Release(p)
+		}
+		pages.Close()
+	}
+	return days, nil
 }
