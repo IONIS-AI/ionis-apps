@@ -17,8 +17,9 @@
 // recorded so it can be revisited rather than rediscovered:
 //   - At most one request every 15 seconds (4 a minute) IN TOTAL, across all three servers: rotating
 //     spreads the load, it does not multiply it. wspr.live publishes 20 a minute for the same kind of
-//     data, and an earlier exchange with WsprDaemon put its nginx at 40 a minute per address; this
-//     is a fifth and a tenth of those. -pace can be raised, never lowered below 15 s.
+//     data, and WsprDaemon's nginx allows 40 a minute per address (as recorded in this repository's
+//     wsprdaemon-backfill.sh, 2026-12-09, commit d3cbd28); this is a fifth and a tenth of those.
+//     -pace can be raised, never lowered below 15 s.
 //   - One request at a time, never parallel. One day of one table per request.
 //   - A 429 or 503 with Retry-After rests that server for as long as asked, clamped to [60 s, 1 h].
 //     Any other failure rests it for 15 minutes. A day no server can deliver stops the run.
@@ -391,6 +392,14 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	}
 	if meta.Rows < 0 {
 		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
+	}
+	// Timestamps go into DateTime columns, which hold whole seconds: a fraction is a changed layout.
+	if err := wdlayout.WholeSeconds(part, meta.Rows, "time", "ingested_at"); errors.Is(err, wdlayout.ErrLayout) {
+		return FetchRecord{}, 0, layoutError{err}
+	} else if errors.As(err, &pe) {
+		return FetchRecord{}, 0, localError{err}
+	} else if err != nil {
+		return FetchRecord{}, failRest, fmt.Errorf("its timestamps do not read: %w", err) // a damaged answer
 	}
 	// The time column, read as the loader reads it: its encoding is the layout's, and every row is
 	// timed in the day asked for.

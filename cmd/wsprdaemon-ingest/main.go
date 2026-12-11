@@ -87,6 +87,51 @@ func kind(rel string) (string, []col) {
 	return "", nil
 }
 
+// holds says whether a table column of type table keeps every value of a file column of type file
+// exactly. The one conversion allowed is a millisecond timestamp into DateTime, and only for whole
+// seconds, which each file is checked for (whole). Anything else must be the same type.
+func holds(file, table string) (whole, ok bool) {
+	if inner, isLC := strings.CutPrefix(table, "LowCardinality("); isLC {
+		table = strings.TrimSuffix(inner, ")")
+	}
+	switch {
+	case file == table:
+		return false, true
+	case strings.HasPrefix(file, "DateTime64(3") && (table == "DateTime64(3)" || strings.HasPrefix(table, "DateTime64(3, ")):
+		return false, true // the same milliseconds; a time zone changes only how they are shown
+	case strings.HasPrefix(file, "DateTime64(3") && (table == "DateTime" || strings.HasPrefix(table, "DateTime('")):
+		// A time zone on the column changes how it is shown, not the seconds it stores.
+		return true, true
+	}
+	return false, false
+}
+
+// tableName is the table column a file column loads into.
+func tableName(c string) string {
+	if c == "ingested_at" {
+		return "wd_ingested_at"
+	}
+	return c
+}
+
+// columnTypes reads a table's column types.
+func columnTypes(ctx context.Context, conn *ch.Client, db, tab string) (map[string]string, error) {
+	out := map[string]string{}
+	n, t := new(proto.ColStr), new(proto.ColStr)
+	err := conn.Do(ctx, ch.Query{
+		Body:       "SELECT name, type FROM system.columns WHERE database = {db:String} AND table = {t:String}",
+		Parameters: []proto.Parameter{chparam.String("db", db), chparam.String("t", tab)},
+		Result:     proto.Results{{Name: "name", Data: n}, {Name: "type", Data: t}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < n.Rows(); i++ {
+				out[n.Row(i)] = t.Row(i)
+			}
+			return nil
+		},
+	})
+	return out, err
+}
+
 // checkColumns refuses a file whose columns are not exactly the layout's.
 func checkColumns(have []string, want []col) error {
 	l := make([]wdlayout.Col, len(want))
@@ -289,6 +334,29 @@ func main() {
 	defer conn.Close()
 
 	tables := map[string]string{"spots": *spotsTable, "noise": *noiseTable}
+	// Every column of the files must go into a table column that holds it exactly: a narrower table
+	// (an Int16 where the files have Float32) would cut values on insert without a word. Checked
+	// once here; each file is then checked against the layout, and for whole seconds where a
+	// millisecond timestamp goes into a DateTime.
+	wholeSec := map[string][]string{}
+	for k, t := range tables {
+		db, tab, _ := chparam.SplitTable(t)
+		have, err := columnTypes(ctx, conn, db, tab)
+		if err != nil {
+			fail("reading %s's columns: %v", t, err)
+		}
+		_, cols := kind(k + "/")
+		for _, c := range cols {
+			whole, ok := holds(c.typ, have[tableName(c.name)])
+			if !ok {
+				fail("%s.%s is %q, which does not hold the files' %s exactly -- nothing loaded (is ionis-core current?)",
+					t, tableName(c.name), have[tableName(c.name)], c.typ)
+			}
+			if whole {
+				wholeSec[k] = append(wholeSec[k], c.name)
+			}
+		}
+	}
 	// The load log must hold reconciliation, or the first file would be inserted and then refused
 	// a record, leaving its rows without one.
 	ldb, ltab, _ := chparam.SplitTable(*logTable)
@@ -297,7 +365,7 @@ func main() {
 	}
 	for _, t := range []string{*spotsTable, *noiseTable} {
 		db, tab, _ := chparam.SplitTable(t)
-		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"wd_ingested_at": "DateTime", "file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
+		if err := chparam.RequireColumns(ctx, conn, db, tab, map[string]string{"file_path": "LowCardinality(String)", "fetched_day": "Date"}); err != nil {
 			fail("%v", err)
 		}
 	}
@@ -432,6 +500,16 @@ files:
 		meta, err := parquetmeta.Read(path)
 		if err == nil {
 			err = checkColumns(meta.Columns, cols)
+		}
+		layout := wdlayout.Spots
+		if k == "noise" {
+			layout = wdlayout.Noise
+		}
+		if err == nil {
+			err = wdlayout.CheckTypes(path, layout) // read as the layout's types, so none narrowed
+		}
+		if err == nil {
+			err = wdlayout.WholeSeconds(path, meta.Rows, wholeSec[k]...)
 		}
 		if err == nil && meta.Rows < 0 {
 			err = errors.New("negative row count in the footer")

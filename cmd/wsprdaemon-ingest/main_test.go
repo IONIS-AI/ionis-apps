@@ -78,3 +78,30 @@ func TestLoopbackHTTP(t *testing.T) {
 		}
 	}
 }
+
+// A table column holds a file column only as the same type, or a millisecond timestamp as DateTime
+// for whole seconds.
+func TestHolds(t *testing.T) {
+	for _, c := range []struct {
+		file, table string
+		whole, ok   bool
+	}{
+		{"Float32", "Float32", false, true},
+		{"String", "LowCardinality(String)", false, true},
+		{"Nullable(String)", "LowCardinality(Nullable(String))", false, true},
+		{"DateTime64(3, 'UTC')", "DateTime", true, true},
+		{"DateTime64(3, 'UTC')", "DateTime('UTC')", true, true},
+		{"DateTime64(3, 'UTC')", "DateTime64(0)", false, false},
+		{"DateTime64(3, 'UTC')", "DateTime64(3)", false, true},
+		{"DateTime64(3, 'UTC')", "DateTime64(3, 'Europe/London')", false, true},
+		{"DateTime64(3, 'UTC')", "DateTime64(6)", false, false},
+		{"Float32", "Int16", false, false},
+		{"Int32", "Int16", false, false},
+		{"Float64", "Float32", false, false},
+		{"String", "", false, false},
+	} {
+		if whole, ok := holds(c.file, c.table); whole != c.whole || ok != c.ok {
+			t.Errorf("holds(%q, %q) = %v, %v", c.file, c.table, whole, ok)
+		}
+	}
+}
