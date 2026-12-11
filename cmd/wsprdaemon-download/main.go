@@ -394,7 +394,7 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
 	}
 	// Timestamps go into DateTime columns, which hold whole seconds: a fraction is a changed layout.
-	if err := wdlayout.WholeSeconds(part, "time", "ingested_at"); errors.Is(err, wdlayout.ErrLayout) {
+	if err := wdlayout.WholeSeconds(part, meta.Rows, "time", "ingested_at"); errors.Is(err, wdlayout.ErrLayout) {
 		return FetchRecord{}, 0, layoutError{err}
 	} else if errors.As(err, &pe) {
 		return FetchRecord{}, 0, localError{err}

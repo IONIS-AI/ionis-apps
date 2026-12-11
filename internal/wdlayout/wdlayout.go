@@ -118,9 +118,9 @@ func eachInt64(pf *parquet.File, leaf parquet.LeafColumn, fn func(int64) error) 
 
 // WholeSeconds checks that every value of the named millisecond-timestamp columns is a whole
 // second from 1970 to 2106, which a table's DateTime holds exactly; anything else would be cut or
-// wrapped on insert. A fraction is
+// wrapped on insert. Each column must also hold rows values: one cut short reads as fewer. A fraction is
 // ErrLayout: the files have changed, not been damaged.
-func WholeSeconds(path string, names ...string) error {
+func WholeSeconds(path string, rows int64, names ...string) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -139,7 +139,7 @@ func WholeSeconds(path string, names ...string) error {
 		if !ok {
 			return fmt.Errorf("%w: no %s column", ErrLayout, name)
 		}
-		if _, err := eachInt64(pf, leaf, func(v int64) error {
+		n, err := eachInt64(pf, leaf, func(v int64) error {
 			if v%1000 != 0 {
 				return fmt.Errorf("%w: %s holds %s, not a whole second", ErrLayout, name, time.UnixMilli(v).UTC().Format(time.RFC3339Nano))
 			}
@@ -147,8 +147,12 @@ func WholeSeconds(path string, names ...string) error {
 				return fmt.Errorf("%w: %s holds %s, outside what a DateTime holds (1970 to 2106)", ErrLayout, name, time.UnixMilli(v).UTC().Format(time.RFC3339))
 			}
 			return nil
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if n != rows {
+			return fmt.Errorf("%s holds %d values for %d rows", name, n, rows) // damaged, not a layout
 		}
 	}
 	return nil

@@ -97,6 +97,8 @@ func holds(file, table string) (whole, ok bool) {
 	switch {
 	case file == table:
 		return false, true
+	case strings.HasPrefix(file, "DateTime64(3") && (table == "DateTime64(3)" || strings.HasPrefix(table, "DateTime64(3, ")):
+		return false, true // the same milliseconds; a time zone changes only how they are shown
 	case strings.HasPrefix(file, "DateTime64(3") && (table == "DateTime" || strings.HasPrefix(table, "DateTime('")):
 		// A time zone on the column changes how it is shown, not the seconds it stores.
 		return true, true
@@ -507,7 +509,7 @@ files:
 			err = wdlayout.CheckTypes(path, layout) // read as the layout's types, so none narrowed
 		}
 		if err == nil {
-			err = wdlayout.WholeSeconds(path, wholeSec[k]...)
+			err = wdlayout.WholeSeconds(path, meta.Rows, wholeSec[k]...)
 		}
 		if err == nil && meta.Rows < 0 {
 			err = errors.New("negative row count in the footer")
