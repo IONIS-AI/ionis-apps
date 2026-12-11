@@ -98,11 +98,23 @@ type FetchRecord struct {
 	Downloader string `json:"downloader"`
 }
 
-// query is the request for one day of one table. The day is a validated date, so it cannot carry
-// SQL; the bounds are UTC whatever the server's time zone.
-func query(table, day, next string) string {
-	return fmt.Sprintf("SELECT * FROM wsprdaemon.%s WHERE time >= toDateTime('%s 00:00:00', 'UTC') "+
-		"AND time < toDateTime('%s 00:00:00', 'UTC') FORMAT Parquet", table, day, next)
+// queries are the fixed request texts, one per table, with the day's UTC bounds as %s.
+//
+// The bounds are written into the SQL, not sent as ClickHouse query parameters, because not every
+// WsprDaemon server accepts parameters: on 2026-12-11 wd10 answered a {from:DateTime('UTC')}
+// query with "Substitution `from` is not set" while wd20 ran it. What goes in is only ever
+// time.Time.Format("2006-01-02 15:04:05") of a date this program parsed, so it holds digits,
+// '-', ':' and a space, never a quote.
+var queries = map[string]string{
+	"spots": "SELECT * FROM wsprdaemon.spots WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') FORMAT Parquet",
+	"noise": "SELECT * FROM wsprdaemon.noise WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') FORMAT Parquet",
+}
+
+// request is the query string for the UTC day containing day.
+func request(table string, day time.Time) url.Values {
+	const layout = "2006-01-02 15:04:05"
+	day = day.UTC().Truncate(24 * time.Hour)
+	return url.Values{"query": {fmt.Sprintf(queries[table], day.Format(layout), day.AddDate(0, 0, 1).Format(layout))}}
 }
 
 type server struct {
@@ -224,7 +236,7 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 	if err != nil {
 		return FetchRecord{}, err
 	}
-	q := query(table, day, d.AddDate(0, 0, 1).Format("2006-01-02"))
+	q := request(table, d)
 	tried := map[*server]bool{}
 	var lastErr error
 	for {
@@ -267,8 +279,8 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 }
 
 // once makes one request. On failure it returns how long the server should rest.
-func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final string) (FetchRecord, time.Duration, error) {
-	u := s.base + "/?" + url.Values{"query": {q}}.Encode()
+func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.Values, final string) (FetchRecord, time.Duration, error) {
+	u := s.base + "/?" + q.Encode()
 	rctx, cancel := context.WithTimeout(ctx, reqTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
@@ -342,7 +354,8 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 		return FetchRecord{}, 0, layoutError{err}
 	}
 	rec := FetchRecord{
-		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base), Query: q,
+		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base),
+		Query:     q.Get("query"),
 		FetchedAt: fetched.Format(time.RFC3339), ServerName: resp.Header.Get("X-ClickHouse-Server-Display-Name"),
 		Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Rows: meta.Rows, Downloader: userAgent(),
 	}
@@ -514,6 +527,15 @@ func plan(dest string, which []string, from, last time.Time) ([]day, int, error)
 			fi, err := os.Stat(p)
 			switch {
 			case err == nil && fi.Mode().IsRegular():
+				// Kept only after these checks, so a file failing them was damaged since; it is
+				// reported, not fetched over, for a person to look at.
+				meta, err := parquetmeta.Read(p)
+				if err == nil {
+					err = wdlayout.Check(meta.Columns, layouts[t])
+				}
+				if err != nil {
+					return nil, 0, fmt.Errorf("%s is on disk but not a good file: %v (move it aside to fetch the day again)", p, err)
+				}
 				have++
 			case err == nil:
 				return nil, 0, fmt.Errorf("%s is not a regular file", p)

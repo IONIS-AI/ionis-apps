@@ -79,11 +79,17 @@ func TestRetryAfter(t *testing.T) {
 	}
 }
 
-func TestQueryBoundsAreUTC(t *testing.T) {
-	q := query("spots", "2024-02-28", "2024-02-29")
+func TestRequestIsTheUTCDay(t *testing.T) {
+	d, _ := time.Parse("2006-01-02", "2024-02-28")
+	q := request("spots", d)
 	want := "SELECT * FROM wsprdaemon.spots WHERE time >= toDateTime('2024-02-28 00:00:00', 'UTC') AND time < toDateTime('2024-02-29 00:00:00', 'UTC') FORMAT Parquet"
-	if q != want {
-		t.Fatalf("query\n got %s\nwant %s", q, want)
+	if q.Get("query") != want || len(q) != 1 {
+		t.Fatalf("request %v", q)
+	}
+	// A time inside the day, or in another zone, still asks for that UTC day.
+	in := time.Date(2024, 2, 28, 23, 30, 0, 0, time.FixedZone("x", -7*3600)) // 2024-02-29 06:30 UTC
+	if got := request("noise", in).Get("query"); !strings.Contains(got, "wsprdaemon.noise") || !strings.Contains(got, "'2024-02-29 00:00:00'") {
+		t.Fatalf("query %s", got)
 	}
 }
 
@@ -111,7 +117,7 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	mu.Lock()
 	q, ua := gotQuery, gotUA
 	mu.Unlock()
-	if !strings.Contains(q, "wsprdaemon.spots") || !strings.HasPrefix(ua, "ionis-wsprdaemon-download/") {
+	if !strings.Contains(q, "wsprdaemon.spots") || !strings.Contains(q, "'2024-01-01 00:00:00'") || !strings.HasPrefix(ua, "ionis-wsprdaemon-download/") {
 		t.Fatalf("query %q, user agent %q", q, ua)
 	}
 	got, err := os.ReadFile(final)
@@ -282,7 +288,7 @@ func TestPlanSkipsWhatIsOnDiskAndInterleaves(t *testing.T) {
 	dest := t.TempDir()
 	for _, p := range []string{"spots/2020-03-29.parquet", "noise/2020-06-02.parquet"} {
 		os.MkdirAll(filepath.Join(dest, filepath.Dir(p)), 0o755)
-		os.WriteFile(filepath.Join(dest, p), []byte("x"), 0o644)
+		os.WriteFile(filepath.Join(dest, p), fixtureFor(t, filepath.Dir(p)), 0o644)
 	}
 	last, _ := time.Parse("2006-01-02", "2020-06-02")
 	todo, have, err := plan(dest, []string{"spots", "noise"}, time.Time{}, last)
@@ -469,5 +475,18 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 	g, _ := newFetcher(t, lim.URL)
 	if err := g.loadState(state); err != nil || g.servers[0].restUntil.IsZero() {
 		t.Fatalf("rest not kept: %v %v", err, g.servers[0].restUntil)
+	}
+}
+
+// A file on disk that no longer reads, or is in the wrong layout, stops the plan with its name.
+func TestPlanReportsDamagedFiles(t *testing.T) {
+	last, _ := time.Parse("2006-01-02", "2020-06-01")
+	for name, data := range map[string][]byte{"cut": fixture(t)[:500], "wrong layout": fixtureFor(t, "noise")} {
+		dest := t.TempDir()
+		os.MkdirAll(filepath.Join(dest, "spots"), 0o755)
+		os.WriteFile(filepath.Join(dest, "spots", "2020-04-01.parquet"), data, 0o644)
+		if _, _, err := plan(dest, []string{"spots"}, time.Time{}, last); err == nil || !strings.Contains(err.Error(), "2020-04-01.parquet") {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
