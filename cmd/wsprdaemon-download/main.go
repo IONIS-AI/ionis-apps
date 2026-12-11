@@ -530,6 +530,11 @@ func ownRecord(path, table, day string, rows int64) error {
 	if rec.Table != table || rec.Day != day || rec.Rows != rows {
 		return fmt.Errorf("its fetch record is for %s %s with %d rows, not %s %s with %d", rec.Table, rec.Day, rec.Rows, table, day, rows)
 	}
+	// The size, not the SHA-256: hashing every archived file on every run would read the whole
+	// archive each day. The record keeps the digest for an audit to check.
+	if fi, err := os.Stat(path); err != nil || fi.Size() != rec.Bytes {
+		return fmt.Errorf("its size is not the %d bytes its fetch record gives", rec.Bytes)
+	}
 	return nil
 }
 
