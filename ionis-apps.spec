@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.13.0
+Version:        4.14.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -370,6 +370,16 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.14.0-1
+- pskr-capture-ingest: a null for a field with a column no longer also goes to extra; a t/t_tx
+  outside 1970..2106 is NULL with its value in extra, never wrapped; every file's load is recorded
+  with reconciliation (rows_read, rejects); --full loads only into empty tables and fails on a
+  missing, unreadable or empty capture folder; a file already in the table is refused (requires
+  ionis-core 4.9.0).
+- Solar downloads keep every fetch under <solar dir>/history/YYYY/MM/DD/, with the server's
+  Last-Modified (the publication time), fetch time, URL and SHA-256; identical fetches are not kept
+  again, and the fetch is kept before the live copy is replaced.
+- internal/chparam: shared ClickHouse parameter escaping and table checks.
 * Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.13.0-1
 - contest-ingest names every change it makes in patches (ASCII-only upper-casing keeps bytes that
   aren't valid UTF-8 as sent), refuses a frequency UInt32 kHz can't hold, records every file with
