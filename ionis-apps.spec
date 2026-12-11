@@ -62,6 +62,7 @@ WSPR (Weak Signal Propagation Reporter) data processing applications:
 - wspr-download:       Parallel archive downloader from wsprnet.org (LEGACY)
 - wspr-live-download: Fetch spots from wspr.live/wsprdaemon to dated .jsonl.gz files
 - wspr-live-ingest:   Load those files into wspr.bronze with ingest_log watermark
+- wsprdaemon-download: Fetch WsprDaemon's spots and noise, one settled day per request
 - wsprdaemon-ingest:  Load WsprDaemon's daily Parquet files (spots, noise) as served
 
 wspr-live-download and wspr-live-ingest are the PRIMARY WSPR ingest path (wspr-backfill,
@@ -250,6 +251,7 @@ fi
 %{_bindir}/wspr-download
 %{_bindir}/wspr-live-download
 %{_bindir}/wspr-live-ingest
+%{_bindir}/wsprdaemon-download
 %{_bindir}/wsprdaemon-ingest
 %{_unitdir}/wspr-download.service
 %{_unitdir}/wspr-download.timer

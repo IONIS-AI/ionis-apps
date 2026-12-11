@@ -41,10 +41,12 @@ import (
 	"time"
 
 	"github.com/ClickHouse/ch-go"
+	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
 	"github.com/IONIS-AI/ionis-apps/internal/watermark"
+	"github.com/IONIS-AI/ionis-apps/internal/wdlayout"
 )
 
 var Version = "dev"
@@ -52,27 +54,19 @@ var Version = "dev"
 // col is a column as WsprDaemon's files hold it: its name and the type ClickHouse reads it as.
 type col struct{ name, typ string }
 
-// The layouts of WsprDaemon's spots and noise tables, as its Parquet exports hold them (its
-// LowCardinality strings come out as String and its DateTime as DateTime64(3, 'UTC')).
+// The layouts of WsprDaemon's spots and noise tables (internal/wdlayout).
 var (
-	spotsCols = []col{
-		{"time", "DateTime64(3, 'UTC')"}, {"band", "Int16"}, {"rx_sign", "String"}, {"rx_lat", "Float32"},
-		{"rx_lon", "Float32"}, {"rx_loc", "String"}, {"tx_sign", "String"}, {"tx_lat", "Float32"},
-		{"tx_lon", "Float32"}, {"tx_loc", "String"}, {"distance", "Int32"}, {"azimuth", "Int16"},
-		{"rx_azimuth", "Int16"}, {"frequency", "UInt64"}, {"power", "Int8"}, {"snr", "Int8"}, {"drift", "Int8"},
-		{"version", "Nullable(String)"}, {"code", "Int8"}, {"frequency_mhz", "Float64"}, {"rx_id", "String"},
-		{"v_lat", "Float32"}, {"v_lon", "Float32"}, {"c2_noise", "Float32"}, {"sync_quality", "UInt16"},
-		{"dt", "Float32"}, {"decode_cycles", "UInt32"}, {"jitter", "Int16"}, {"rms_noise", "Float32"},
-		{"blocksize", "UInt16"}, {"metric", "Int32"}, {"osd_decode", "UInt8"}, {"nhardmin", "UInt16"},
-		{"ipass", "UInt8"}, {"proxy_upload", "UInt8"}, {"ov_count", "UInt32"}, {"rx_status", "String"},
-		{"band_m", "Int16"}, {"ingested_at", "DateTime64(3, 'UTC')"},
-	}
-	noiseCols = []col{
-		{"time", "DateTime64(3, 'UTC')"}, {"site", "String"}, {"receiver", "String"}, {"rx_loc", "String"},
-		{"band", "String"}, {"rms_level", "Float32"}, {"c2_level", "Float32"}, {"ov", "Int32"},
-		{"ingested_at", "DateTime64(3, 'UTC')"},
-	}
+	spotsCols = fromLayout(wdlayout.Spots)
+	noiseCols = fromLayout(wdlayout.Noise)
 )
+
+func fromLayout(l []wdlayout.Col) []col {
+	out := make([]col, len(l))
+	for i, c := range l {
+		out[i] = col{c.Name, c.Type}
+	}
+	return out
+}
 
 var dayName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet$`)
 
@@ -95,27 +89,11 @@ func kind(rel string) (string, []col) {
 
 // checkColumns refuses a file whose columns are not exactly the layout's.
 func checkColumns(have []string, want []col) error {
-	h := map[string]bool{}
-	for _, c := range have {
-		h[c] = true
+	l := make([]wdlayout.Col, len(want))
+	for i, c := range want {
+		l[i] = wdlayout.Col{Name: c.name, Type: c.typ}
 	}
-	var missing, extra []string
-	w := map[string]bool{}
-	for _, c := range want {
-		w[c.name] = true
-		if !h[c.name] {
-			missing = append(missing, c.name)
-		}
-	}
-	for _, c := range have {
-		if !w[c] {
-			extra = append(extra, c)
-		}
-	}
-	if len(missing) > 0 || len(extra) > 0 {
-		return fmt.Errorf("columns differ from WsprDaemon's layout: missing %v, not in the table %v", missing, extra)
-	}
-	return nil
+	return wdlayout.Check(have, l)
 }
 
 // insertQuery is the INSERT that reads one file through ClickHouse's Parquet reader. The file path
@@ -135,34 +113,50 @@ func insertQuery(table string, cols []col) string {
 		table, list, list, strings.Join(structure, ", "))
 }
 
-// openLock opens a lock file another account may have made. In a sticky, world-writable folder
-// such as /tmp, the kernel refuses O_CREAT on an existing file another user owns
-// (fs.protected_regular), so an existing file is opened read-only, which is enough for flock.
-// It opens without blocking and without following a link, and accepts only a regular file, so a
-// FIFO or link planted at the path is an error, not a hang or someone else's file.
-func openLock(path string) (*os.File, error) {
-	const flags = syscall.O_NONBLOCK | syscall.O_NOFOLLOW
-	f, err := os.OpenFile(path, os.O_RDONLY|flags, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY|flags, 0o644)
-		if err == nil {
-			// Readable by every loader account whatever this one's umask, or the next is refused.
-			if err = f.Chmod(0o644); err != nil {
-				f.Close()
-				return nil, err
-			}
-		} else if errors.Is(err, fs.ErrExist) {
-			f, err = os.OpenFile(path, os.O_RDONLY|flags, 0) // made by another run a moment ago
-		}
+// timedDays reads which files hold rows timed in the given UTC days of a table: day -> file paths.
+// It reads by time, the table's sort key, so only around those days.
+func timedDays(ctx context.Context, conn *ch.Client, table string, days map[string]bool) (map[string]map[string]bool, error) {
+	out := map[string]map[string]bool{}
+	sorted := make([]string, 0, len(days))
+	for d := range days {
+		sorted = append(sorted, d)
 	}
+	sort.Strings(sorted)
+	lo, err := time.Parse("2006-01-02", sorted[0])
 	if err != nil {
 		return nil, err
 	}
-	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
-		f.Close()
-		return nil, fmt.Errorf("%s is not a regular file", path)
+	hi, err := time.Parse("2006-01-02", sorted[len(sorted)-1])
+	if err != nil {
+		return nil, err
 	}
-	return f, nil
+	d, p := new(proto.ColStr), new(proto.ColStr)
+	err = conn.Do(ctx, ch.Query{
+		Body: "SELECT toString(toDate(time, 'UTC')) AS d, CAST(file_path AS String) AS p FROM " + table +
+			" WHERE time >= toDateTime({lo:String}, 'UTC') AND time < toDateTime({hi:String}, 'UTC')" +
+			" AND d IN (SELECT arrayJoin(splitByChar(',', {ds:String}))) GROUP BY d, p",
+		Parameters: []proto.Parameter{chparam.String("ds", strings.Join(sorted, ",")),
+			chparam.String("lo", lo.Format("2006-01-02")+" 00:00:00"), chparam.String("hi", hi.AddDate(0, 0, 1).Format("2006-01-02")+" 00:00:00")},
+		Result: proto.Results{{Name: "d", Data: d}, {Name: "p", Data: p}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < d.Rows(); i++ {
+				if out[d.Row(i)] == nil {
+					out[d.Row(i)] = map[string]bool{}
+				}
+				out[d.Row(i)][p.Row(i)] = true
+			}
+			return nil
+		},
+	})
+	return out, err
+}
+
+// dayOf is the UTC day a file's name gives, or "".
+func dayOf(rel string) string {
+	if m := dayName.FindStringSubmatch(filepath.Base(rel)); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // loopbackHTTP checks the ClickHouse HTTP endpoint is plain HTTP on this machine.
@@ -275,7 +269,7 @@ func main() {
 		if i > 0 && t == locked[i-1] {
 			continue
 		}
-		lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+t+".lock"))
+		lock, err := common.OpenLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+t+".lock"))
 		if err != nil {
 			fail("lock: %v", err)
 		}
@@ -319,7 +313,7 @@ func main() {
 	// An unreadable folder stops the run: a missing data volume must never look like "nothing to
 	// load", least of all to a --full reload that is about to replace the tables.
 	var todo []string
-	onDisk, done, unknown := 0, 0, 0
+	onDisk, done, unknown, changed := 0, 0, 0, 0
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -335,7 +329,19 @@ func main() {
 			unknown++
 			return nil
 		}
-		if _, ok := wm[rel]; ok {
+		if e, ok := wm[rel]; ok {
+			// Loaded once already. A different file at the same path (a day fetched again after
+			// the old one was moved aside) would otherwise be taken as loaded and never go in.
+			fi, err := os.Stat(path) // the file, as the load measured it, not a link to it
+			if err != nil {
+				return err
+			}
+			if uint64(fi.Size()) != e.FileSize {
+				fmt.Fprintf(os.Stderr, "  REFUSED %s: %d bytes, but the load log has it loaded at %d: a different file at the same path (reload)\n",
+					rel, fi.Size(), e.FileSize)
+				changed++
+				return nil
+			}
 			done++
 			return nil
 		}
@@ -350,7 +356,50 @@ func main() {
 	}
 	sort.Strings(todo)
 
-	loaded, rows, failed, refused, unchecked := 0, uint64(0), 0, 0, 0
+	// One day of a table comes from one file: the minute 0-9 extract beside a full day of the same
+	// date, or a copy of the archive under another folder, would put the same rows in twice, and
+	// the checks by path see different files. Two files for one day are both refused before either
+	// is loaded, and a day the table already holds from another file is refused too.
+	conflict := map[string][]string{} // a file -> the others for its table and day
+	{
+		byDay := map[string][]string{}
+		for _, path := range todo {
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			k, _ := kind(rel)
+			if day := dayOf(rel); day != "" {
+				byDay[k+" "+day] = append(byDay[k+" "+day], rel)
+			}
+		}
+		for _, rels := range byDay {
+			if len(rels) > 1 {
+				for _, r := range rels {
+					conflict[r] = rels
+				}
+			}
+		}
+	}
+	// The day each loaded file is named for, from the load log: no table scan. The days its rows
+	// are timed in are read per file to load, by time.
+	named := map[string]map[string]map[string]bool{} // table kind -> day -> files
+	addNamed := func(rel string) {
+		k, _ := kind(rel)
+		if d := dayOf(rel); d != "" {
+			if named[k] == nil {
+				named[k] = map[string]map[string]bool{}
+			}
+			if named[k][d] == nil {
+				named[k][d] = map[string]bool{}
+			}
+			named[k][d][rel] = true
+		}
+	}
+	for rel := range wm {
+		addNamed(rel)
+	}
+
+	loaded, rows, failed, refused, unchecked := 0, uint64(0), 0, changed, 0
+files:
 	for _, path := range todo {
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
@@ -408,6 +457,38 @@ func main() {
 			refused++
 			continue
 		}
+		if others, ok := conflict[rel]; ok {
+			fmt.Fprintf(os.Stderr, "  REFUSED %s: %s on disk comes from more than one file (%s); none of them is loaded\n",
+				rel, day, strings.Join(others, ", "))
+			refused++
+			continue
+		}
+		// Every day the file touches, by its name and by its rows' times, must be held by no other
+		// file, by either measure: checked before anything of it is inserted.
+		touches, _, err := wdlayout.Days(path)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  FAIL %s: reading its rows' times: %v\n", rel, err)
+			failed++
+			continue
+		}
+		touches[day] = true
+		timed, err := timedDays(ctx, conn, table, touches)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for its days: %v\n", rel, table, err)
+			unchecked++
+			continue
+		}
+		for d := range touches {
+			for _, owners := range []map[string]bool{named[k][d], timed[d]} {
+				for p := range owners {
+					if p != rel {
+						fmt.Fprintf(os.Stderr, "  REFUSED %s: it has rows for %s, which %s already holds from %s\n", rel, d, table, p)
+						refused++
+						continue files
+					}
+				}
+			}
+		}
 		written, err := httpInsert(ctx, endpoint, insertQuery(table, cols), rel, day, path)
 		if err != nil {
 			// Some of its rows may be in: the next run refuses the file until it is reloaded.
@@ -427,6 +508,7 @@ func main() {
 			fail("  FAIL %s: load log: %v (its rows are in %s without a record: the next run refuses it; reload)", rel, err, table)
 		}
 		fmt.Printf("  %s: %d rows\n", rel, after)
+		addNamed(rel) // and its rows are in the table, where the next file's look by time finds them
 		loaded++
 		rows += after
 	}
@@ -438,7 +520,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%d file(s) could not be loaded -- not recorded\n", failed)
 	}
 	if refused > 0 {
-		fmt.Fprintf(os.Stderr, "%d file(s) refused: rows in the table without a load record (reload)\n", refused)
+		fmt.Fprintf(os.Stderr, "%d file(s) refused: their rows, or rows for their day from another file, are already in the table (see REFUSED; reload)\n", refused)
 	}
 	if unchecked > 0 {
 		fmt.Fprintf(os.Stderr, "%d file(s) not loaded: the check for rows already in the table failed (the next run tries again)\n", unchecked)
