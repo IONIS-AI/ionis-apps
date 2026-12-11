@@ -129,11 +129,9 @@ func insertQuery(table string, cols []col) string {
 		}
 	}
 	list := strings.Join(names, ", ")
-	// Only rows within the file's UTC day are written. A file holding any other row then writes
-	// fewer rows than its footer counts, fails reconciliation and is not recorded; and every row
-	// this loader ever writes for a file lies within its day, where the duplicate check looks.
-	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') "+
-		"WHERE time >= toDateTime64({day:Date}, 3, 'UTC') AND time < toDateTime64({day:Date} + 1, 3, 'UTC') FORMAT Parquet",
+	// Every row, as the source has it (bronze): a row outside the file's day is kept and found by
+	// the audit, not dropped here, which would also commit part of a file before failing it.
+	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') FORMAT Parquet",
 		table, list, list, strings.Join(structure, ", "))
 }
 
@@ -147,7 +145,13 @@ func openLock(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|flags, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY|flags, 0o644)
-		if errors.Is(err, fs.ErrExist) {
+		if err == nil {
+			// Readable by every loader account whatever this one's umask, or the next is refused.
+			if err = f.Chmod(0o644); err != nil {
+				f.Close()
+				return nil, err
+			}
+		} else if errors.Is(err, fs.ErrExist) {
 			f, err = os.OpenFile(path, os.O_RDONLY|flags, 0) // made by another run a moment ago
 		}
 	}
@@ -261,15 +265,19 @@ func main() {
 	ctx := context.Background()
 	// One run at a time over these files, from reading the load log to the last record: two runs
 	// could both find a file unloaded and both insert it.
-	// The lock is per load log (one destination), in /tmp whatever TMPDIR says, so every run for
-	// that destination shares it and the data folder may be read-only.
-	lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+*logTable+".lock"))
-	if err != nil {
-		fail("lock: %v", err)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fail("another wsprdaemon-ingest is loading into %s (%v) -- nothing loaded", *logTable, err)
+	// One lock per table written (spots, noise, log), taken in name order, in /tmp whatever TMPDIR
+	// says: every run writing any of them shares that lock, and the data folder may be read-only.
+	locked := []string{*spotsTable, *noiseTable, *logTable}
+	sort.Strings(locked)
+	for _, t := range locked {
+		lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+t+".lock"))
+		if err != nil {
+			fail("lock: %v", err)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			fail("another wsprdaemon-ingest is loading into %s (%v) -- nothing loaded", t, err)
+		}
 	}
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
 	if err != nil {
@@ -405,7 +413,7 @@ func main() {
 			fail("  FAIL %s: counting its rows after the insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
 		if written != uint64(meta.Rows) || after != uint64(meta.Rows) {
-			fail("  FAIL %s: the file holds %d rows, ClickHouse wrote %d, the table has %d (rows outside the file's day are not written) -- stopped; nothing recorded for it (reload)",
+			fail("  FAIL %s: the file holds %d rows, ClickHouse wrote %d, the table has %d -- stopped; nothing recorded for it (reload)",
 				rel, meta.Rows, written, after)
 		}
 		load := watermark.Load{FilePath: rel, FileSize: uint64(fi.Size()), RowsRead: uint64(meta.Rows), RowsLoaded: after,
