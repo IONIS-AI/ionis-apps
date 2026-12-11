@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.12.0
+Version:        4.13.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -370,6 +370,14 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.13.0-1
+- contest-ingest names every change it makes in patches (ASCII-only upper-casing keeps bytes that
+  aren't valid UTF-8 as sent), refuses a frequency UInt32 kHz can't hold, records every file with
+  reconciliation (rows_read, rejects), and writes contest.log_metadata in the same pass: one row per
+  log, claimed score signed or NULL (requires ionis-core 4.8.0).
+- --full loads only into empty tables; --prime removed; -log-table and -meta-table for a reload.
+- An incremental run refuses a file already in bronze without a load record; the file name is
+  escaped for both of the server's readings of a query parameter.
 * Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.12.0-1
 - rbn-ingest rewritten for IONIS Data Spec 2.0.0's rbn.bronze (frequency in Hz, speed Int16): the
   tenth of a kHz is kept, negative speeds are kept as sent, and band comes from the exact frequency.
