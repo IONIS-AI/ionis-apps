@@ -397,9 +397,14 @@ func main() {
 	}
 
 	var todo []string
-	onDisk, done, active, refused := 0, 0, 0, 0
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") {
+	onDisk, done, active, refused, unchecked := 0, 0, 0, 0, 0
+	// An unreadable folder stops the run: a missing or half-mounted capture volume must never look
+	// like "nothing to load", least of all to a --full reload that is about to replace the table.
+	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") {
 			return nil
 		}
 		complete := strings.HasSuffix(path, ".jsonl.gz")
@@ -422,6 +427,14 @@ func main() {
 		todo = append(todo, path)
 		return nil
 	})
+	if walkErr != nil {
+		fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", root, walkErr)
+		os.Exit(1)
+	}
+	if *full && len(todo) == 0 {
+		fmt.Fprintf(os.Stderr, "--full found no capture files to load under %s -- nothing loaded\n", root)
+		os.Exit(1)
+	}
 	sort.Strings(todo)
 
 	// A file not in the load log must not already be in the table: that is a load whose record
@@ -433,8 +446,8 @@ func main() {
 			n, err := chparam.Count(ctx, conn, *table, "file_path = {p:String}", chparam.String("p", rel))
 			switch {
 			case err != nil:
-				fmt.Fprintf(os.Stderr, "  REFUSED %s: checking %s: %v\n", rel, *table, err)
-				refused++
+				fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for it: %v\n", rel, *table, err)
+				unchecked++
 			case n > 0:
 				fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %d rows from it but the load log has no record\n", rel, *table, n)
 				refused++
@@ -519,7 +532,10 @@ func main() {
 	if refused > 0 {
 		fmt.Fprintf(os.Stderr, "%d file(s) refused: rows in the table without a load record (reload)\n", refused)
 	}
-	if failed > 0 || refused > 0 {
+	if unchecked > 0 {
+		fmt.Fprintf(os.Stderr, "%d file(s) not loaded: the check for rows already in the table failed (the next run tries again)\n", unchecked)
+	}
+	if failed > 0 || refused > 0 || unchecked > 0 {
 		os.Exit(1)
 	}
 }

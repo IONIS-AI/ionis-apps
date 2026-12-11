@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -35,7 +36,7 @@ type FetchRecord struct {
 // latest; these hold every one, and nothing here is ever overwritten. A fetch identical to the
 // last one kept is not kept again (it returns ""): the first fetch holding a value is the one that
 // dates it, and the frequent downloads would otherwise store the same bytes every few minutes.
-func KeepFetch(root, name, url string, resp *http.Response, body []byte, fetched time.Time) (string, error) {
+func KeepFetch(root, name, src string, resp *http.Response, body []byte, fetched time.Time) (string, error) {
 	sum := sha256.Sum256(body)
 	if last, ok := lastKept(filepath.Join(root, "history"), name); ok && last.SHA256 == hex.EncodeToString(sum[:]) {
 		return "", nil
@@ -46,9 +47,9 @@ func KeepFetch(root, name, url string, resp *http.Response, body []byte, fetched
 		return "", err
 	}
 	base := filepath.Join(dir, t.Format("150405")+"-"+name)
-	rec := FetchRecord{File: name, URL: url, FetchedAt: t.Format(time.RFC3339), Bytes: len(body), SHA256: hex.EncodeToString(sum[:])}
+	rec := FetchRecord{File: name, URL: safeURL(src), FetchedAt: t.Format(time.RFC3339), Bytes: len(body), SHA256: hex.EncodeToString(sum[:])}
 	if resp != nil {
-		rec.FinalURL = resp.Request.URL.String()
+		rec.FinalURL = safeURL(resp.Request.URL.String())
 		rec.LastModified = resp.Header.Get("Last-Modified")
 		rec.ETag = resp.Header.Get("ETag")
 	}
@@ -66,9 +67,21 @@ func KeepFetch(root, name, url string, resp *http.Response, body []byte, fetched
 		_, err := f.Write(append(meta, '\n'))
 		return err
 	}); err != nil {
+		os.Remove(base + ".gz") // ours, written a moment ago: a body without its record is no entry
 		return "", err
 	}
 	return base + ".gz", nil
+}
+
+// safeURL is a URL as kept on disk: without user:password, which a configured or redirected URL
+// could carry.
+func safeURL(s string) string {
+	u, err := url.Parse(s)
+	if err != nil {
+		return ""
+	}
+	u.User = nil
+	return u.String()
 }
 
 // writeNew writes a file that must not exist yet, through a temp name and a hard link, so it is

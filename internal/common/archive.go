@@ -62,21 +62,22 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return 0, err
 	}
+	// Kept for good first, so a fetch is never in the live copy without being kept.
+	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched)
+	if err != nil {
+		return 0, fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
+	}
+	if kept == "" {
+		fmt.Println("  unchanged since the last fetch kept")
+	} else {
+		fmt.Printf("  kept %s (Last-Modified: %q)\n", kept, resp.Header.Get("Last-Modified"))
+	}
 	tmp := destPath + ".partial"
 	if err := os.WriteFile(tmp, body, 0o644); err != nil {
 		return 0, fmt.Errorf("write: %w", err)
 	}
 	if err := os.Rename(tmp, destPath); err != nil {
 		return 0, fmt.Errorf("rename: %w", err)
-	}
-	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched)
-	if err != nil {
-		return 0, fmt.Errorf("keeping the fetch: %w", err)
-	}
-	if kept == "" {
-		fmt.Println("  unchanged since the last fetch kept")
-	} else {
-		fmt.Printf("  kept %s (Last-Modified: %q)\n", kept, resp.Header.Get("Last-Modified"))
 	}
 	return len(body), nil
 }
