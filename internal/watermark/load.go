@@ -19,6 +19,10 @@ type Load struct {
 	RowsLoaded uint64
 	Rejects    map[string]uint64
 	ElapsedMs  uint32
+	// SkippedRows, when set, also fills the log's skipped_rows column: contest.ingest_log counts
+	// the lines loaded as parse-failed there. Only a log with that column takes it, so either every
+	// load in one call sets it or none does.
+	SkippedRows *uint64
 }
 
 // Balanced reports whether rows read equals rows loaded plus rejects.
@@ -45,9 +49,17 @@ func InsertLoads(ctx context.Context, conn *ch.Client, table string, loads []Loa
 	colRejects := proto.NewMap[string, uint64](new(proto.ColStr), new(proto.ColUInt64))
 	colElapsed := new(proto.ColUInt32)
 	colHost := new(proto.ColStr).LowCardinality()
+	colSkipped := new(proto.ColUInt64)
+	withSkipped := loads[0].SkippedRows != nil
 	for _, l := range loads {
 		if !l.Balanced() {
 			return fmt.Errorf("%s: %d rows read, %d loaded, rejects %v do not add up", l.FilePath, l.RowsRead, l.RowsLoaded, l.Rejects)
+		}
+		if (l.SkippedRows != nil) != withSkipped {
+			return fmt.Errorf("%s: skipped_rows set on some loads in one call and not others", l.FilePath)
+		}
+		if withSkipped {
+			colSkipped.Append(*l.SkippedRows)
 		}
 		colPath.Append(l.FilePath)
 		colSize.Append(l.FileSize)
@@ -66,16 +78,22 @@ func InsertLoads(ctx context.Context, conn *ch.Client, table string, loads []Loa
 		colElapsed.Append(l.ElapsedMs)
 		colHost.Append(hostname)
 	}
+	input := proto.Input{
+		{Name: "file_path", Data: colPath},
+		{Name: "file_size", Data: colSize},
+		{Name: "rows_read", Data: colRead},
+		{Name: "row_count", Data: colRows},
+		{Name: "rejects", Data: colRejects},
+		{Name: "elapsed_ms", Data: colElapsed},
+		{Name: "hostname", Data: colHost},
+	}
+	cols := "file_path, file_size, rows_read, row_count, rejects, elapsed_ms, hostname"
+	if withSkipped {
+		input = append(input, proto.InputColumn{Name: "skipped_rows", Data: colSkipped})
+		cols += ", skipped_rows"
+	}
 	return conn.Do(ctx, ch.Query{
-		Body: fmt.Sprintf("INSERT INTO %s (file_path, file_size, rows_read, row_count, rejects, elapsed_ms, hostname) VALUES", table),
-		Input: proto.Input{
-			{Name: "file_path", Data: colPath},
-			{Name: "file_size", Data: colSize},
-			{Name: "rows_read", Data: colRead},
-			{Name: "row_count", Data: colRows},
-			{Name: "rejects", Data: colRejects},
-			{Name: "elapsed_ms", Data: colElapsed},
-			{Name: "hostname", Data: colHost},
-		},
+		Body:  fmt.Sprintf("INSERT INTO %s (%s) VALUES", table, cols),
+		Input: input,
 	})
 }
