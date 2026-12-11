@@ -355,6 +355,21 @@ func main() {
 			refused++
 			continue
 		}
+		// One day of a table comes from one file. The same day already loaded from another file
+		// (the minute 0-9 extract beside a full day, or a copy of the archive under another
+		// folder) would put its rows in twice: refused until the table is reloaded from one set.
+		other, err := chparam.Count(ctx, conn, table, "fetched_day = toDate({d:String}) AND file_path != {p:String}",
+			chparam.String("d", day), chparam.String("p", rel))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for the day: %v\n", rel, table, err)
+			unchecked++
+			continue
+		}
+		if other > 0 {
+			fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %d rows for %s from another file\n", rel, table, other, day)
+			refused++
+			continue
+		}
 		written, err := httpInsert(ctx, endpoint, insertQuery(table, cols), rel, day, path)
 		if err != nil {
 			// Some of its rows may be in: the next run refuses the file until it is reloaded.
@@ -385,7 +400,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "%d file(s) could not be loaded -- not recorded\n", failed)
 	}
 	if refused > 0 {
-		fmt.Fprintf(os.Stderr, "%d file(s) refused: rows in the table without a load record (reload)\n", refused)
+		fmt.Fprintf(os.Stderr, "%d file(s) refused: their rows, or rows for their day from another file, are already in the table (see REFUSED; reload)\n", refused)
 	}
 	if unchecked > 0 {
 		fmt.Fprintf(os.Stderr, "%d file(s) not loaded: the check for rows already in the table failed (the next run tries again)\n", unchecked)
