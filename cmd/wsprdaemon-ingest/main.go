@@ -332,7 +332,7 @@ func main() {
 		if e, ok := wm[rel]; ok {
 			// Loaded once already. A different file at the same path (a day fetched again after
 			// the old one was moved aside) would otherwise be taken as loaded and never go in.
-			fi, err := d.Info()
+			fi, err := os.Stat(path) // the file, as the load measured it, not a link to it
 			if err != nil {
 				return err
 			}
