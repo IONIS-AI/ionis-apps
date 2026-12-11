@@ -49,7 +49,7 @@ func newFetcher(t *testing.T, bases ...string) (*fetcher, *clock) {
 	c := &clock{t: time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)}
 	f := &fetcher{
 		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }},
-		pace:   minPace, now: c.now, sleep: c.sleep, partial: t.TempDir(),
+		pace:   minPace, now: c.now, sleep: c.sleep,
 	}
 	for _, b := range bases {
 		f.servers = append(f.servers, &server{base: b})
@@ -129,8 +129,8 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	if err != nil || json.Unmarshal(b, &side) != nil || side.SHA256 != rec.SHA256 || side.Server == "" {
 		t.Fatalf("sidecar %s: %v", b, err)
 	}
-	if ents, _ := os.ReadDir(f.partial); len(ents) != 0 {
-		t.Fatalf("partial left behind: %v", ents)
+	if ents, _ := os.ReadDir(filepath.Dir(final)); len(ents) != 2 {
+		t.Fatalf("want the file and its record only: %v", ents)
 	}
 }
 
@@ -322,8 +322,8 @@ func TestLocalFailureStops(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 	f, _ := newFetcher(t, a.URL, b.URL)
-	f.partial = filepath.Join(t.TempDir(), "missing") // cannot be written into
-	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "x.parquet"))
+	// the file's folder does not exist, so nothing can be written beside it
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "missing", "x.parquet"))
 	var le localError
 	if !errors.As(err, &le) || calls.Load() != 1 || !f.servers[0].restUntil.IsZero() {
 		t.Fatalf("err %v, calls %d, rest %v", err, calls.Load(), f.servers[0].restUntil)
@@ -460,7 +460,8 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 	defer close(release)
 	go func() {
 		for i := 0; i < 500; i++ {
-			if b, err := os.ReadFile(state); err == nil && strings.Contains(string(b), "127.0.0.1") {
+			var st restState
+			if b, err := os.ReadFile(state); err == nil && json.Unmarshal(b, &st) == nil && len(st.RestUntil) > 0 {
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -493,8 +494,8 @@ func TestPlanReportsDamagedFiles(t *testing.T) {
 }
 
 func TestPartNames(t *testing.T) {
-	for n, want := range map[string]bool{"spots-2024-01-01.part": true, "noise-2020-06-01.part": true,
-		"other.part": false, "spots-2024-01-01.parquet": false, "x-spots-2024-01-01.part": false} {
+	for n, want := range map[string]bool{".spots-2024-01-01.part": true, ".noise-2020-06-01.part": true,
+		"spots-2024-01-01.part": false, ".other.part": false, "2024-01-01.parquet": false, ".x-spots-2024-01-01.part": false} {
 		if partName.MatchString(n) != want {
 			t.Errorf("%s: %v", n, !want)
 		}
