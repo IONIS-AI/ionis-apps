@@ -391,8 +391,14 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	// The time column, read as the loader reads it: its encoding is the layout's, and every row is
 	// timed in the day asked for.
 	days, err := wdlayout.Days(part)
+	if errors.Is(err, wdlayout.ErrTimeEncoding) {
+		return FetchRecord{}, 0, layoutError{err}
+	}
+	if errors.As(err, &pe) {
+		return FetchRecord{}, 0, localError{err}
+	}
 	if err != nil {
-		return FetchRecord{}, 0, layoutError{fmt.Errorf("its time column: %w", err)}
+		return FetchRecord{}, failRest, fmt.Errorf("its time column does not read: %w", err) // a damaged answer
 	}
 	for d := range days {
 		if d != day {

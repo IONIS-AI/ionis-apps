@@ -22,8 +22,12 @@ func TestCheckTypes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, want := range map[string][]Col{
-		"type":     {{"rx_lat", "Float64"}},
-		"nullable": {{"version", "String"}},
+		"type":       {{"rx_lat", "Float64"}},
+		"nullable":   {{"version", "String"}},
+		"width":      {{"snr", "Int32"}},
+		"sign":       {{"blocksize", "Int16"}},
+		"plain wide": {{"distance", "Int16"}},
+		"no alt":     {{"rx_lat", "Int32"}},
 	} {
 		if err := CheckTypes("testdata/spots-timed-next-day.parquet", want); err == nil {
 			t.Errorf("%s: a different column passed", name)
