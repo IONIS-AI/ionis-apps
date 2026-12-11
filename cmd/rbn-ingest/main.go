@@ -1,17 +1,22 @@
-// rbn-ingest - Stream RBN daily ZIP archives into ClickHouse via native protocol
+// rbn-ingest - load RBN daily ZIP files into rbn.bronze (ClickHouse native protocol).
 //
-// Reads daily ZIP files from /mnt/rbn-data/{year}/*.zip, parses the CSV inside
-// each ZIP, normalizes band via bands.GetBand(), and inserts into rbn.bronze
-// using ch-go native protocol with LZ4 compression.
+// Reads {src}/{year}/YYYYMMDD.zip and loads each day's CSV through internal/rbn, the one place a spot
+// becomes a bronze row: frequency in Hz with RBN's tenth of a kHz kept, speed signed, and a value the
+// column cannot hold rejected and counted rather than cut.
 //
-// Uses a watermark table (rbn.ingest_log) to track which files have been loaded,
-// so only new files are processed on each run. Supports --full (reload all),
-// --prime (bootstrap watermark), and --dry-run (list pending files).
+// Each file is read whole, then inserted as one block, then recorded in the load log with rows read,
+// rows loaded and rejects by reason (rows read = loaded + rejects, or nothing is recorded). A file is
+// refused if the table already holds rows in its time range while the log has no record of it: that
+// is how 2026-01/02 came to be held three times (OURS-2). A failed file is not logged, and the run
+// exits 1.
 //
-// Handles three RBN CSV format eras:
-//   - 2009-02-21 to 2010-06-14: no header, 11 columns
-//   - 2010-06-15 to 2010-12-31: header row, 11 columns
-//   - 2011-01-01 to present:    header row, 13 columns (speed + tx_mode)
+// --full loads every file into an EMPTY table and log (a reload built alongside the live table, then
+// swapped in); it never deletes anything.
+//
+// CSV eras: 2009-02-21..2010-06-14 no header, 11 columns; 2010-06-15..2010-12-31 header, 11 columns;
+// 2011 onwards header, 13 columns (speed, tx_mode). A zip loads the member named for its own day;
+// another member is counted as "member for another day" and not loaded (20090226.zip also carries a
+// copy of 20090225.csv).
 //
 // Build: CGO_ENABLED=0 go build -ldflags="-s -w" -o build/rbn-ingest ./cmd/rbn-ingest
 
@@ -23,14 +28,12 @@ import (
 	"encoding/csv"
 	"flag"
 	"fmt"
-	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"io"
 	"log"
-	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"runtime"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,370 +44,177 @@ import (
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
-	"github.com/IONIS-AI/ionis-apps/internal/bands"
+	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/rbn"
 	"github.com/IONIS-AI/ionis-apps/internal/watermark"
 )
 
 var Version = "dev"
 
-const (
-	DefaultBatchSize = 100_000
-	DefaultWorkers   = 8
-)
+const DefaultWorkers = 8
 
-// Stats tracks ingestion metrics with atomic operations.
-type Stats struct {
-	TotalRows   atomic.Uint64
-	TotalFiles  atomic.Uint64
-	SkippedRows atomic.Uint64
-	FailedFiles atomic.Uint64
-	StartTime   time.Time
+// identifier is what -db, -table and -log-table may be: they are written into SQL.
+var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
+
+// fileResult is one zip read in full: its rows, and the reconciliation record to log once inserted.
+type fileResult struct {
+	rows []rbn.Row
+	load watermark.Load
 }
 
-// RBNBatch holds columnar data for a batch INSERT into rbn.bronze.
-type RBNBatch struct {
-	Timestamp *proto.ColDateTime
-	DeCall    *proto.ColStr
-	DePfx     *proto.ColStr
-	DeCont    *proto.ColStr
-	Frequency *proto.ColUInt32
-	Band      *proto.ColInt32
-	DxCall    *proto.ColStr
-	DxPfx     *proto.ColStr
-	DxCont    *proto.ColStr
-	SpotType  *proto.ColLowCardinality[string]
-	SNR       *proto.ColInt16
-	Speed     *proto.ColUInt16
-	TxMode    *proto.ColLowCardinality[string]
-}
-
-func NewRBNBatch() *RBNBatch {
-	return &RBNBatch{
-		Timestamp: new(proto.ColDateTime),
-		DeCall:    new(proto.ColStr),
-		DePfx:     new(proto.ColStr),
-		DeCont:    new(proto.ColStr),
-		Frequency: new(proto.ColUInt32),
-		Band:      new(proto.ColInt32),
-		DxCall:    new(proto.ColStr),
-		DxPfx:     new(proto.ColStr),
-		DxCont:    new(proto.ColStr),
-		SpotType:  new(proto.ColStr).LowCardinality(),
-		SNR:       new(proto.ColInt16),
-		Speed:     new(proto.ColUInt16),
-		TxMode:    new(proto.ColStr).LowCardinality(),
-	}
-}
-
-func (b *RBNBatch) Reset() {
-	b.Timestamp.Reset()
-	b.DeCall.Reset()
-	b.DePfx.Reset()
-	b.DeCont.Reset()
-	b.Frequency.Reset()
-	b.Band.Reset()
-	b.DxCall.Reset()
-	b.DxPfx.Reset()
-	b.DxCont.Reset()
-	b.SpotType.Reset()
-	b.SNR.Reset()
-	b.Speed.Reset()
-	b.TxMode.Reset()
-}
-
-func (b *RBNBatch) Len() int {
-	return b.Timestamp.Rows()
-}
-
-func (b *RBNBatch) Input() proto.Input {
-	return proto.Input{
-		{Name: "timestamp", Data: b.Timestamp},
-		{Name: "de_call", Data: b.DeCall},
-		{Name: "de_pfx", Data: b.DePfx},
-		{Name: "de_cont", Data: b.DeCont},
-		{Name: "frequency", Data: b.Frequency},
-		{Name: "band", Data: b.Band},
-		{Name: "dx_call", Data: b.DxCall},
-		{Name: "dx_pfx", Data: b.DxPfx},
-		{Name: "dx_cont", Data: b.DxCont},
-		{Name: "spot_type", Data: b.SpotType},
-		{Name: "snr", Data: b.SNR},
-		{Name: "speed", Data: b.Speed},
-		{Name: "tx_mode", Data: b.TxMode},
-	}
-}
-
-var batchPool = sync.Pool{
-	New: func() interface{} { return NewRBNBatch() },
-}
-
-// parseTimestamp handles both "YYYY-MM-DD HH:MM:SS" and "YYYY-MM-DD HH:MM:SS+00".
-func parseTimestamp(s string) (time.Time, error) {
-	// Strip timezone suffix if present (early 2009 files)
-	s = strings.TrimSuffix(s, "+00")
-	return time.Parse("2006-01-02 15:04:05", s)
-}
-
-// parseRow parses a single CSV record into the batch.
-// numFields distinguishes 11-column (2009-2010) from 13-column (2011+) format.
-func parseRow(fields []string, numFields int, batch *RBNBatch) error {
-	if len(fields) < 11 {
-		return fmt.Errorf("too few fields: %d", len(fields))
-	}
-
-	// Column layout (both formats):
-	//  0: callsign (de_call - skimmer)
-	//  1: de_pfx
-	//  2: de_cont
-	//  3: freq (kHz, float)
-	//  4: band (string label, we ignore — normalize from freq)
-	//  5: dx (dx_call - spotted station)
-	//  6: dx_pfx
-	//  7: dx_cont
-	//  8: mode (spot type: CQ, BEACON, DX, NCDXF B)
-	//  9: db (SNR)
-	// 10: date (timestamp)
-	// 13-col only:
-	// 11: speed (WPM/baud)
-	// 12: tx_mode (CW, RTTY, PSK31)
-
-	// Timestamp
-	ts, err := parseTimestamp(fields[10])
-	if err != nil {
-		return fmt.Errorf("bad timestamp %q: %w", fields[10], err)
-	}
-	batch.Timestamp.Append(ts)
-
-	// Skimmer (receiver)
-	batch.DeCall.Append(fields[0])
-	batch.DePfx.Append(fields[1])
-
-	cont := fields[2]
-	if len(cont) > 2 {
-		cont = cont[:2]
-	}
-	batch.DeCont.Append(cont)
-
-	// Frequency: kHz as float in CSV → UInt32 kHz (truncate decimal)
-	freqKHz, err := strconv.ParseFloat(fields[3], 64)
-	if err != nil {
-		return fmt.Errorf("bad freq %q: %w", fields[3], err)
-	}
-	batch.Frequency.Append(uint32(freqKHz))
-
-	// Band: normalize from frequency using shared bands package
-	// RBN freq is kHz, GetBand expects MHz
-	bandID, _ := bands.GetBand(freqKHz / 1000.0)
-	batch.Band.Append(bandID)
-
-	// Spotted station (DX)
-	batch.DxCall.Append(fields[5])
-	batch.DxPfx.Append(fields[6])
-
-	dxCont := fields[7]
-	if len(dxCont) > 2 {
-		dxCont = dxCont[:2]
-	}
-	batch.DxCont.Append(dxCont)
-
-	// Spot type (CSV "mode" column — CQ, BEACON, DX, NCDXF B)
-	batch.SpotType.Append(fields[8])
-
-	// SNR
-	snr, err := strconv.ParseInt(fields[9], 10, 16)
-	if err != nil {
-		return fmt.Errorf("bad snr %q: %w", fields[9], err)
-	}
-	batch.SNR.Append(int16(snr))
-
-	// Speed and tx_mode (13-column format only)
-	if numFields >= 13 && len(fields) >= 13 {
-		spd, _ := strconv.ParseUint(fields[11], 10, 16)
-		batch.Speed.Append(uint16(spd))
-		batch.TxMode.Append(fields[12])
-	} else {
-		batch.Speed.Append(0)
-		batch.TxMode.Append("")
-	}
-
-	return nil
-}
-
-// flushBatch sends the accumulated batch to ClickHouse.
-func flushBatch(ctx context.Context, conn *ch.Client, tableFQN string, batch *RBNBatch) error {
-	query := fmt.Sprintf(
-		"INSERT INTO %s (timestamp, de_call, de_pfx, de_cont, frequency, band, "+
-			"dx_call, dx_pfx, dx_cont, spot_type, snr, speed, tx_mode) VALUES",
-		tableFQN,
-	)
-	return conn.Do(ctx, ch.Query{
-		Body:  query,
-		Input: batch.Input(),
-	})
-}
-
-// dropDayPartition drops the partition for a specific date from rbn.bronze.
-// RBN files are named rbndata-YYYYMMDD.zip, so we extract the date.
-func dropDayPartition(ctx context.Context, conn *ch.Client, tableFQN, zipName string) error {
-	// Extract YYYYMMDD from rbndata-YYYYMMDD.zip
-	base := strings.TrimSuffix(zipName, ".zip")
-	if !strings.HasPrefix(base, "rbndata-") || len(base) < 16 {
-		return nil // skip non-standard filenames
-	}
-	dateStr := base[8:] // YYYYMMDD
-
-	query := fmt.Sprintf("ALTER TABLE %s DROP PARTITION '%s'", tableFQN, dateStr)
-	if err := conn.Do(ctx, ch.Query{Body: query}); err != nil {
-		if !strings.Contains(err.Error(), "not found") && !strings.Contains(err.Error(), "NO_SUCH_DATA_PART") {
-			return err
-		}
-	}
-	return nil
-}
-
-// processZIP opens a ZIP, reads the CSV inside, parses rows, and inserts batches.
-// Returns the row count on success, or 0 on failure.
-func processZIP(ctx context.Context, zipPath, srcDir, host, db, table string, batchSize int, fullMode bool, stats *Stats) uint64 {
-	fileName := filepath.Base(zipPath)
-	relPath := relPathFrom(srcDir, zipPath)
-
-	// Get file size
+// readZIP reads and converts one day's file. It touches no database.
+func readZIP(zipPath, relPath string) (fileResult, error) {
+	var res fileResult
 	fi, err := os.Stat(zipPath)
 	if err != nil {
-		log.Printf("[%s] stat error: %v", fileName, err)
-		stats.FailedFiles.Add(1)
-		return 0
+		return res, err
 	}
-	fileSize := uint64(fi.Size())
-
-	// Open ZIP
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
-		log.Printf("[%s] open error: %v", fileName, err)
-		stats.FailedFiles.Add(1)
-		return 0
+		return res, err
 	}
 	defer zr.Close()
+	day := strings.TrimSuffix(filepath.Base(zipPath), ".zip")
+	res.load = watermark.Load{FilePath: relPath, FileSize: uint64(fi.Size()), Rejects: map[string]uint64{}}
 
-	if len(zr.File) == 0 {
-		log.Printf("[%s] empty ZIP", fileName)
-		stats.FailedFiles.Add(1)
-		return 0
-	}
-
-	// Open the first (only) CSV file inside the ZIP
-	csvFile := zr.File[0]
-	rc, err := csvFile.Open()
-	if err != nil {
-		log.Printf("[%s] csv open error: %v", fileName, err)
-		stats.FailedFiles.Add(1)
-		return 0
-	}
-	defer rc.Close()
-
-	// Connect to ClickHouse
-	conn, err := ch.Dial(ctx, ch.Options{
-		Address:     host,
-		Database:    db,
-		Compression: ch.CompressionLZ4,
-	})
-	if err != nil {
-		log.Printf("[%s] ClickHouse connect error: %v", fileName, err)
-		stats.FailedFiles.Add(1)
-		return 0
-	}
-	defer conn.Close()
-
-	tableFQN := fmt.Sprintf("%s.%s", db, table)
-
-	// In full mode, drop the day's partition before re-ingest
-	if fullMode {
-		if err := dropDayPartition(ctx, conn, tableFQN, fileName); err != nil {
-			log.Printf("[%s] partition drop error: %v", fileName, err)
+	var own []*zip.File
+	for _, m := range zr.File {
+		if strings.TrimSuffix(filepath.Base(m.Name), ".csv") == day || len(zr.File) == 1 {
+			own = append(own, m)
 		}
 	}
-
-	// CSV reader
-	csvReader := csv.NewReader(rc)
-	csvReader.ReuseRecord = true
-	csvReader.FieldsPerRecord = -1 // variable columns
-	csvReader.LazyQuotes = true
-
-	batch := batchPool.Get().(*RBNBatch)
-	defer batchPool.Put(batch)
-	batch.Reset()
-
-	var rowCount uint64
-	var skipCount uint64
-	numFields := 0 // detected on first data row
-	startTime := time.Now()
-
-	for {
-		if ctx.Err() != nil {
-			return 0
-		}
-
-		record, err := csvReader.Read()
-		if err == io.EOF {
-			break
-		}
+	if len(own) != 1 {
+		return res, fmt.Errorf("%d members, none (or several) named %s.csv", len(zr.File), day)
+	}
+	for _, m := range zr.File {
+		rc, err := m.Open()
 		if err != nil {
-			skipCount++
-			continue
+			return res, fmt.Errorf("%s: %w", m.Name, err)
 		}
-
-		// Skip header rows (start with "callsign") and empty-marker rows
-		if len(record) > 0 && (strings.HasPrefix(record[0], "callsign") || strings.HasPrefix(record[0], "(")) {
-			continue
-		}
-
-		// Detect format on first data row
-		if numFields == 0 {
-			numFields = len(record)
-		}
-
-		if err := parseRow(record, numFields, batch); err != nil {
-			skipCount++
-			continue
-		}
-		rowCount++
-
-		if batch.Len() >= batchSize {
-			if err := flushBatch(ctx, conn, tableFQN, batch); err != nil {
-				log.Printf("[%s] flush error: %v", fileName, err)
-			}
-			batch.Reset()
+		err = readMember(rc, m == own[0], &res)
+		rc.Close()
+		if err != nil {
+			return res, fmt.Errorf("%s: %w", m.Name, err)
 		}
 	}
-
-	// Flush remainder
-	if batch.Len() > 0 {
-		if err := flushBatch(ctx, conn, tableFQN, batch); err != nil {
-			log.Printf("[%s] final flush error: %v", fileName, err)
-		}
-		batch.Reset()
-	}
-
-	elapsed := time.Since(startTime)
-	elapsedMs := uint32(elapsed.Milliseconds())
-	mrps := float64(rowCount) / elapsed.Seconds() / 1_000_000
-
-	// Record in watermark
-	if err := watermark.InsertLogEntry(ctx, conn, db, relPath, fileSize, rowCount, elapsedMs); err != nil {
-		log.Printf("[%s] watermark insert error: %v", fileName, err)
-	}
-
-	stats.TotalRows.Add(rowCount)
-	stats.SkippedRows.Add(skipCount)
-	stats.TotalFiles.Add(1)
-
-	log.Printf("[%s] %d rows in %.1fs (%.2f Mrps), %d skipped",
-		fileName, rowCount, elapsed.Seconds(), mrps, skipCount)
-
-	return rowCount
+	return res, nil
 }
 
-// relPathFrom returns the path relative to srcDir.
+func readMember(r io.Reader, load bool, res *fileResult) error {
+	cr := csv.NewReader(r)
+	cr.FieldsPerRecord = -1
+	cr.LazyQuotes = true
+	cr.ReuseRecord = true
+	for {
+		rec, err := cr.Read()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			// The CSV layer could not split a line; count it rather than stop (0 in the archive today).
+			res.load.RowsRead++
+			res.load.Rejects["csv unreadable"]++
+			continue
+		}
+		if rbn.Header(rec) {
+			continue
+		}
+		res.load.RowsRead++
+		if !load {
+			res.load.Rejects["member for another day"]++
+			continue
+		}
+		row, reason := rbn.Convert(rec)
+		if reason != "" {
+			res.load.Rejects[reason]++
+			continue
+		}
+		res.rows = append(res.rows, row)
+		res.load.RowsLoaded++
+	}
+}
+
+func input(rows []rbn.Row) proto.Input {
+	ts := new(proto.ColDateTime)
+	deCall, dePfx, deCont := new(proto.ColStr), new(proto.ColStr), new(proto.ColStr)
+	freq, band := new(proto.ColUInt64), new(proto.ColInt32)
+	dxCall, dxPfx, dxCont := new(proto.ColStr), new(proto.ColStr), new(proto.ColStr)
+	spotType, txMode := new(proto.ColStr).LowCardinality(), new(proto.ColStr).LowCardinality()
+	snr, speed := new(proto.ColInt16), new(proto.ColInt16)
+	for _, r := range rows {
+		ts.Append(r.Timestamp)
+		deCall.Append(r.DeCall)
+		dePfx.Append(r.DePfx)
+		deCont.Append(r.DeCont)
+		freq.Append(r.FrequencyHz)
+		band.Append(r.Band)
+		dxCall.Append(r.DxCall)
+		dxPfx.Append(r.DxPfx)
+		dxCont.Append(r.DxCont)
+		spotType.Append(r.SpotType)
+		snr.Append(r.SNR)
+		speed.Append(r.Speed)
+		txMode.Append(r.TxMode)
+	}
+	return proto.Input{
+		{Name: "timestamp", Data: ts}, {Name: "de_call", Data: deCall}, {Name: "de_pfx", Data: dePfx},
+		{Name: "de_cont", Data: deCont}, {Name: "frequency", Data: freq}, {Name: "band", Data: band},
+		{Name: "dx_call", Data: dxCall}, {Name: "dx_pfx", Data: dxPfx}, {Name: "dx_cont", Data: dxCont},
+		{Name: "spot_type", Data: spotType}, {Name: "snr", Data: snr}, {Name: "speed", Data: speed},
+		{Name: "tx_mode", Data: txMode},
+	}
+}
+
+func count(ctx context.Context, conn *ch.Client, query string) (uint64, error) {
+	var col proto.ColUInt64
+	err := conn.Do(ctx, ch.Query{Body: query, Result: proto.Results{{Name: "c", Data: &col}}})
+	if err != nil || col.Rows() == 0 {
+		return 0, err
+	}
+	return col.Row(0), nil
+}
+
+// loadFile reads, checks, inserts and logs one file.
+func loadFile(ctx context.Context, conn *ch.Client, zipPath, relPath, table, logTable string) (watermark.Load, error) {
+	start := time.Now()
+	res, err := readZIP(zipPath, relPath)
+	if err != nil {
+		return res.load, err
+	}
+	if len(res.rows) > 0 {
+		lo, hi := res.rows[0].Timestamp, res.rows[0].Timestamp
+		for _, r := range res.rows {
+			if r.Timestamp.Before(lo) {
+				lo = r.Timestamp
+			}
+			if r.Timestamp.After(hi) {
+				hi = r.Timestamp
+			}
+		}
+		held, err := count(ctx, conn, fmt.Sprintf("SELECT count() AS c FROM %s WHERE timestamp BETWEEN %d AND %d", table, lo.Unix(), hi.Unix()))
+		if err != nil {
+			return res.load, fmt.Errorf("checking for rows already held: %w", err)
+		}
+		if held > 0 {
+			return res.load, fmt.Errorf("%s already holds %d rows in %s..%s but the log has no record of this file; "+
+				"remove them first (refusing to load a second copy)", table, held, lo.UTC().Format(time.DateTime), hi.UTC().Format(time.DateTime))
+		}
+		err = conn.Do(ctx, ch.Query{
+			Body:     fmt.Sprintf("INSERT INTO %s (timestamp, de_call, de_pfx, de_cont, frequency, band, dx_call, dx_pfx, dx_cont, spot_type, snr, speed, tx_mode) VALUES", table),
+			Input:    input(res.rows),
+			Settings: []ch.Setting{ch.SettingInt("max_insert_block_size", len(res.rows)+1)},
+		})
+		if err != nil {
+			return res.load, fmt.Errorf("insert: %w", err)
+		}
+	}
+	res.load.ElapsedMs = uint32(time.Since(start).Milliseconds())
+	if err := watermark.InsertLoads(ctx, conn, logTable, []watermark.Load{res.load}); err != nil {
+		return res.load, fmt.Errorf("inserted %d rows but could not log them: %w", res.load.RowsLoaded, err)
+	}
+	return res.load, nil
+}
+
 func relPathFrom(srcDir, fullPath string) string {
 	rel, err := filepath.Rel(srcDir, fullPath)
 	if err != nil {
@@ -413,247 +223,156 @@ func relPathFrom(srcDir, fullPath string) string {
 	return rel
 }
 
-// discoverFiles walks srcDir for ZIP files, optionally filtered by year.
+// discoverFiles lists {src}/{year}/*.zip, optionally one year. An unreadable directory is an error.
 func discoverFiles(srcDir string, year int) ([]string, error) {
 	var files []string
-
+	root := srcDir
 	if year > 0 {
-		// Single year directory
-		yearDir := filepath.Join(srcDir, strconv.Itoa(year))
-		entries, err := os.ReadDir(yearDir)
-		if err != nil {
-			return nil, fmt.Errorf("cannot read %s: %w", yearDir, err)
-		}
-		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".zip") {
-				files = append(files, filepath.Join(yearDir, e.Name()))
-			}
-		}
-	} else {
-		// All year directories
-		err := filepath.Walk(srcDir, func(path string, info os.FileInfo, err error) error {
-			if err != nil {
-				return nil
-			}
-			if !info.IsDir() && strings.HasSuffix(path, ".zip") {
-				files = append(files, path)
-			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
+		root = filepath.Join(srcDir, strconv.Itoa(year))
 	}
-
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(path, ".zip") {
+			files = append(files, path)
+		}
+		return nil
+	})
 	sort.Strings(files)
-	return files, nil
+	return files, err
 }
 
 func main() {
 	src := flag.String("src", "", "Source directory with {year}/*.zip (default: $IONIS_RBN_DATA_DIR)")
 	host := flag.String("host", "192.168.1.90:9000", "ClickHouse host:port")
 	db := flag.String("db", "rbn", "ClickHouse database")
-	table := flag.String("table", "bronze", "ClickHouse table")
-	workers := flag.Int("workers", DefaultWorkers, "Parallel ZIP workers")
-	batchSize := flag.Int("batch", DefaultBatchSize, "Rows per INSERT batch")
-	year := flag.Int("year", 0, "Process only this year (0 = all)")
-	fullMode := flag.Bool("full", false, "Full reload: drop partitions and re-ingest all files")
-	prime := flag.Bool("prime", false, "Bootstrap watermark for existing ZIPs without loading data")
-	dryRun := flag.Bool("dry-run", false, "List files that would be processed, then exit")
-
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "rbn-ingest v%s — Stream RBN ZIP archives into ClickHouse\n\n", Version)
-		fmt.Fprintf(os.Stderr, "Usage: %s [flags]\n\n", os.Args[0])
-		fmt.Fprintf(os.Stderr, "Reads daily ZIP files from --src/{year}/*.zip, parses CSV,\n")
-		fmt.Fprintf(os.Stderr, "normalizes band via ADIF lookup, and inserts into ClickHouse\n")
-		fmt.Fprintf(os.Stderr, "using ch-go native protocol with LZ4 compression.\n\n")
-		fmt.Fprintf(os.Stderr, "Uses a watermark table (rbn.ingest_log) to track loaded files\n")
-		fmt.Fprintf(os.Stderr, "for incremental processing.\n\n")
-		fmt.Fprintf(os.Stderr, "Handles all three RBN CSV format eras:\n")
-		fmt.Fprintf(os.Stderr, "  2009-2010: 11 columns (no speed/tx_mode)\n")
-		fmt.Fprintf(os.Stderr, "  2011+:     13 columns (speed + tx_mode)\n\n")
-		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nExamples:\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest --prime                   # Bootstrap watermark\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest --dry-run                 # Show new files\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest                           # Incremental load\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest --full                    # Full reload\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest --year 2024 --workers 4\n")
-		fmt.Fprintf(os.Stderr, "  rbn-ingest --host 10.60.1.1:9000\n")
-	}
-
+	table := flag.String("table", "bronze", "Table to load")
+	logTable := flag.String("log-table", "ingest_log", "Load log table (a reload uses its own)")
+	workers := flag.Int("workers", DefaultWorkers, "Parallel files")
+	year := flag.Int("year", 0, "Only this year (0 = all)")
+	fullMode := flag.Bool("full", false, "Load every file into an EMPTY table and log (a reload built alongside, then swapped in)")
+	dryRun := flag.Bool("dry-run", false, "List files that would be loaded, then exit")
 	flag.Parse()
 
-	if v, err := common.ResolvePath(*src, "IONIS_RBN_DATA_DIR", "src", "RBN archive directory"); err != nil {
+	v, err := common.ResolvePath(*src, "IONIS_RBN_DATA_DIR", "src", "RBN archive directory")
+	if err != nil {
 		log.Fatal(err)
-	} else {
-		*src = v
 	}
-
-	log.Println("=========================================================")
-	log.Printf("RBN Ingest v%s", Version)
-	log.Println("=========================================================")
-	log.Printf("Source:   %s", *src)
-	log.Printf("Target:   %s.%s @ %s", *db, *table, *host)
-	log.Printf("Workers:  %d | Batch: %d", *workers, *batchSize)
-	log.Printf("CPUs:     %d", runtime.NumCPU())
-	if *year > 0 {
-		log.Printf("Year:     %d", *year)
-	} else {
-		log.Printf("Year:     all")
+	*src = v
+	for _, id := range []string{*db, *table, *logTable} {
+		if !identifier.MatchString(id) {
+			log.Fatalf("%q is not a plain table or database name", id)
+		}
 	}
-	if *dryRun {
-		log.Printf("Mode:     DRY-RUN (no data will be loaded)")
-	} else if *prime {
-		log.Printf("Mode:     PRIME (bootstrap watermark only)")
-	} else if *fullMode {
-		log.Printf("Mode:     FULL (drop partitions + reload all)")
-	} else {
-		log.Printf("Mode:     INCREMENTAL (skip watermarked files)")
-	}
+	tableFQN, logFQN := *db+"."+*table, *db+"."+*logTable
+	log.Printf("rbn-ingest %s: %s -> %s (log %s)", Version, *src, tableFQN, logFQN)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	go func() { <-sig; log.Println("shutdown requested"); cancel() }()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	go func() {
-		<-sigChan
-		log.Println("\nShutdown requested...")
-		cancel()
-	}()
-
-	// Test ClickHouse connection
-	log.Printf("Connecting to ClickHouse at %s...", *host)
-	testConn, err := ch.Dial(ctx, ch.Options{
-		Address:  *host,
-		Database: *db,
-	})
+	conn, err := ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4})
 	if err != nil {
-		log.Fatalf("ClickHouse connection failed: %v", err)
+		log.Fatalf("ClickHouse: %v", err)
 	}
-	testConn.Close()
-	log.Println("Connection OK")
-
-	// Discover ZIP files
-	allFiles, err := discoverFiles(*src, *year)
-	if err != nil {
-		log.Fatalf("File discovery failed: %v", err)
-	}
-	if len(allFiles) == 0 {
-		log.Fatal("No ZIP files found")
-	}
-	log.Printf("Found %d ZIP file(s) on disk", len(allFiles))
-
-	// Prime mode: mark existing files and exit
-	if *prime {
-		log.Println("=========================================================")
-		log.Println("Priming watermark...")
-		var primeFiles []watermark.FileInfo
-		for _, fp := range allFiles {
-			fi, err := os.Stat(fp)
-			if err != nil {
-				continue
-			}
-			primeFiles = append(primeFiles, watermark.FileInfo{
-				RelPath: relPathFrom(*src, fp),
-				Size:    uint64(fi.Size()),
-			})
-		}
-		primed, err := watermark.PrimeFiles(ctx, *host, *db, primeFiles)
+	// Refuse a table still on the old layout (kHz UInt32, unsigned speed) or a log without the
+	// reconciliation columns: writing Hz into it would be silently wrong.
+	for _, c := range [][3]string{{*db, *table, "frequency UInt64"}, {*db, *table, "speed Int16"},
+		{*db, *logTable, "rows_read Nullable(UInt64)"}, {*db, *logTable, "rejects Map(String, UInt64)"}} {
+		name, typ, _ := strings.Cut(c[2], " ")
+		n, err := count(ctx, conn, fmt.Sprintf("SELECT count() AS c FROM system.columns WHERE database = '%s' AND table = '%s' AND name = '%s' AND type = '%s'",
+			c[0], c[1], name, typ))
 		if err != nil {
-			log.Fatalf("Prime failed: %v", err)
+			log.Fatalf("checking %s.%s: %v", c[0], c[1], err)
 		}
-		log.Printf("Primed %d file(s) in watermark (row_count=0)", primed)
-		log.Println("=========================================================")
-		return
+		if n != 1 {
+			log.Fatalf("%s.%s has no column %s %s: this loader needs the rbn.bronze layout from ionis-core's RBN reload", c[0], c[1], name, typ)
+		}
 	}
-
-	// Load watermark
-	wm, err := watermark.LoadWatermark(ctx, *host, *db)
-	if err != nil {
-		log.Fatalf("Load watermark failed: %v", err)
-	}
-	log.Printf("Watermark: %d file(s) already loaded", len(wm))
-
-	// Filter files based on mode
-	var filesToProcess []string
 	if *fullMode {
-		// Full mode: process all files
-		filesToProcess = allFiles
-	} else {
-		// Incremental mode: skip watermarked files
-		for _, fp := range allFiles {
-			rel := relPathFrom(*src, fp)
-			if _, ok := wm[rel]; ok {
-				continue
+		for _, t := range []string{tableFQN, logFQN} {
+			n, err := count(ctx, conn, "SELECT count() AS c FROM "+t)
+			if err != nil {
+				log.Fatalf("%s: %v", t, err)
 			}
-			filesToProcess = append(filesToProcess, fp)
+			if n > 0 {
+				log.Fatalf("--full loads only into an empty table and log; %s holds %d rows", t, n)
+			}
 		}
 	}
+	conn.Close()
 
-	if len(filesToProcess) == 0 {
-		log.Println("0 new files to process")
-		log.Println("=========================================================")
-		return
+	files, err := discoverFiles(*src, *year)
+	if err != nil {
+		log.Fatalf("file discovery: %v", err)
 	}
-
-	log.Printf("%d file(s) to process", len(filesToProcess))
-	log.Println("=========================================================")
-
-	// Dry-run mode: list files and exit
+	wm, err := watermark.LoadWatermarkTable(ctx, *host, logFQN)
+	if err != nil {
+		log.Fatalf("load log: %v", err)
+	}
+	var todo []string
+	for _, fp := range files {
+		if _, done := wm[relPathFrom(*src, fp)]; !done {
+			todo = append(todo, fp)
+		}
+	}
+	log.Printf("%d files on disk, %d already logged, %d to load", len(files), len(files)-len(todo), len(todo))
 	if *dryRun {
-		for _, fp := range filesToProcess {
-			rel := relPathFrom(*src, fp)
-			fi, _ := os.Stat(fp)
-			fmt.Printf("  %s (%d bytes)\n", rel, fi.Size())
+		for _, fp := range todo {
+			fmt.Println(relPathFrom(*src, fp))
 		}
-		log.Printf("\nDry-run complete: %d file(s) would be loaded", len(filesToProcess))
 		return
 	}
 
-	stats := &Stats{StartTime: time.Now()}
-
-	// Worker pool with semaphore
-	sem := make(chan struct{}, *workers)
+	var loaded, rejected, failed, done atomic.Uint64
+	start := time.Now()
+	jobs := make(chan string)
 	var wg sync.WaitGroup
-
-	for _, zipPath := range filesToProcess {
+	for i := 0; i < *workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := ch.Dial(ctx, ch.Options{Address: *host, Database: *db, Compression: ch.CompressionLZ4})
+			if err != nil {
+				log.Printf("ClickHouse: %v", err)
+				for range jobs {
+					failed.Add(1)
+				}
+				return
+			}
+			defer c.Close()
+			for fp := range jobs {
+				rel := relPathFrom(*src, fp)
+				l, err := loadFile(ctx, c, fp, rel, tableFQN, logFQN)
+				if err != nil {
+					log.Printf("[%s] FAILED: %v", rel, err)
+					failed.Add(1)
+					continue
+				}
+				loaded.Add(l.RowsLoaded)
+				rejected.Add(l.RowsRead - l.RowsLoaded)
+				done.Add(1)
+				if len(l.Rejects) > 0 {
+					log.Printf("[%s] %d loaded, rejected %v", rel, l.RowsLoaded, l.Rejects)
+				}
+			}
+		}()
+	}
+	for _, fp := range todo {
 		if ctx.Err() != nil {
 			break
 		}
-
-		sem <- struct{}{}
-		wg.Add(1)
-
-		go func(zp string) {
-			defer func() { <-sem }()
-			defer wg.Done()
-			processZIP(ctx, zp, *src, *host, *db, *table, *batchSize, *fullMode, stats)
-		}(zipPath)
+		jobs <- fp
 	}
-
+	close(jobs)
 	wg.Wait()
 
-	elapsed := time.Since(stats.StartTime)
-	totalRows := stats.TotalRows.Load()
-	totalFiles := stats.TotalFiles.Load()
-	skippedRows := stats.SkippedRows.Load()
-	failedFiles := stats.FailedFiles.Load()
-	mrps := float64(totalRows) / elapsed.Seconds() / 1_000_000
-
-	log.Println()
-	log.Println("=========================================================")
-	log.Println("Final Statistics")
-	log.Println("=========================================================")
-	log.Printf("Files OK:     %d", totalFiles)
-	log.Printf("Files Failed: %d", failedFiles)
-	log.Printf("Total Rows:   %d", totalRows)
-	log.Printf("Skipped Rows: %d", skippedRows)
-	log.Printf("Elapsed:      %v", elapsed.Round(time.Second))
-	log.Printf("Throughput:   %.2f Mrps", mrps)
-	log.Println("=========================================================")
+	log.Printf("%d files loaded, %d failed; %d rows loaded, %d rejected; %s",
+		done.Load(), failed.Load(), loaded.Load(), rejected.Load(), time.Since(start).Round(time.Second))
+	if failed.Load() > 0 || ctx.Err() != nil {
+		os.Exit(1)
+	}
 }
-
-// Ensure net import is used (for ch-go).
-var _ = net.Dial
