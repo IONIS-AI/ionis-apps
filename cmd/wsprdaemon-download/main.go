@@ -50,6 +50,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -145,6 +146,9 @@ func (f *fetcher) persist() error {
 }
 
 var errNoServer = errors.New("no server could deliver it")
+
+// partName is a download in progress, as once names it; cleanup removes nothing else.
+var partName = regexp.MustCompile(`^(spots|noise)-\d{4}-\d{2}-\d{2}\.part$`)
 
 // localError is a failure on this machine (the disk, the folder): no other server can fix it, so
 // the run stops rather than resting a healthy server and asking the next.
@@ -298,14 +302,14 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		rest := failRest
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			if d, ok := retryAfter(resp.Header, f.now()); ok {
-				// Kept as soon as the headers are in, before the body is read, so an interrupt
-				// while it is read still honours the wait.
 				rest = d
-				s.restUntil = f.now().Add(d)
-				if perr := f.persist(); perr != nil {
-					return FetchRecord{}, 0, perr
-				}
 			}
+		}
+		// Kept as soon as the headers are in, before the body is read, so an interrupt while it
+		// is read still honours the wait.
+		s.restUntil = f.now().Add(rest)
+		if perr := f.persist(); perr != nil {
+			return FetchRecord{}, 0, perr
 		}
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		return FetchRecord{}, rest, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
@@ -353,6 +357,9 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if err := wdlayout.Check(meta.Columns, layouts[table]); err != nil {
 		return FetchRecord{}, 0, layoutError{err}
 	}
+	if meta.Rows < 0 {
+		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
+	}
 	rec := FetchRecord{
 		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base),
 		Query:     q.Get("query"),
@@ -390,6 +397,7 @@ func (e *errWriter) Write(p []byte) (int, error) {
 type restState struct {
 	LastStart time.Time            `json:"last_start"`
 	RestUntil map[string]time.Time `json:"rest_until"`
+	Next      string               `json:"next_server,omitempty"` // so each run carries the rotation on
 }
 
 func (f *fetcher) loadState(path string) error {
@@ -405,14 +413,20 @@ func (f *fetcher) loadState(path string) error {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	f.lastStart = st.LastStart
-	for _, s := range f.servers {
+	for i, s := range f.servers {
 		s.restUntil = st.RestUntil[host(s.base)]
+		if host(s.base) == st.Next {
+			f.next = i
+		}
 	}
 	return nil
 }
 
 func (f *fetcher) saveState(path string) error {
 	st := restState{LastStart: f.lastStart, RestUntil: map[string]time.Time{}}
+	if len(f.servers) > 0 {
+		st.Next = host(f.servers[f.next%len(f.servers)].base)
+	}
 	for _, s := range f.servers {
 		if s.restUntil.After(f.now()) {
 			st.RestUntil[host(s.base)] = s.restUntil
@@ -532,6 +546,9 @@ func plan(dest string, which []string, from, last time.Time) ([]day, int, error)
 				meta, err := parquetmeta.Read(p)
 				if err == nil {
 					err = wdlayout.Check(meta.Columns, layouts[t])
+				}
+				if err == nil && meta.Rows < 0 {
+					err = fmt.Errorf("the footer gives %d rows", meta.Rows)
 				}
 				if err != nil {
 					return nil, 0, fmt.Errorf("%s is on disk but not a good file: %v (move it aside to fetch the day again)", p, err)
@@ -687,11 +704,14 @@ func main() {
 		if err := os.MkdirAll(partial, 0o755); err != nil {
 			fail("%v", err)
 		}
+		if fi, err := os.Lstat(partial); err != nil || !fi.IsDir() {
+			fail("%s is not a folder of its own (a link?)", partial)
+		}
 	}
 	clearPartial := func() {
 		ents, _ := os.ReadDir(partial)
 		for _, e := range ents {
-			if strings.HasSuffix(e.Name(), ".part") {
+			if partName.MatchString(e.Name()) && e.Type().IsRegular() {
 				os.Remove(filepath.Join(partial, e.Name()))
 			}
 		}

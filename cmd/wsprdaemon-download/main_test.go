@@ -335,6 +335,7 @@ func TestStateSurvivesARerun(t *testing.T) {
 	f, c := newFetcher(t, "https://a", "https://b")
 	f.servers[0].restUntil = c.now().Add(40 * time.Minute)
 	f.lastStart = c.now()
+	f.next = 1
 	path := filepath.Join(t.TempDir(), ".download-state.json")
 	if err := f.saveState(path); err != nil {
 		t.Fatal(err)
@@ -343,7 +344,7 @@ func TestStateSurvivesARerun(t *testing.T) {
 	if err := g.loadState(path); err != nil {
 		t.Fatal(err)
 	}
-	if !g.servers[0].restUntil.Equal(f.servers[0].restUntil) || !g.servers[1].restUntil.IsZero() || !g.lastStart.Equal(f.lastStart) {
+	if !g.servers[0].restUntil.Equal(f.servers[0].restUntil) || !g.servers[1].restUntil.IsZero() || !g.lastStart.Equal(f.lastStart) || g.next != f.next {
 		t.Fatalf("state not kept: %v %v %v", g.servers[0].restUntil, g.servers[1].restUntil, g.lastStart)
 	}
 	os.WriteFile(path, []byte("{not json"), 0o644)
@@ -487,6 +488,15 @@ func TestPlanReportsDamagedFiles(t *testing.T) {
 		os.WriteFile(filepath.Join(dest, "spots", "2020-04-01.parquet"), data, 0o644)
 		if _, _, err := plan(dest, []string{"spots"}, time.Time{}, last); err == nil || !strings.Contains(err.Error(), "2020-04-01.parquet") {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestPartNames(t *testing.T) {
+	for n, want := range map[string]bool{"spots-2024-01-01.part": true, "noise-2020-06-01.part": true,
+		"other.part": false, "spots-2024-01-01.parquet": false, "x-spots-2024-01-01.part": false} {
+		if partName.MatchString(n) != want {
+			t.Errorf("%s: %v", n, !want)
 		}
 	}
 }
