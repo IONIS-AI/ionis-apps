@@ -41,7 +41,6 @@ import (
 	"time"
 
 	"github.com/ClickHouse/ch-go"
-	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
@@ -141,15 +140,25 @@ func insertQuery(table string, cols []col) string {
 // openLock opens a lock file another account may have made. In a sticky, world-writable folder
 // such as /tmp, the kernel refuses O_CREAT on an existing file another user owns
 // (fs.protected_regular), so an existing file is opened read-only, which is enough for flock.
+// It opens without blocking and without following a link, and accepts only a regular file, so a
+// FIFO or link planted at the path is an error, not a hang or someone else's file.
 func openLock(path string) (*os.File, error) {
-	if f, err := os.Open(path); err == nil {
-		return f, nil
+	const flags = syscall.O_NONBLOCK | syscall.O_NOFOLLOW
+	f, err := os.OpenFile(path, os.O_RDONLY|flags, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY|flags, 0o644)
+		if errors.Is(err, fs.ErrExist) {
+			f, err = os.OpenFile(path, os.O_RDONLY|flags, 0) // made by another run a moment ago
+		}
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY, 0o644)
-	if errors.Is(err, fs.ErrExist) {
-		return os.Open(path) // made by another run a moment ago
+	if err != nil {
+		return nil, err
 	}
-	return f, err
+	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return f, nil
 }
 
 // loopbackHTTP checks the ClickHouse HTTP endpoint is plain HTTP on this machine.
@@ -252,9 +261,9 @@ func main() {
 	ctx := context.Background()
 	// One run at a time over these files, from reading the load log to the last record: two runs
 	// could both find a file unloaded and both insert it.
-	// The lock is per load log (one destination), in the temp folder, so the data folder may be
-	// read-only.
-	lock, err := openLock(filepath.Join(os.TempDir(), "wsprdaemon-ingest-"+*logTable+".lock"))
+	// The lock is per load log (one destination), in /tmp whatever TMPDIR says, so every run for
+	// that destination shares it and the data folder may be read-only.
+	lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+*logTable+".lock"))
 	if err != nil {
 		fail("lock: %v", err)
 	}
@@ -370,13 +379,12 @@ func main() {
 			failed++
 			continue
 		}
-		// The file's rows, looked for within its UTC day: time is the sort key, so this reads only
-		// that day, not the whole table. That finds every row of the file this loader can have
-		// written, since the insert writes only rows within the file's day.
-		const inFile = "time >= toDateTime({d:Date}, 'UTC') AND time < toDateTime({d:Date} + 1, 'UTC') AND file_path = {p:String}"
+		// The file's rows, at any time: an earlier loader wrote rows outside the file's day, and a
+		// day-scoped look would miss them. file_path is LowCardinality, so this is a cheap scan.
+		const inFile = "file_path = {p:String}"
 		// A file not in the load log must not already be in the table: that is a load whose
 		// record was lost, and loading it again would hold its rows twice.
-		have, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel), proto.Parameter{Key: "d", Value: "'" + day + "'"})
+		have, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for it: %v\n", rel, table, err)
 			unchecked++
@@ -392,7 +400,7 @@ func main() {
 			// Some of its rows may be in: the next run refuses the file until it is reloaded.
 			fail("  FAIL %s: insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
-		after, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel), proto.Parameter{Key: "d", Value: "'" + day + "'"})
+		after, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel))
 		if err != nil {
 			fail("  FAIL %s: counting its rows after the insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
