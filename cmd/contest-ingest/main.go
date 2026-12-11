@@ -39,6 +39,7 @@ import (
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/bands"
+	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/watermark"
 )
 
@@ -1313,19 +1314,6 @@ func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, logFQN, tabl
 	}
 }
 
-// stringParam is a String query parameter, quoted and escaped. ch.Parameters quotes a value without
-// escaping it, and file names come from a public archive: a quote or backslash in one would change
-// the query.
-func stringParam(key, v string) proto.Parameter {
-	// The server reads a parameter value twice: first as a quoted literal, then the result as an
-	// escaped text field, where a raw tab or newline ends the value. So it is escaped for the
-	// second reading, then quoted for the first. One layer alone breaks on a tab or newline, and
-	// reads a backslash before a newline wrongly.
-	inner := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\t", `\t`, "\r", `\r`, "\x00", `\0`, "\b", `\b`, "\f", `\f`).Replace(v)
-	outer := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(inner)
-	return proto.Parameter{Key: key, Value: "'" + outer + "'"}
-}
-
 // worker processes files from a channel on its own ClickHouse connection, dialled before any work
 // is handed out.
 func worker(ctx context.Context, conn *ch.Client, files <-chan string, srcDir, tableFQN, logFQN, metaFQN string, guard bool, batchSize int, enrich bool, stats *Stats, rejectWriter *RejectWriter, wg *sync.WaitGroup) {
@@ -1343,7 +1331,7 @@ func worker(ctx context.Context, conn *ch.Client, files <-chan string, srcDir, t
 			err := conn.Do(ctx, ch.Query{
 				// source leads bronze's sort key, so the lookup reads only this archive directory's granules.
 				Body:       fmt.Sprintf("SELECT count() FROM %s WHERE source = {s:String} AND file_path = {p:String}", tableFQN),
-				Parameters: []proto.Parameter{stringParam("s", sourceKey(path, srcDir)), stringParam("p", rel)},
+				Parameters: []proto.Parameter{chparam.String("s", sourceKey(path, srcDir)), chparam.String("p", rel)},
 				Result:     proto.Results{{Name: "count()", Data: &n}},
 			})
 			var reason string
@@ -1455,7 +1443,7 @@ func main() {
 
 	flag.Parse()
 	for name, v := range map[string]string{"db": *db, "table": *table, "log-table": *logTable, "meta-table": *metaTable} {
-		if !identifier.MatchString(v) {
+		if !chparam.Identifier.MatchString(v) {
 			log.Fatalf("-%s %q: not a plain table name", name, v)
 		}
 	}
@@ -1528,10 +1516,10 @@ func main() {
 	log.Println("Connection OK")
 
 	// The load log must record reconciliation, so a load is never recorded without it.
-	if err := requireColumns(ctx, conns[0], *db, *logTable, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)", "skipped_rows": "UInt64"}); err != nil {
+	if err := chparam.RequireColumns(ctx, conns[0], *db, *logTable, map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)", "skipped_rows": "UInt64"}); err != nil {
 		log.Fatal(err)
 	}
-	if err := requireColumns(ctx, conns[0], *db, *metaTable, map[string]string{"claimed_score": "Nullable(Int64)"}); err != nil {
+	if err := chparam.RequireColumns(ctx, conns[0], *db, *metaTable, map[string]string{"claimed_score": "Nullable(Int64)"}); err != nil {
 		log.Fatal(err)
 	}
 	if *fullMode {
@@ -1661,32 +1649,6 @@ func main() {
 	if failedFiles > 0 || ctx.Err() != nil {
 		os.Exit(1)
 	}
-}
-
-// identifier is a plain ClickHouse name, safe to put in a query.
-var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
-
-// requireColumns refuses a table that lacks any of the named columns with the named type.
-func requireColumns(ctx context.Context, conn *ch.Client, db, table string, want map[string]string) error {
-	var name, typ proto.ColStr
-	err := conn.Do(ctx, ch.Query{
-		Body:       "SELECT name, type FROM system.columns WHERE database = {d:String} AND table = {t:String}",
-		Parameters: []proto.Parameter{stringParam("d", db), stringParam("t", table)},
-		Result:     proto.Results{{Name: "name", Data: &name}, {Name: "type", Data: &typ}},
-	})
-	if err != nil {
-		return fmt.Errorf("reading %s.%s's columns: %w", db, table, err)
-	}
-	have := map[string]string{}
-	for i := 0; i < name.Rows(); i++ {
-		have[name.Row(i)] = typ.Row(i)
-	}
-	for c, t := range want {
-		if have[c] != t {
-			return fmt.Errorf("%s.%s: column %s must be %s (it is %q); apply ionis-core's ddl first", db, table, c, t, have[c])
-		}
-	}
-	return nil
 }
 
 // Ensure net import is used (for ch-go).

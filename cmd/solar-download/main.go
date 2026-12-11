@@ -95,6 +95,7 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		Timeout: timeout,
 	}
 
+	fetched := time.Now()
 	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("HTTP GET failed: %w", err)
@@ -127,6 +128,16 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 	}
 
 	fmt.Printf("  Downloaded %s (%d bytes)\n", filepath.Base(destPath), n)
+
+	// Kept for good by fetch time with the server's Last-Modified (the publication time); the copy
+	// above is replaced each run. Unchanged content is not kept again.
+	body, err := os.ReadFile(destPath)
+	if err != nil {
+		return fmt.Errorf("re-read for history: %w", err)
+	}
+	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched); err != nil {
+		return fmt.Errorf("keeping the fetch: %w", err)
+	}
 	return nil
 }
 
