@@ -4,6 +4,7 @@
 package wdlayout
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,6 +64,9 @@ func Check(have []string, want []Col) error {
 	return nil
 }
 
+// ErrTimeEncoding is a time column not in milliseconds UTC: a different layout, not a damaged file.
+var ErrTimeEncoding = errors.New("its time column is not UTC milliseconds")
+
 // Days gives the UTC days a WsprDaemon file's rows are timed in, from its time column: the
 // layouts above make it milliseconds since the epoch, UTC. It reads that one column only.
 func Days(path string) (map[string]bool, error) {
@@ -84,7 +88,7 @@ func Days(path string) (map[string]bool, error) {
 		return nil, fmt.Errorf("no time column")
 	}
 	if lt := leaf.Node.Type().LogicalType(); lt == nil || lt.Timestamp == nil || lt.Timestamp.Unit.Millis == nil || !lt.Timestamp.IsAdjustedToUTC {
-		return nil, fmt.Errorf("its time column is not UTC milliseconds")
+		return nil, ErrTimeEncoding
 	}
 	days := map[string]bool{}
 	buf := make([]parquet.Value, 4096)
@@ -156,8 +160,17 @@ func CheckTypes(path string, want []Col) error {
 		if !known {
 			return fmt.Errorf("%s: no Parquet type known for %s", c.Name, c.Type)
 		}
-		if got := leaf.Node.Type().Kind(); got != kind && got != alsoAs[c.Name] {
+		got := leaf.Node.Type().Kind()
+		alt, hasAlt := alsoAs[c.Name]
+		switch {
+		case hasAlt && got == alt:
+			// the column's other encoding: no width to compare
+		case got != kind:
 			bad = append(bad, fmt.Sprintf("%s: %v, not %v", c.Name, got, kind))
+		default:
+			if err := intWidth(leaf.Node.Type(), base); err != nil {
+				bad = append(bad, c.Name+": "+err.Error())
+			}
 		}
 		if leaf.Node.Optional() && !nullable {
 			bad = append(bad, c.Name+": may be null")
@@ -176,6 +189,37 @@ func CheckTypes(path string, want []Col) error {
 // Int16 in its early files and Float32 in later ones (2023 on), whole degrees in both, and load
 // into the table's Int16 either way.
 var alsoAs = map[string]parquet.Kind{"azimuth": parquet.Float, "rx_azimuth": parquet.Float}
+
+// intWidth checks an integer column's width and sign, which the physical type does not give (Int8
+// and Int32 are both INT32). ClickHouse annotates every width but Int32 and Int64, which it writes
+// plain.
+func intWidth(t parquet.Type, base string) error {
+	var width int8
+	signed := !strings.HasPrefix(base, "UInt")
+	switch strings.TrimPrefix(strings.TrimPrefix(base, "U"), "Int") {
+	case "8":
+		width = 8
+	case "16":
+		width = 16
+	case "32":
+		width = 32
+	case "64":
+		width = 64
+	default:
+		return nil // not an integer
+	}
+	lt := t.LogicalType()
+	if lt == nil || lt.Integer == nil {
+		if signed && (width == 32 || width == 64) {
+			return nil
+		}
+		return fmt.Errorf("no integer width given, %s wanted", base)
+	}
+	if lt.Integer.BitWidth != width || lt.Integer.IsSigned != signed {
+		return fmt.Errorf("Int(%d, signed %v), not %s", lt.Integer.BitWidth, lt.Integer.IsSigned, base)
+	}
+	return nil
+}
 
 // physical is the Parquet type ClickHouse writes a type as.
 func physical(t string) (parquet.Kind, bool) {
