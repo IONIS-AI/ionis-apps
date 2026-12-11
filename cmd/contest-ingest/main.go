@@ -119,8 +119,12 @@ type Stats struct {
 	LabelMismatches atomic.Uint64
 	OffYear         atomic.Uint64
 	FailedFiles     atomic.Uint64
-	GridsFound      atomic.Uint64
-	StartTime       time.Time
+	// MetaUnrecorded counts files whose log_metadata rows went in but whose load record didn't.
+	// log_metadata has no file key (by design), so a rerun can't tell they are there: a file with
+	// QSOs is refused by the bronze check, but one without would get a second row. Reload instead.
+	MetaUnrecorded atomic.Uint64
+	GridsFound     atomic.Uint64
+	StartTime      time.Time
 }
 
 // CabrilloHeaders holds parsed header values from a Cabrillo log.
@@ -425,7 +429,7 @@ func parseQSOLine(fields []string, myCall, contestID string) (*QSO, error) {
 		patches = append(patches, "time-z-dropped") // "1257Z"
 	}
 	switch {
-	case len(timeStr) == 6:
+	case len(timeStr) == 6 && timeStr[4] >= '0' && timeStr[4] <= '5' && timeStr[5] >= '0' && timeStr[5] <= '9':
 		patches = append(patches, "time-seconds-dropped") // HHMMSS
 		timeStr = timeStr[:4]
 	case len(timeStr) > 4:
@@ -650,6 +654,7 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 	// Whether this section has produced a QSO yet. A boundary marker only ENDS a log
 	// that actually contained QSOs -- see closeSection.
 	sectionHasQSO := false
+	sectionEnded := false // an END-OF-LOG closed this section before any QSO
 	closeSection := func() {
 		// A MARKER BEFORE ANY QSO DOES NOT END A LOG, IT IS MISPLACED.
 		//
@@ -684,6 +689,7 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 		headers = &CabrilloHeaders{}
 		seen = false
 		sectionHasQSO = false
+		sectionEnded = false
 	}
 
 	scanner := bufio.NewScanner(file)
@@ -708,17 +714,29 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 		// Section boundaries. END-OF-LOG closes the current log; START-OF-LOG opens
 		// the next one and also closes any log that never wrote an END-OF-LOG.
 		if strings.HasPrefix(upper, "END-OF-LOG") {
+			sectionEnded = !sectionHasQSO
 			closeSection()
 			continue
 		}
 		if strings.HasPrefix(upper, "START-OF-LOG") {
+			// A log with no QSO line that wrote its END-OF-LOG is still a log. Without the END-OF-LOG
+			// it is the same log's header written again (73 files restart theirs), so it goes on.
+			if seen && !sectionHasQSO && sectionEnded {
+				sections = append(sections, headers)
+				headers = &CabrilloHeaders{}
+				seen = false
+				sectionEnded = false
+			}
 			closeSection()
 			continue
 		}
 
-		// Every header line's value, for contest.log_metadata.
-		if i := strings.IndexByte(trimmed, ':'); i > 0 && !strings.HasPrefix(upper, "QSO:") {
-			headers.Meta.setHeader(asciiUpper(strings.TrimSpace(trimmed[:i])), strings.TrimSpace(trimmed[i+1:]))
+		// Every header line's value, for contest.log_metadata, read from the line as written: a 0xA0
+		// byte can be part of a character (à is C3 A0), so the NBSP-replaced copy would corrupt it.
+		if raw := strings.TrimSpace(rawLine); !strings.HasPrefix(upper, "QSO:") {
+			if i := strings.IndexByte(raw, ':'); i > 0 {
+				headers.Meta.setHeader(asciiUpper(strings.TrimSpace(raw[:i])), strings.TrimSpace(raw[i+1:]))
+			}
 		}
 
 		// Parse headers
@@ -767,8 +785,9 @@ func parseFile(path, myCallOverride, contestID string) ([]*CabrilloHeaders, []*Q
 
 	// The last log usually has an END-OF-LOG and is already closed; some do not.
 	closeSection()
-	// A log with a header and no QSO line is still a log (log_metadata counts it, with 0 QSOs).
-	if len(sections) == 0 && seen {
+	// A log with a header and no QSO line is still a log (log_metadata counts it, with 0 QSOs): the
+	// file's only one, or one that wrote its END-OF-LOG.
+	if seen && (len(sections) == 0 || sectionEnded) {
 		sections = append(sections, headers)
 	}
 
@@ -1272,6 +1291,7 @@ func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, logFQN, tabl
 		// The rows are in bronze without a record: the next run refuses these files (their
 		// file_path is in the table) rather than load them twice. Count it as a failure.
 		log.Printf("load log insert FAILED for %d file(s): %v", len(p.entries), err)
+		stats.MetaUnrecorded.Add(uint64(len(p.entries)))
 		for _, e := range p.entries {
 			stats.FailedFiles.Add(1)
 			rejectWriter.Write(e.FilePath, fmt.Sprintf("load log insert failed: %v", err))
@@ -1297,8 +1317,13 @@ func (p *pendingBatch) commit(ctx context.Context, conn *ch.Client, logFQN, tabl
 // escaping it, and file names come from a public archive: a quote or backslash in one would change
 // the query.
 func stringParam(key, v string) proto.Parameter {
-	r := strings.NewReplacer(`\`, `\\`, `'`, `\'`)
-	return proto.Parameter{Key: key, Value: "'" + r.Replace(v) + "'"}
+	// The server reads a parameter value twice: first as a quoted literal, then the result as an
+	// escaped text field, where a raw tab or newline ends the value. So it is escaped for the
+	// second reading, then quoted for the first. One layer alone breaks on a tab or newline, and
+	// reads a backslash before a newline wrongly.
+	inner := strings.NewReplacer(`\`, `\\`, "\n", `\n`, "\t", `\t`, "\r", `\r`, "\x00", `\0`, "\b", `\b`, "\f", `\f`).Replace(v)
+	outer := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(inner)
+	return proto.Parameter{Key: key, Value: "'" + outer + "'"}
 }
 
 // worker processes files from a channel on its own ClickHouse connection, dialled before any work
@@ -1316,16 +1341,22 @@ func worker(ctx context.Context, conn *ch.Client, files <-chan string, srcDir, t
 			rel := relPathFrom(srcDir, path)
 			var n proto.ColUInt64
 			err := conn.Do(ctx, ch.Query{
-				Body:       fmt.Sprintf("SELECT count() FROM %s WHERE file_path = {p:String}", tableFQN),
-				Parameters: []proto.Parameter{stringParam("p", rel)},
+				// source leads bronze's sort key, so the lookup reads only this archive directory's granules.
+				Body:       fmt.Sprintf("SELECT count() FROM %s WHERE source = {s:String} AND file_path = {p:String}", tableFQN),
+				Parameters: []proto.Parameter{stringParam("s", sourceKey(path, srcDir)), stringParam("p", rel)},
 				Result:     proto.Results{{Name: "count()", Data: &n}},
 			})
-			if err != nil || n.Row(0) > 0 {
+			var reason string
+			switch {
+			case err != nil:
+				reason = fmt.Sprintf("checking %s: %v", tableFQN, err)
+			case n.Rows() != 1:
+				reason = fmt.Sprintf("checking %s: %d result rows", tableFQN, n.Rows())
+			case n.Row(0) > 0:
+				reason = fmt.Sprintf("%s already holds %d rows from it but the load log has no record", tableFQN, n.Row(0))
+			}
+			if reason != "" {
 				stats.FailedFiles.Add(1)
-				reason := fmt.Sprintf("%s already holds %d rows from it but the load log has no record", tableFQN, n.Row(0))
-				if err != nil {
-					reason = fmt.Sprintf("checking %s: %v", tableFQN, err)
-				}
 				log.Printf("[%s] refused: %s", rel, reason)
 				rejectWriter.Write(rel, reason)
 				continue
@@ -1621,6 +1652,10 @@ func main() {
 	}
 	if *rejectLog != "" && failedFiles > 0 {
 		log.Printf("Reject log:     %s (%d entries)", *rejectLog, failedFiles)
+	}
+	if n := stats.MetaUnrecorded.Load(); n > 0 {
+		log.Printf("WARNING: %d file(s) have log_metadata rows but no load record. Do not rerun", n)
+		log.Printf("         incrementally (a log without QSOs would be counted twice): reload instead.")
 	}
 	log.Println("=========================================================")
 	if failedFiles > 0 || ctx.Err() != nil {
