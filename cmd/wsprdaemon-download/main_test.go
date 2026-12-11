@@ -15,10 +15,13 @@ import (
 	"time"
 )
 
-// testdata/day.parquet: 25 rows, columns time and band. Made by clickhouse-local.
-func fixture(t *testing.T) []byte {
+// testdata/spots.parquet and noise.parquet: 25 rows each, in WsprDaemon's spots and noise layouts
+// (internal/wdlayout), made by clickhouse-local. fixture is the spots one.
+func fixture(t *testing.T) []byte { return fixtureFor(t, "spots") }
+
+func fixtureFor(t *testing.T, table string) []byte {
 	t.Helper()
-	b, err := os.ReadFile("testdata/day.parquet")
+	b, err := os.ReadFile("testdata/" + table + ".parquet")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +158,7 @@ func TestBadAnswersAreNotKept(t *testing.T) {
 			defer good.Close()
 			f, c := newFetcher(t, bad.URL, good.URL)
 			final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
-			rec, err := f.fetchDay(context.Background(), "noise", "2024-01-01", final)
+			rec, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
 			if err != nil || calls.Load() != 1 || rec.Server != "127.0.0.1" {
 				t.Fatalf("err %v, good server calls %d, record %+v", err, calls.Load(), rec)
 			}
@@ -352,6 +355,10 @@ func TestOtherSourceFolderIsFound(t *testing.T) {
 	if n, err := otherSource(dest, both); n != "" || err != nil {
 		t.Fatalf("%q %v", n, err)
 	}
+	os.WriteFile(filepath.Join(dest, "spots-notes.txt"), []byte("x"), 0o644) // a file, not a source
+	if n, _ := otherSource(dest, both); n != "" {
+		t.Fatalf("a plain file counted as a source: %q", n)
+	}
 	os.MkdirAll(filepath.Join(dest, "spots-minute-0-9"), 0o755)
 	if n, _ := otherSource(dest, both); n != "spots-minute-0-9" {
 		t.Fatalf("found %q", n)
@@ -396,5 +403,71 @@ func TestRestIsSavedBeforeFailover(t *testing.T) {
 	}
 	if !sawRest.Load() {
 		t.Fatal("the rest was not on disk when the next server was asked")
+	}
+}
+
+// An answer in another layout (here noise's, for spots) is not kept, and the run stops: the servers
+// are copies of one database, so another would answer the same.
+func TestLayoutMismatchStops(t *testing.T) {
+	wrong := fixtureFor(t, "noise")
+	var calls atomic.Int32
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(wrong) })
+	a, b := httptest.NewServer(h), httptest.NewServer(h)
+	defer a.Close()
+	defer b.Close()
+	f, _ := newFetcher(t, a.URL, b.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+	var lay layoutError
+	if !errors.As(err, &lay) || calls.Load() != 1 || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("err %v after %d calls", err, calls.Load())
+	}
+	if _, err := os.Stat(final); !os.IsNotExist(err) {
+		t.Fatal("a file in the wrong layout was kept")
+	}
+	// The right layout for its own table is kept.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(wrong) }))
+	defer srv.Close()
+	g, _ := newFetcher(t, srv.URL)
+	if _, err := g.fetchDay(context.Background(), "noise", "2024-01-01", final); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A 429 whose body is still arriving when the run is stopped leaves its rest on disk.
+func TestRetryAfterKeptOnInterrupt(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "state.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	release := make(chan struct{})
+	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "1200")
+		w.WriteHeader(http.StatusTooManyRequests)
+		w.Write([]byte("slow"))
+		w.(http.Flusher).Flush()
+		select { // the body is not finished until the test has interrupted the run
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer lim.Close()
+	defer close(release)
+	go func() {
+		for i := 0; i < 500; i++ {
+			if b, err := os.ReadFile(state); err == nil && strings.Contains(string(b), "127.0.0.1") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		cancel()
+	}()
+	f, _ := newFetcher(t, lim.URL)
+	f.statePath = state
+	_, err := f.fetchDay(ctx, "spots", "2024-01-01", filepath.Join(t.TempDir(), "a.parquet"))
+	if err == nil {
+		t.Fatal("no error")
+	}
+	g, _ := newFetcher(t, lim.URL)
+	if err := g.loadState(state); err != nil || g.servers[0].restUntil.IsZero() {
+		t.Fatalf("rest not kept: %v %v", err, g.servers[0].restUntil)
 	}
 }
