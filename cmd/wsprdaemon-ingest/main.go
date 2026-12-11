@@ -313,7 +313,7 @@ func main() {
 	// An unreadable folder stops the run: a missing data volume must never look like "nothing to
 	// load", least of all to a --full reload that is about to replace the tables.
 	var todo []string
-	onDisk, done, unknown := 0, 0, 0
+	onDisk, done, unknown, changed := 0, 0, 0, 0
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -329,7 +329,19 @@ func main() {
 			unknown++
 			return nil
 		}
-		if _, ok := wm[rel]; ok {
+		if e, ok := wm[rel]; ok {
+			// Loaded once already. A different file at the same path (a day fetched again after
+			// the old one was moved aside) would otherwise be taken as loaded and never go in.
+			fi, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if uint64(fi.Size()) != e.FileSize {
+				fmt.Fprintf(os.Stderr, "  REFUSED %s: %d bytes, but the load log has it loaded at %d: a different file at the same path (reload)\n",
+					rel, fi.Size(), e.FileSize)
+				changed++
+				return nil
+			}
 			done++
 			return nil
 		}
@@ -386,7 +398,7 @@ func main() {
 		addNamed(rel)
 	}
 
-	loaded, rows, failed, refused, unchecked := 0, uint64(0), 0, 0, 0
+	loaded, rows, failed, refused, unchecked := 0, uint64(0), 0, changed, 0
 files:
 	for _, path := range todo {
 		rel, _ := filepath.Rel(root, path)

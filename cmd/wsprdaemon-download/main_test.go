@@ -517,3 +517,48 @@ func TestPartNames(t *testing.T) {
 		}
 	}
 }
+
+// The state folder is made closed, and one opened to others or a link in its place is refused.
+func TestStateDir(t *testing.T) {
+	base := t.TempDir()
+	d := filepath.Join(base, "state")
+	if _, err := stateDir(d); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(d); fi.Mode().Perm() != 0o700 {
+		t.Fatalf("made mode %o", fi.Mode().Perm())
+	}
+	if _, err := stateDir(d); err != nil {
+		t.Fatalf("second run: %v", err)
+	}
+	os.Chmod(d, 0o755)
+	if _, err := stateDir(d); err == nil {
+		t.Fatal("a folder open to others was taken")
+	}
+	link := filepath.Join(base, "link")
+	os.Symlink(d, link)
+	if _, err := stateDir(link); err == nil {
+		t.Fatal("a link was taken")
+	}
+}
+
+// Before a request leaves, the saved pace covers the longest connect allowed.
+func TestPaceSavedCoversConnect(t *testing.T) {
+	saw := make(chan time.Time, 1)
+	var f *fetcher
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		saw <- f.lastStart
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	f = &fetcher{client: srv.Client(), pace: 15 * time.Second, now: func() time.Time { return now }, sleep: sleepCtx}
+	f.servers = []*server{{base: srv.URL}}
+	f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "2024-01-01.parquet"))
+	if got := <-saw; !got.Equal(now.Add(connectBound)) {
+		t.Fatalf("saved before sending: %v, want %v", got, now.Add(connectBound))
+	}
+	if !f.lastStart.Equal(now) {
+		t.Fatalf("after: %v, want %v", f.lastStart, now)
+	}
+}
