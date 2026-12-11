@@ -77,6 +77,7 @@ const (
 	dialTimeout   = 30 * time.Second
 	tlsTimeout    = 30 * time.Second
 	connectBound  = dialTimeout + tlsTimeout
+	stateSlack    = 10 * time.Second // the longest the state write may take before a request
 )
 
 // The servers, in rotation order. Fixed here: a configurable host would let a typo send our
@@ -306,9 +307,13 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	// during the request cannot let the next run send one sooner. What is saved is the latest the
 	// request can leave (after the longest connect and TLS handshake allowed), so a run killed
 	// during a slow connect is covered too; the caller saves the true time once it returns.
-	f.lastStart = f.now().Add(connectBound)
+	saving := f.now()
+	f.lastStart = saving.Add(stateSlack + connectBound)
 	if err := f.persist(); err != nil {
 		return FetchRecord{}, 0, err
+	}
+	if f.now().Sub(saving) > stateSlack {
+		return FetchRecord{}, 0, localError{fmt.Errorf("saving the request state took over %v: not sending", stateSlack)}
 	}
 	fetched := f.now().UTC()
 	resp, err := f.client.Do(req)
@@ -344,12 +349,7 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
-	keep := false
-	defer func() {
-		if !keep {
-			os.Remove(part)
-		}
-	}()
+	defer os.Remove(part) // a failed fetch, or the second name of a published one
 	h := sha256.New()
 	w := &errWriter{w: out}
 	n, copyErr := io.Copy(io.MultiWriter(w, h), io.LimitReader(resp.Body, maxBody+1))
@@ -385,22 +385,36 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if meta.Rows < 0 {
 		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
 	}
+	// The time column, read as the loader reads it: its encoding is the layout's, and every row is
+	// timed in the day asked for.
+	days, err := wdlayout.Days(part)
+	if err != nil {
+		return FetchRecord{}, 0, layoutError{fmt.Errorf("its time column: %w", err)}
+	}
+	for d := range days {
+		if d != day {
+			return FetchRecord{}, failRest, fmt.Errorf("it holds rows timed on %s, not only %s", d, day)
+		}
+	}
 	rec := FetchRecord{
 		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base),
 		Query:     q.Get("query"),
 		FetchedAt: fetched.Format(time.RFC3339), ServerName: resp.Header.Get("X-ClickHouse-Server-Display-Name"),
 		Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Rows: meta.Rows, Downloader: userAgent(),
 	}
-	// The record first, then the file: the file's rename is what makes the day done, and a record
-	// left alone by a crash between the two is replaced by the next run's.
+	// The record first, then the file: the file's appearing is what makes the day done, and a
+	// record left alone by a crash between the two is replaced by the next run's. A file that
+	// appeared since the plan (another writer) is never replaced: the link refuses to.
+	if _, err := os.Lstat(final); err == nil {
+		return FetchRecord{}, 0, localError{fmt.Errorf("%s appeared while this run was fetching it: another writer?", final)}
+	}
 	if err := writeRecord(final+".fetch.json", rec); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
-	if err := os.Rename(part, final); err != nil {
+	if err := os.Link(part, final); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
-	keep = true
-	return rec, 0, nil
+	return rec, 0, nil // the part file, now a second name, goes with the deferred clean-up
 }
 
 // errWriter remembers a write error on our file, so it is told apart from a failed read of the answer.
