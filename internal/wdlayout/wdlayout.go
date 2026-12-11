@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/parquet-go/parquet-go"
@@ -121,4 +122,74 @@ func Days(path string) (map[string]bool, error) {
 		pages.Close()
 	}
 	return days, nil
+}
+
+// CheckTypes checks a file's columns against a layout by how Parquet stores them: the physical type
+// each ClickHouse type is written as, and optional only where the layout is Nullable. A column
+// WsprDaemon changed without renaming would otherwise pass Check and fail only at the load.
+func CheckTypes(path string, want []Col) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		return err
+	}
+	var bad []string
+	for _, c := range want {
+		leaf, ok := pf.Schema().Lookup(c.Name)
+		if !ok {
+			bad = append(bad, c.Name+": missing")
+			continue
+		}
+		base, nullable := strings.CutPrefix(c.Type, "Nullable(")
+		if nullable {
+			base = strings.TrimSuffix(base, ")")
+		}
+		kind, known := physical(base)
+		if !known {
+			return fmt.Errorf("%s: no Parquet type known for %s", c.Name, c.Type)
+		}
+		if got := leaf.Node.Type().Kind(); got != kind && got != alsoAs[c.Name] {
+			bad = append(bad, fmt.Sprintf("%s: %v, not %v", c.Name, got, kind))
+		}
+		if leaf.Node.Optional() && !nullable {
+			bad = append(bad, c.Name+": may be null")
+		}
+		if leaf.Node.Repeated() {
+			bad = append(bad, c.Name+": repeated")
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("column types differ from WsprDaemon's layout: %s", strings.Join(bad, "; "))
+	}
+	return nil
+}
+
+// alsoAs names a second Parquet type a column has been served as. WsprDaemon's azimuths come as
+// Int16 in its early files and Float32 in later ones (2023 on), whole degrees in both, and load
+// into the table's Int16 either way.
+var alsoAs = map[string]parquet.Kind{"azimuth": parquet.Float, "rx_azimuth": parquet.Float}
+
+// physical is the Parquet type ClickHouse writes a type as.
+func physical(t string) (parquet.Kind, bool) {
+	switch {
+	case t == "String":
+		return parquet.ByteArray, true
+	case t == "Float32":
+		return parquet.Float, true
+	case t == "Float64":
+		return parquet.Double, true
+	case t == "Int64" || t == "UInt64" || strings.HasPrefix(t, "DateTime64("):
+		return parquet.Int64, true
+	case t == "Int8" || t == "Int16" || t == "Int32" || t == "UInt8" || t == "UInt16" || t == "UInt32":
+		return parquet.Int32, true
+	}
+	return 0, false
 }

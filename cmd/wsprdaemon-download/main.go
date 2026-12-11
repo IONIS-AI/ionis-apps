@@ -382,6 +382,9 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if err := wdlayout.Check(meta.Columns, layouts[table]); err != nil {
 		return FetchRecord{}, 0, layoutError{err}
 	}
+	if err := wdlayout.CheckTypes(part, layouts[table]); err != nil {
+		return FetchRecord{}, 0, layoutError{err}
+	}
 	if meta.Rows < 0 {
 		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
 	}
