@@ -382,15 +382,19 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if err := wdlayout.Check(meta.Columns, layouts[table]); err != nil {
 		return FetchRecord{}, 0, layoutError{err}
 	}
-	if err := wdlayout.CheckTypes(part, layouts[table]); err != nil {
+	if err := wdlayout.CheckTypes(part, layouts[table]); errors.Is(err, wdlayout.ErrLayout) {
 		return FetchRecord{}, 0, layoutError{err}
+	} else if errors.As(err, &pe) {
+		return FetchRecord{}, 0, localError{err}
+	} else if err != nil {
+		return FetchRecord{}, failRest, fmt.Errorf("its columns do not read: %w", err) // a damaged answer
 	}
 	if meta.Rows < 0 {
 		return FetchRecord{}, failRest, fmt.Errorf("the footer gives %d rows", meta.Rows)
 	}
 	// The time column, read as the loader reads it: its encoding is the layout's, and every row is
 	// timed in the day asked for.
-	days, err := wdlayout.Days(part)
+	days, timed, err := wdlayout.Days(part)
 	if errors.Is(err, wdlayout.ErrTimeEncoding) {
 		return FetchRecord{}, 0, layoutError{err}
 	}
@@ -399,6 +403,9 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	}
 	if err != nil {
 		return FetchRecord{}, failRest, fmt.Errorf("its time column does not read: %w", err) // a damaged answer
+	}
+	if timed != meta.Rows {
+		return FetchRecord{}, failRest, fmt.Errorf("its time column holds %d values for %d rows", timed, meta.Rows)
 	}
 	for d := range days {
 		if d != day {

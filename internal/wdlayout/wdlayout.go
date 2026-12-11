@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/parquet-go/parquet-go"
+	"github.com/parquet-go/parquet-go/format"
 )
 
 // Col is a column as WsprDaemon's files hold it: its name and the type ClickHouse reads it as.
@@ -67,30 +68,32 @@ func Check(have []string, want []Col) error {
 // ErrTimeEncoding is a time column not in milliseconds UTC: a different layout, not a damaged file.
 var ErrTimeEncoding = errors.New("its time column is not UTC milliseconds")
 
-// Days gives the UTC days a WsprDaemon file's rows are timed in, from its time column: the
+// Days gives the UTC days a WsprDaemon file's rows are timed in, and how many times it read (to be
+// compared with the footer's row count: a column cut short at a page boundary reads as fewer), from its time column: the
 // layouts above make it milliseconds since the epoch, UTC. It reads that one column only.
-func Days(path string) (map[string]bool, error) {
+func Days(path string) (map[string]bool, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	pf, err := parquet.OpenFile(f, fi.Size())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	leaf, ok := pf.Schema().Lookup("time")
 	if !ok {
-		return nil, fmt.Errorf("no time column")
+		return nil, 0, ErrTimeEncoding
 	}
 	if lt := leaf.Node.Type().LogicalType(); lt == nil || lt.Timestamp == nil || lt.Timestamp.Unit.Millis == nil || !lt.Timestamp.IsAdjustedToUTC {
-		return nil, ErrTimeEncoding
+		return nil, 0, ErrTimeEncoding
 	}
 	days := map[string]bool{}
+	var n int64
 	buf := make([]parquet.Value, 4096)
 	for _, rg := range pf.RowGroups() {
 		pages := rg.ColumnChunks()[leaf.ColumnIndex].Pages()
@@ -101,14 +104,15 @@ func Days(path string) (map[string]bool, error) {
 			}
 			if err != nil {
 				pages.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			vr := p.Values()
 			for {
-				n, err := vr.ReadValues(buf)
-				for _, v := range buf[:n] {
+				k, err := vr.ReadValues(buf)
+				n += int64(k)
+				for _, v := range buf[:k] {
 					if v.IsNull() {
-						return nil, fmt.Errorf("a null time")
+						return nil, 0, fmt.Errorf("a null time")
 					}
 					days[time.UnixMilli(v.Int64()).UTC().Format("2006-01-02")] = true
 				}
@@ -118,14 +122,14 @@ func Days(path string) (map[string]bool, error) {
 				if err != nil {
 					parquet.Release(p)
 					pages.Close()
-					return nil, err
+					return nil, 0, err
 				}
 			}
 			parquet.Release(p)
 		}
 		pages.Close()
 	}
-	return days, nil
+	return days, n, nil
 }
 
 // CheckTypes checks a file's columns against a layout by how Parquet stores them: the physical type
@@ -151,6 +155,11 @@ func CheckTypes(path string, want []Col) error {
 		if !ok {
 			bad = append(bad, c.Name+": missing")
 			continue
+		}
+		if strings.HasPrefix(c.Type, "DateTime64(3") {
+			if lt := leaf.Node.Type().LogicalType(); lt == nil || lt.Timestamp == nil || lt.Timestamp.Unit.Millis == nil || !lt.Timestamp.IsAdjustedToUTC {
+				bad = append(bad, c.Name+": not a UTC millisecond timestamp")
+			}
 		}
 		base, nullable := strings.CutPrefix(c.Type, "Nullable(")
 		if nullable {
@@ -180,10 +189,13 @@ func CheckTypes(path string, want []Col) error {
 		}
 	}
 	if len(bad) > 0 {
-		return fmt.Errorf("column types differ from WsprDaemon's layout: %s", strings.Join(bad, "; "))
+		return fmt.Errorf("%w: %s", ErrLayout, strings.Join(bad, "; "))
 	}
 	return nil
 }
+
+// ErrLayout is a file whose columns are not the layout's: a different layout, not a damaged file.
+var ErrLayout = errors.New("column types differ from WsprDaemon's layout")
 
 // alsoAs names a second Parquet type a column has been served as. WsprDaemon's azimuths come as
 // Int16 in its early files and Float32 in later ones (2023 on), whole degrees in both, and load
@@ -209,11 +221,14 @@ func intWidth(t parquet.Type, base string) error {
 		return nil // not an integer
 	}
 	lt := t.LogicalType()
-	if lt == nil || lt.Integer == nil {
+	if lt == nil || *lt == (format.LogicalType{}) {
 		if signed && (width == 32 || width == 64) {
-			return nil
+			return nil // written plain
 		}
 		return fmt.Errorf("no integer width given, %s wanted", base)
+	}
+	if lt.Integer == nil {
+		return fmt.Errorf("annotated as something other than an integer, %s wanted", base)
 	}
 	if lt.Integer.BitWidth != width || lt.Integer.IsSigned != signed {
 		return fmt.Errorf("Int(%d, signed %v), not %s", lt.Integer.BitWidth, lt.Integer.IsSigned, base)
