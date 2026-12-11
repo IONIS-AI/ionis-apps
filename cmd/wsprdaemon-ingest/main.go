@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/ClickHouse/ch-go"
+	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
@@ -110,6 +111,34 @@ func insertQuery(table string, cols []col) string {
 	// the audit, not dropped here, which would also commit part of a file before failing it.
 	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') FORMAT Parquet",
 		table, list, list, strings.Join(structure, ", "))
+}
+
+// loadedDays reads, once, which file each day of a table was loaded from: day -> file paths.
+func loadedDays(ctx context.Context, conn *ch.Client, table string) (map[string]map[string]bool, error) {
+	out := map[string]map[string]bool{}
+	d, p := new(proto.ColStr), new(proto.ColStr)
+	err := conn.Do(ctx, ch.Query{
+		Body:   "SELECT toString(fetched_day) AS d, CAST(file_path AS String) AS p FROM " + table + " GROUP BY d, p",
+		Result: proto.Results{{Name: "d", Data: d}, {Name: "p", Data: p}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < d.Rows(); i++ {
+				if out[d.Row(i)] == nil {
+					out[d.Row(i)] = map[string]bool{}
+				}
+				out[d.Row(i)][p.Row(i)] = true
+			}
+			return nil
+		},
+	})
+	return out, err
+}
+
+// dayOf is the UTC day a file's name gives, or "".
+func dayOf(rel string) string {
+	if m := dayName.FindStringSubmatch(filepath.Base(rel)); m != nil {
+		return m[1]
+	}
+	return ""
 }
 
 // loopbackHTTP checks the ClickHouse HTTP endpoint is plain HTTP on this machine.
@@ -297,7 +326,40 @@ func main() {
 	}
 	sort.Strings(todo)
 
+	// One day of a table comes from one file: the minute 0-9 extract beside a full day of the same
+	// date, or a copy of the archive under another folder, would put the same rows in twice, and
+	// the checks by path see different files. Two files for one day are both refused before either
+	// is loaded, and a day the table already holds from another file is refused too.
+	conflict := map[string][]string{} // a file -> the others for its table and day
+	{
+		byDay := map[string][]string{}
+		for _, path := range todo {
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			k, _ := kind(rel)
+			if day := dayOf(rel); day != "" {
+				byDay[k+" "+day] = append(byDay[k+" "+day], rel)
+			}
+		}
+		for _, rels := range byDay {
+			if len(rels) > 1 {
+				for _, r := range rels {
+					conflict[r] = rels
+				}
+			}
+		}
+	}
+	occupied := map[string]map[string]map[string]bool{}
+	for k, t := range tables {
+		m, err := loadedDays(ctx, conn, t)
+		if err != nil {
+			fail("reading which days %s holds: %v -- nothing loaded", t, err)
+		}
+		occupied[k] = m
+	}
+
 	loaded, rows, failed, refused, unchecked := 0, uint64(0), 0, 0, 0
+files:
 	for _, path := range todo {
 		rel, _ := filepath.Rel(root, path)
 		rel = filepath.ToSlash(rel)
@@ -355,20 +417,18 @@ func main() {
 			refused++
 			continue
 		}
-		// One day of a table comes from one file. The same day already loaded from another file
-		// (the minute 0-9 extract beside a full day, or a copy of the archive under another
-		// folder) would put its rows in twice: refused until the table is reloaded from one set.
-		other, err := chparam.Count(ctx, conn, table, "fetched_day = toDate({d:String}) AND file_path != {p:String}",
-			chparam.String("d", day), chparam.String("p", rel))
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "  NOT LOADED %s: could not check %s for the day: %v\n", rel, table, err)
-			unchecked++
-			continue
-		}
-		if other > 0 {
-			fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %d rows for %s from another file\n", rel, table, other, day)
+		if others, ok := conflict[rel]; ok {
+			fmt.Fprintf(os.Stderr, "  REFUSED %s: %s on disk comes from more than one file (%s); none of them is loaded\n",
+				rel, day, strings.Join(others, ", "))
 			refused++
 			continue
+		}
+		for p := range occupied[k][day] {
+			if p != rel {
+				fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %s from %s\n", rel, table, day, p)
+				refused++
+				continue files
+			}
 		}
 		written, err := httpInsert(ctx, endpoint, insertQuery(table, cols), rel, day, path)
 		if err != nil {
@@ -389,6 +449,10 @@ func main() {
 			fail("  FAIL %s: load log: %v (its rows are in %s without a record: the next run refuses it; reload)", rel, err, table)
 		}
 		fmt.Printf("  %s: %d rows\n", rel, after)
+		if occupied[k][day] == nil {
+			occupied[k][day] = map[string]bool{}
+		}
+		occupied[k][day][rel] = true
 		loaded++
 		rows += after
 	}
