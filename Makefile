@@ -50,7 +50,7 @@ DISTDIR      := dist
 # =============================================================================
 # Note: Legacy tools (wspr-ingest, wspr-ingest-cpu, wspr-ingest-fast) removed
 #       due to clickhouse-go/v2 API incompatibility. Replaced by faster tools.
-WSPR_CMDS    := wspr-shredder wspr-turbo wspr-parquet-native wspr-download wspr-live-download wspr-live-ingest wsprdaemon-ingest
+WSPR_CMDS    := wspr-shredder wspr-turbo wspr-parquet-native wspr-download wspr-live-download wspr-live-ingest wsprdaemon-download wsprdaemon-ingest
 SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-archive-ingest \
                 solar-kp-download solar-kp-ingest \
                 solar-sfi-download solar-sfi-ingest \
@@ -82,6 +82,7 @@ help:
 	@printf "  wspr-turbo           Streaming .gz ingester (8.8 Mrps)\n"
 	@printf "  wspr-parquet-native  Parquet file ingester (8.4 Mrps)\n"
 	@printf "  wspr-download        WSPR archive downloader\n"
+	@printf "  wsprdaemon-download  WsprDaemon spots/noise, one day per request -> Parquet files\n"
 	@printf "  wsprdaemon-ingest    WsprDaemon Parquet files -> wspr.wsprdaemon_raw / _noise\n"
 	@printf "\n"
 	@printf "Solar Tools:\n"
