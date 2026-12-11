@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -24,8 +25,8 @@ var (
 	Spots = []Col{
 		{"time", "DateTime64(3, 'UTC')"}, {"band", "Int16"}, {"rx_sign", "String"}, {"rx_lat", "Float32"},
 		{"rx_lon", "Float32"}, {"rx_loc", "String"}, {"tx_sign", "String"}, {"tx_lat", "Float32"},
-		{"tx_lon", "Float32"}, {"tx_loc", "String"}, {"distance", "Int32"}, {"azimuth", "Int16"},
-		{"rx_azimuth", "Int16"}, {"frequency", "UInt64"}, {"power", "Int8"}, {"snr", "Int8"}, {"drift", "Int8"},
+		{"tx_lon", "Float32"}, {"tx_loc", "String"}, {"distance", "Int32"}, {"azimuth", "Float32"},
+		{"rx_azimuth", "Float32"}, {"frequency", "UInt64"}, {"power", "Int8"}, {"snr", "Int8"}, {"drift", "Int8"},
 		{"version", "Nullable(String)"}, {"code", "Int8"}, {"frequency_mhz", "Float64"}, {"rx_id", "String"},
 		{"v_lat", "Float32"}, {"v_lon", "Float32"}, {"c2_noise", "Float32"}, {"sync_quality", "UInt16"},
 		{"dt", "Float32"}, {"decode_cycles", "UInt32"}, {"jitter", "Int16"}, {"rms_noise", "Float32"},
@@ -65,6 +66,98 @@ func Check(have []string, want []Col) error {
 	return nil
 }
 
+// eachInt64 hands every value of an INT64 column to fn, and counts them. A null is an error.
+func eachInt64(pf *parquet.File, leaf parquet.LeafColumn, fn func(int64) error) (int64, error) {
+	var n int64
+	buf := make([]parquet.Value, 4096)
+	for _, rg := range pf.RowGroups() {
+		pages := rg.ColumnChunks()[leaf.ColumnIndex].Pages()
+		err := func() error {
+			defer pages.Close()
+			for {
+				p, err := pages.ReadPage()
+				if err == io.EOF {
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				err = func() error {
+					defer parquet.Release(p)
+					vr := p.Values()
+					for {
+						k, err := vr.ReadValues(buf)
+						n += int64(k)
+						for _, v := range buf[:k] {
+							if v.IsNull() {
+								return fmt.Errorf("a null in %s", strings.Join(leaf.Path, "."))
+							}
+							if ferr := fn(v.Int64()); ferr != nil {
+								return ferr
+							}
+						}
+						if err == io.EOF {
+							return nil
+						}
+						if err != nil {
+							return err
+						}
+					}
+				}()
+				if err != nil {
+					return err
+				}
+			}
+		}()
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, nil
+}
+
+// WholeSeconds checks that every value of the named millisecond-timestamp columns is a whole
+// second from 1970 to 2106, which a table's DateTime holds exactly; anything else would be cut or
+// wrapped on insert. Each column must also hold rows values: one cut short reads as fewer. A fraction is
+// ErrLayout: the files have changed, not been damaged.
+func WholeSeconds(path string, rows int64, names ...string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	pf, err := parquet.OpenFile(f, fi.Size())
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		leaf, ok := pf.Schema().Lookup(name)
+		if !ok {
+			return fmt.Errorf("%w: no %s column", ErrLayout, name)
+		}
+		n, err := eachInt64(pf, leaf, func(v int64) error {
+			if v%1000 != 0 {
+				return fmt.Errorf("%w: %s holds %s, not a whole second", ErrLayout, name, time.UnixMilli(v).UTC().Format(time.RFC3339Nano))
+			}
+			if v < 0 || v/1000 > math.MaxUint32 {
+				return fmt.Errorf("%w: %s holds %s, outside what a DateTime holds (1970 to 2106)", ErrLayout, name, time.UnixMilli(v).UTC().Format(time.RFC3339))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if n != rows {
+			return fmt.Errorf("%s holds %d values for %d rows", name, n, rows) // damaged, not a layout
+		}
+	}
+	return nil
+}
+
 // ErrTimeEncoding is a time column not in milliseconds UTC: a different layout, not a damaged file.
 var ErrTimeEncoding = errors.New("its time column is not UTC milliseconds")
 
@@ -93,41 +186,12 @@ func Days(path string) (map[string]bool, int64, error) {
 		return nil, 0, ErrTimeEncoding
 	}
 	days := map[string]bool{}
-	var n int64
-	buf := make([]parquet.Value, 4096)
-	for _, rg := range pf.RowGroups() {
-		pages := rg.ColumnChunks()[leaf.ColumnIndex].Pages()
-		for {
-			p, err := pages.ReadPage()
-			if err == io.EOF {
-				break
-			}
-			if err != nil {
-				pages.Close()
-				return nil, 0, err
-			}
-			vr := p.Values()
-			for {
-				k, err := vr.ReadValues(buf)
-				n += int64(k)
-				for _, v := range buf[:k] {
-					if v.IsNull() {
-						return nil, 0, fmt.Errorf("a null time")
-					}
-					days[time.UnixMilli(v.Int64()).UTC().Format("2006-01-02")] = true
-				}
-				if err == io.EOF {
-					break
-				}
-				if err != nil {
-					parquet.Release(p)
-					pages.Close()
-					return nil, 0, err
-				}
-			}
-			parquet.Release(p)
-		}
-		pages.Close()
+	n, err := eachInt64(pf, leaf, func(v int64) error {
+		days[time.UnixMilli(v).UTC().Format("2006-01-02")] = true
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return days, n, nil
 }
@@ -171,9 +235,12 @@ func CheckTypes(path string, want []Col) error {
 		}
 		got := leaf.Node.Type().Kind()
 		alt, hasAlt := alsoAs[c.Name]
+		altKind, _ := physical(alt)
 		switch {
-		case hasAlt && got == alt:
-			// the column's other encoding: no width to compare
+		case hasAlt && got == altKind:
+			if err := intWidth(leaf.Node.Type(), alt); err != nil {
+				bad = append(bad, c.Name+": "+err.Error())
+			}
 		case got != kind:
 			bad = append(bad, fmt.Sprintf("%s: %v, not %v", c.Name, got, kind))
 		default:
@@ -197,10 +264,10 @@ func CheckTypes(path string, want []Col) error {
 // ErrLayout is a file whose columns are not the layout's: a different layout, not a damaged file.
 var ErrLayout = errors.New("column types differ from WsprDaemon's layout")
 
-// alsoAs names a second Parquet type a column has been served as. WsprDaemon's azimuths come as
-// Int16 in its early files and Float32 in later ones (2023 on), whole degrees in both, and load
-// into the table's Int16 either way.
-var alsoAs = map[string]parquet.Kind{"azimuth": parquet.Float, "rx_azimuth": parquet.Float}
+// alsoAs names a second type a column has been served as, which the layout's type holds exactly.
+// WsprDaemon's azimuths are Int16 in its early files and Float32 in later ones (2023 on); both are
+// read as Float32, so neither is narrowed.
+var alsoAs = map[string]string{"azimuth": "Int16", "rx_azimuth": "Int16"}
 
 // intWidth checks an integer column's width and sign, which the physical type does not give (Int8
 // and Int32 are both INT32). ClickHouse annotates every width but Int32 and Int64, which it writes

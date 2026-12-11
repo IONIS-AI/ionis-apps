@@ -1,6 +1,9 @@
 package wdlayout
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // A file named for one day whose rows are timed in the next: Days gives the rows' day, not the name's.
 func TestDays(t *testing.T) {
@@ -31,10 +34,26 @@ func TestCheckTypes(t *testing.T) {
 		"sign":       {{"blocksize", "Int16"}},
 		"plain wide": {{"distance", "Int16"}},
 		"no alt":     {{"rx_lat", "Int32"}},
+		"alt width":  {{"band", "Float32"}},
 		"not a time": {{"band", "DateTime64(3, 'UTC')"}},
 	} {
 		if err := CheckTypes("testdata/spots-timed-next-day.parquet", want); err == nil {
 			t.Errorf("%s: a different column passed", name)
 		}
+	}
+}
+
+// Whole seconds pass; a timestamp with milliseconds is ErrLayout.
+func TestWholeSeconds(t *testing.T) {
+	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", 5, "time", "ingested_at"); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"testdata/millis.parquet", "testdata/before1970.parquet"} {
+		if err := WholeSeconds(f, 1, "time"); !errors.Is(err, ErrLayout) {
+			t.Fatalf("%s: err = %v", f, err)
+		}
+	}
+	if err := WholeSeconds("testdata/spots-timed-next-day.parquet", 6, "ingested_at"); err == nil || errors.Is(err, ErrLayout) {
+		t.Fatalf("a short column: err = %v", err)
 	}
 }

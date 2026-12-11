@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.16.0
+Version:        4.17.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -26,7 +26,7 @@ BuildRequires:  git
 BuildRequires:  make
 
 # Runtime requirements
-Requires:       ionis-core >= 4.10.0
+Requires:       ionis-core >= 4.12.0
 Requires:       %{name}-wspr = %{version}-%{release}
 Requires:       %{name}-solar = %{version}-%{release}
 Requires:       %{name}-contest = %{version}-%{release}
@@ -374,6 +374,17 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.17.0-1
+- wsprdaemon-download (ionis-apps-wspr, new): WsprDaemon's spots and noise, one settled UTC day per
+  file (8 days old), from its three public servers in rotation, at most one request every 15 s in
+  total and never in parallel; Retry-After honoured. An answer is kept only whole, in WsprDaemon's
+  layout (names, types, widths, nullability, whole-second times) and timed in the day asked for,
+  with a fetch record; archived days are never replaced.
+- wsprdaemon-ingest: one day of a table comes from one file (two files for a day, or a day another
+  file already holds by name or by row time, are refused before insert); a file whose size differs
+  from its load record is refused; nothing is narrowed on load: a table column that does not hold
+  the files' type exactly stops the run, and azimuths are read as Float32. Requires ionis-core
+  4.12.0 (Float32 azimuths).
 * Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.16.0-1
 - wsprdaemon-ingest: a null in a column that can't hold one refuses the file, where 4.15.0 loaded
   the column's default (band 0) and exited 0; one lock per table written, so two runs can't load the
