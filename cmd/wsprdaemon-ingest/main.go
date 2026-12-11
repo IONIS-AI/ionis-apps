@@ -265,11 +265,16 @@ func main() {
 	ctx := context.Background()
 	// One run at a time over these files, from reading the load log to the last record: two runs
 	// could both find a file unloaded and both insert it.
-	// One lock per table written (spots, noise, log), taken in name order, in /tmp whatever TMPDIR
-	// says: every run writing any of them shares that lock, and the data folder may be read-only.
+	// One lock per table written (spots, noise, log; each once), taken in name order, in /tmp
+	// whatever TMPDIR says: every run writing any of them shares that lock, and the data folder may
+	// be read-only. A systemd unit running this must not set PrivateTmp, which would give it a /tmp
+	// of its own.
 	locked := []string{*spotsTable, *noiseTable, *logTable}
 	sort.Strings(locked)
-	for _, t := range locked {
+	for i, t := range locked {
+		if i > 0 && t == locked[i-1] {
+			continue
+		}
 		lock, err := openLock(filepath.Join("/tmp", "wsprdaemon-ingest-"+t+".lock"))
 		if err != nil {
 			fail("lock: %v", err)
