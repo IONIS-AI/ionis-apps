@@ -58,6 +58,7 @@ import (
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
+	"github.com/IONIS-AI/ionis-apps/internal/wdlayout"
 )
 
 var Version = "dev"
@@ -139,6 +140,16 @@ type localError struct{ err error }
 
 func (e localError) Error() string { return "on this machine: " + e.err.Error() }
 func (e localError) Unwrap() error { return e.err }
+
+// layoutError is an answer whose columns differ from WsprDaemon's layout as the loader knows it. The
+// servers are copies of one database, so asking another would not help: the run stops for a person
+// to look, and nothing is kept.
+type layoutError struct{ err error }
+
+func (e layoutError) Error() string { return e.err.Error() }
+func (e layoutError) Unwrap() error { return e.err }
+
+var layouts = map[string][]wdlayout.Col{"spots": wdlayout.Spots, "noise": wdlayout.Noise}
 
 // pick returns the next server in rotation that is not resting, waiting (at most until the
 // earliest rest ends) when every server rests.
@@ -242,7 +253,8 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 			return FetchRecord{}, ctx.Err()
 		}
 		var le localError
-		if errors.As(err, &le) {
+		var lay layoutError
+		if errors.As(err, &le) || errors.As(err, &lay) {
 			return FetchRecord{}, err
 		}
 		s.restUntil = f.now().Add(rest)
@@ -271,14 +283,20 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
-		err := fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		rest := failRest
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			if d, ok := retryAfter(resp.Header, f.now()); ok {
-				return FetchRecord{}, d, err
+				// Kept as soon as the headers are in, before the body is read, so an interrupt
+				// while it is read still honours the wait.
+				rest = d
+				s.restUntil = f.now().Add(d)
+				if perr := f.persist(); perr != nil {
+					return FetchRecord{}, 0, perr
+				}
 			}
 		}
-		return FetchRecord{}, failRest, err
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
+		return FetchRecord{}, rest, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
 		return FetchRecord{}, failRest, fmt.Errorf("ClickHouse exception %s", code)
@@ -320,8 +338,8 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day, q, final stri
 	if err != nil {
 		return FetchRecord{}, failRest, fmt.Errorf("not a complete Parquet file: %w", err)
 	}
-	if len(meta.Columns) == 0 || meta.Columns[0] != "time" {
-		return FetchRecord{}, failRest, fmt.Errorf("unexpected columns %v", meta.Columns)
+	if err := wdlayout.Check(meta.Columns, layouts[table]); err != nil {
+		return FetchRecord{}, 0, layoutError{err}
 	}
 	rec := FetchRecord{
 		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base), Query: q,
@@ -433,7 +451,7 @@ func otherSource(dest string, which []string) (string, error) {
 	}
 	for _, t := range which {
 		for _, e := range ents {
-			if n := e.Name(); strings.HasPrefix(n, t) && n != t {
+			if n := e.Name(); e.IsDir() && strings.HasPrefix(n, t) && n != t {
 				return n, nil
 			}
 		}
@@ -617,6 +635,18 @@ func main() {
 			"Move it out of %s first (and reload the table from the full days)", dest, n, dest)
 	}
 
+	// The loader does not follow a link into a folder, so files fetched through one would never load.
+	for _, p := range append([]string{dest}, func() (ps []string) {
+		for _, t := range want {
+			ps = append(ps, filepath.Join(dest, t))
+		}
+		return
+	}()...) {
+		if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			fail("%s is a symbolic link, which wsprdaemon-ingest does not follow; use the real path", p)
+		}
+	}
+
 	// A real run plans under the lock, so two runs cannot both decide to fetch the same day.
 	var lk *os.File
 	partial := filepath.Join(dest, ".partial")
@@ -683,7 +713,15 @@ func main() {
 	for _, s := range servers {
 		f.servers = append(f.servers, &server{base: s})
 	}
-	f.statePath = filepath.Join(dest, ".download-state.json")
+	// The rests and the pace are this machine's account's, whatever -dest is: one state for every run.
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		fail("no place for the request state: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(cache, "ionis-wsprdaemon-download"), 0o700); err != nil {
+		fail("%v", err)
+	}
+	f.statePath = filepath.Join(cache, "ionis-wsprdaemon-download", "state.json")
 	if err := f.loadState(f.statePath); err != nil {
 		fail("%v", err)
 	}
