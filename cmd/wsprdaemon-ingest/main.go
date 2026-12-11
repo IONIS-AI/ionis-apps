@@ -130,8 +130,26 @@ func insertQuery(table string, cols []col) string {
 		}
 	}
 	list := strings.Join(names, ", ")
-	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') FORMAT Parquet",
+	// Only rows within the file's UTC day are written. A file holding any other row then writes
+	// fewer rows than its footer counts, fails reconciliation and is not recorded; and every row
+	// this loader ever writes for a file lies within its day, where the duplicate check looks.
+	return fmt.Sprintf("INSERT INTO %s (%s, wd_ingested_at, file_path, fetched_day) SELECT %s, ingested_at, {fp:String}, {day:Date} FROM input('%s') "+
+		"WHERE time >= toDateTime64({day:Date}, 3, 'UTC') AND time < toDateTime64({day:Date} + 1, 3, 'UTC') FORMAT Parquet",
 		table, list, list, strings.Join(structure, ", "))
+}
+
+// openLock opens a lock file another account may have made. In a sticky, world-writable folder
+// such as /tmp, the kernel refuses O_CREAT on an existing file another user owns
+// (fs.protected_regular), so an existing file is opened read-only, which is enough for flock.
+func openLock(path string) (*os.File, error) {
+	if f, err := os.Open(path); err == nil {
+		return f, nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDONLY, 0o644)
+	if errors.Is(err, fs.ErrExist) {
+		return os.Open(path) // made by another run a moment ago
+	}
+	return f, err
 }
 
 // loopbackHTTP checks the ClickHouse HTTP endpoint is plain HTTP on this machine.
@@ -234,13 +252,15 @@ func main() {
 	ctx := context.Background()
 	// One run at a time over these files, from reading the load log to the last record: two runs
 	// could both find a file unloaded and both insert it.
-	lock, err := os.OpenFile(filepath.Join(root, ".wsprdaemon-ingest.lock"), os.O_CREATE|os.O_RDWR, 0o664)
+	// The lock is per load log (one destination), in the temp folder, so the data folder may be
+	// read-only.
+	lock, err := openLock(filepath.Join(os.TempDir(), "wsprdaemon-ingest-"+*logTable+".lock"))
 	if err != nil {
 		fail("lock: %v", err)
 	}
 	defer lock.Close()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fail("another wsprdaemon-ingest is running over %s (%v) -- nothing loaded", root, err)
+		fail("another wsprdaemon-ingest is loading into %s (%v) -- nothing loaded", *logTable, err)
 	}
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
 	if err != nil {
@@ -350,10 +370,10 @@ func main() {
 			failed++
 			continue
 		}
-		// The file's rows, looked for within its day: time is the sort key, so this reads only that
-		// day, not the whole table. A row outside its file's day is not found here, and then the
-		// counts after the insert don't match and the file is not recorded.
-		const inFile = "time >= toDateTime({d:Date}) AND time < toDateTime({d:Date} + 1) AND file_path = {p:String}"
+		// The file's rows, looked for within its UTC day: time is the sort key, so this reads only
+		// that day, not the whole table. That finds every row of the file this loader can have
+		// written, since the insert writes only rows within the file's day.
+		const inFile = "time >= toDateTime({d:Date}, 'UTC') AND time < toDateTime({d:Date} + 1, 'UTC') AND file_path = {p:String}"
 		// A file not in the load log must not already be in the table: that is a load whose
 		// record was lost, and loading it again would hold its rows twice.
 		have, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel), proto.Parameter{Key: "d", Value: "'" + day + "'"})
@@ -377,7 +397,7 @@ func main() {
 			fail("  FAIL %s: counting its rows after the insert: %v -- stopped; nothing recorded for it", rel, err)
 		}
 		if written != uint64(meta.Rows) || after != uint64(meta.Rows) {
-			fail("  FAIL %s: the file holds %d rows, ClickHouse wrote %d, the table has %d -- stopped; nothing recorded for it (reload)",
+			fail("  FAIL %s: the file holds %d rows, ClickHouse wrote %d, the table has %d (rows outside the file's day are not written) -- stopped; nothing recorded for it (reload)",
 				rel, meta.Rows, written, after)
 		}
 		load := watermark.Load{FilePath: rel, FileSize: uint64(fi.Size()), RowsRead: uint64(meta.Rows), RowsLoaded: after,
