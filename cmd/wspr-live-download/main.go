@@ -102,7 +102,13 @@ func retryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	var wait time.Duration
-	if secs, err := strconv.Atoi(raw); err == nil {
+	if allDigits(raw) {
+		// Capped before the multiply: a huge value would overflow time.Duration and read as
+		// a short wait. Too many digits to parse at all is the longest wait, not none.
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || secs > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
+		}
 		wait = time.Duration(secs) * time.Second
 	} else if when, err := http.ParseTime(raw); err == nil {
 		wait = when.Sub(now)
@@ -110,6 +116,15 @@ func retryAfter(raw string, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 	return min(max(wait, minRetryAfter), maxRetryAfter), true
+}
+
+func allDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // rowTime is the one field read back from each row: enough to prove the line is a whole
@@ -220,15 +235,21 @@ type fetcher struct {
 	endpoint   string
 	delay      time.Duration
 	chunkHours int
-	requested  bool // a request has been sent this run, so the next one waits -delay
+	requested  bool      // a request has been sent this run, so the next one waits -delay
+	notBefore  time.Time // a Retry-After the server sent: no request of any day before it
 }
 
-// wait spaces requests: -delay after the previous one, never less.
+// wait spaces requests: -delay after the previous one, and never before a Retry-After has
+// passed, whichever piece or day the request is for.
 func (f *fetcher) wait(ctx context.Context) error {
-	if !f.requested {
-		return ctx.Err()
+	var d time.Duration
+	if f.requested {
+		d = f.delay
 	}
-	return sleepCtx(ctx, f.delay)
+	if until := time.Until(f.notBefore); until > d {
+		d = until
+	}
+	return sleepCtx(ctx, d)
 }
 
 // fetchDay writes one UTC day to a .jsonl.gz, asked for in pieces of chunkHours. Each
@@ -265,6 +286,11 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			started := time.Now()
 			f.requested = true
 			n, err = f.onePiece(ctx, from, to, piece)
+			var re *restError
+			if errors.As(err, &re) {
+				// Kept on the fetcher, so it holds after the last attempt too, for the next day.
+				f.notBefore = time.Now().Add(re.rest)
+			}
 			if err == nil {
 				log.Printf("[%s] %s–%s: %d rows in %.1fs", d.Format(time.DateOnly),
 					from.Format("15:04"), to.Format("15:04"), n, time.Since(started).Seconds())
@@ -274,14 +300,13 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			if errors.As(err, &le) || ctx.Err() != nil || attempt == attempts {
 				break
 			}
-			// Back off, never sooner than the pace; honour a Retry-After when one was sent.
+			// Back off, never sooner than the pace; a Retry-After is waited out by f.wait.
 			rest := time.Duration(attempt*attempt) * f.delay
-			var re *restError
-			if errors.As(err, &re) {
-				rest = re.rest
+			if re != nil {
+				rest = 0
 			}
-			log.Printf("[%s] %s–%s attempt %d failed: %v — waiting %s", d.Format(time.DateOnly),
-				from.Format("15:04"), to.Format("15:04"), attempt, err, rest+f.delay)
+			log.Printf("[%s] %s–%s attempt %d failed: %v — backing off", d.Format(time.DateOnly),
+				from.Format("15:04"), to.Format("15:04"), attempt, err)
 			if err := sleepCtx(ctx, rest); err != nil {
 				return 0, 0, err
 			}
@@ -423,6 +448,20 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// One run per destination. Two runs on the same root would share the staging files of
+	// a day (and double the requests to wspr.live); the second refuses instead.
+	if err := os.MkdirAll(*root, 0o755); err != nil {
+		log.Fatal(err)
+	}
+	lockFile, err := os.OpenFile(filepath.Join(*root, ".wspr-live-download.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer lockFile.Close()
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		log.Fatalf("another wspr-live-download is running on %s: %v", *root, err)
+	}
+
 	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk}
 
 	var fetched, skipped, failed, total int64
