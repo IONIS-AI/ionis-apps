@@ -1,0 +1,230 @@
+package main
+
+import (
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+var window = regexp.MustCompile(`time >= '([^']+)' AND time < '([^']+)'`)
+
+// fakeServer answers each piece with rows timed inside the window it was asked for. The
+// answer function may replace a given request's body.
+type fakeServer struct {
+	mu       sync.Mutex
+	requests []string // "from|to" of each request, in order
+	answer   func(n int, from, to string) (status int, header http.Header, body string)
+}
+
+func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	m := window.FindStringSubmatch(r.URL.Query().Get("query"))
+	if m == nil {
+		http.Error(w, "no window", 400)
+		return
+	}
+	s.mu.Lock()
+	s.requests = append(s.requests, m[1]+"|"+m[2])
+	n := len(s.requests)
+	s.mu.Unlock()
+	status, header, body := http.StatusOK, http.Header{}, rowsFor(m[1], 3)
+	if s.answer != nil {
+		status, header, body = s.answer(n, m[1], m[2])
+	}
+	for k, v := range header {
+		w.Header()[k] = v
+	}
+	w.WriteHeader(status)
+	io.WriteString(w, body)
+}
+
+// rowsFor makes n rows timed at the start of a window.
+func rowsFor(from string, n int) string {
+	var b strings.Builder
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&b, `{"id":%d,"t":"%s","rx_sign":"K1ABC","rx_loc":"FN42","snr":-10,"frequency":14097050,"tx_sign":"W1XYZ","tx_loc":"FN31","power":23,"drift":0,"distance":100,"azimuth":10,"version":"","code":1}`+"\n", i, from)
+	}
+	return b.String()
+}
+
+func newFetcher(url string, chunk int) *fetcher {
+	return &fetcher{client: &http.Client{Timeout: 5 * time.Second}, endpoint: url, delay: 0, chunkHours: chunk}
+}
+
+var day = time.Date(2025, 9, 26, 0, 0, 0, 0, time.UTC)
+
+func readDay(t *testing.T, path string) []string {
+	t.Helper()
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := io.ReadAll(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Split(strings.TrimRight(string(b), "\n"), "\n")
+}
+
+// leftovers lists anything in the day's folder besides the published file.
+func leftovers(t *testing.T, root string) []string {
+	t.Helper()
+	var out []string
+	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+		if err == nil && !fi.IsDir() && !strings.HasSuffix(p, ".jsonl.gz") {
+			out = append(out, filepath.Base(p))
+		}
+		return nil
+	})
+	return out
+}
+
+func TestDayInFourPieces(t *testing.T) {
+	s := &fakeServer{}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	root := t.TempDir()
+	rows, size, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"2025-09-26 00:00:00|2025-09-26 06:00:00",
+		"2025-09-26 06:00:00|2025-09-26 12:00:00",
+		"2025-09-26 12:00:00|2025-09-26 18:00:00",
+		"2025-09-26 18:00:00|2025-09-27 00:00:00",
+	}
+	if strings.Join(s.requests, ",") != strings.Join(want, ",") {
+		t.Fatalf("requests:\n%v\nwant\n%v", s.requests, want)
+	}
+	if rows != 12 || size <= 0 {
+		t.Fatalf("rows %d size %d", rows, size)
+	}
+	lines := readDay(t, dayPath(root, day))
+	if len(lines) != 12 || !strings.Contains(lines[0], "00:00:00") || !strings.Contains(lines[11], "18:00:00") {
+		t.Fatalf("day file holds %d lines, first %q last %q", len(lines), lines[0], lines[len(lines)-1])
+	}
+	if l := leftovers(t, root); len(l) != 0 {
+		t.Fatalf("left behind: %v", l)
+	}
+}
+
+// The failure that was saved as complete five times: a 200 whose body ends in ClickHouse's
+// mid-stream exception. It must fail, retry, and leave no day file while it keeps failing.
+func TestServerStoppedMidAnswerIsNotADay(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		if strings.HasPrefix(from, "2025-09-26 12") {
+			return 200, nil, rowsFor(from, 2) + "__exception__\r\nsgadzwmxzojpdgjc\r\nCode: 159. DB::Exception: Timeout exceeded: elapsed 15082.770 ms, maximum: 15000.000 ms. (TIMEOUT_EXCEEDED)\n"
+		}
+		return 200, nil, rowsFor(from, 3)
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	root := t.TempDir()
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	if err == nil || !strings.Contains(err.Error(), "not a JSON row") {
+		t.Fatalf("want a not-a-JSON-row failure, got %v", err)
+	}
+	if _, statErr := os.Stat(dayPath(root, day)); statErr == nil {
+		t.Fatal("a truncated day was published")
+	}
+	if l := leftovers(t, root); len(l) != 0 {
+		t.Fatalf("left behind: %v", l)
+	}
+	// Two good pieces, then the bad one three times; the last piece is never asked for.
+	if len(s.requests) != 2+attempts {
+		t.Fatalf("%d requests: %v", len(s.requests), s.requests)
+	}
+}
+
+func TestRetryRecoversThePiece(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		if n == 2 {
+			return 200, nil, rowsFor(from, 1) + "__exception__\r\nx\r\nCode: 159.\n"
+		}
+		return 200, nil, rowsFor(from, 3)
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	root := t.TempDir()
+	rows, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The failed piece's one row must not survive into the day.
+	if lines := readDay(t, dayPath(root, day)); rows != 12 || len(lines) != 12 {
+		t.Fatalf("rows %d, lines %d", rows, len(lines))
+	}
+}
+
+func TestRowOutsideThePieceFails(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		return 200, nil, rowsFor(to, 1) // timed at the window's exclusive end
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	if err == nil || !strings.Contains(err.Error(), "outside") {
+		t.Fatalf("want an outside-the-window failure, got %v", err)
+	}
+}
+
+func TestHeaderExceptionFails(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		return 200, http.Header{"X-Clickhouse-Exception-Code": {"159"}}, ""
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	if err == nil || !strings.Contains(err.Error(), "ClickHouse exception 159") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRetryAfterClamp(t *testing.T) {
+	now := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	for raw, want := range map[string]time.Duration{
+		"5":    time.Minute,
+		"120":  2 * time.Minute,
+		"9999": time.Hour,
+		now.Add(10 * time.Minute).Format(http.TimeFormat): 10 * time.Minute,
+	} {
+		got, ok := retryAfter(raw, now)
+		if !ok || got != want {
+			t.Errorf("%q: got %v %v, want %v", raw, got, ok, want)
+		}
+	}
+	for _, raw := range []string{"", "soon"} {
+		if _, ok := retryAfter(raw, now); ok {
+			t.Errorf("%q read as a wait", raw)
+		}
+	}
+}
+
+func Test429RetryAfterIsCarried(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		return 429, http.Header{"Retry-After": {"300"}}, "slow down"
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	var buf strings.Builder
+	_, err := fetchPiece(context.Background(), &http.Client{}, ts.URL, day, day.Add(time.Hour), &buf)
+	re, ok := err.(*restError)
+	if !ok || re.rest != 5*time.Minute {
+		t.Fatalf("got %#v", err)
+	}
+}
