@@ -27,5 +27,7 @@ Group=ionis-data
 ExecStart=/usr/bin/wspr-live-download -dest ${IONIS_WSPR_LIVE_DIR} -delay 60s
 StandardOutput=journal
 StandardError=journal
-TimeoutStartSec=3600
+# Room for the pace and for wspr.live's longest allowed Retry-After (1 h, waited out, not
+# cut short) on more than one piece; a normal night takes about a quarter of an hour.
+TimeoutStartSec=6h
 Restart=no

@@ -202,6 +202,8 @@ func TestRetryAfterClamp(t *testing.T) {
 		"120":  2 * time.Minute,
 		"9999": time.Hour,
 		now.Add(10 * time.Minute).Format(http.TimeFormat): 10 * time.Minute,
+		"10000000000":                time.Hour, // overflows time.Duration if multiplied first
+		"99999999999999999999999999": time.Hour, // too long to parse: the longest wait
 	} {
 		got, ok := retryAfter(raw, now)
 		if !ok || got != want {
@@ -226,5 +228,27 @@ func Test429RetryAfterIsCarried(t *testing.T) {
 	re, ok := err.(*restError)
 	if !ok || re.rest != 5*time.Minute {
 		t.Fatalf("got %#v", err)
+	}
+}
+
+// A Retry-After on the last attempt still holds for the next request, whichever day it is.
+func TestRetryAfterOutlivesTheLastAttempt(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		return 429, http.Header{"Retry-After": {"300"}}, "slow down"
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	f := newFetcher(ts.URL, 24)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, err := f.fetchDay(ctx, t.TempDir(), day)
+	if err == nil {
+		t.Fatal("want a failure")
+	}
+	if len(s.requests) != 1 {
+		t.Fatalf("asked again %d times inside a 300 s Retry-After", len(s.requests)-1)
+	}
+	if until := time.Until(f.notBefore); until < 4*time.Minute {
+		t.Fatalf("cooldown not kept: %v left", until)
 	}
 }
