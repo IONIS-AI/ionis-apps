@@ -41,12 +41,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -237,6 +239,69 @@ type fetcher struct {
 	chunkHours int
 	requested  bool      // a request has been sent this run, so the next one waits -delay
 	notBefore  time.Time // a Retry-After the server sent: no request of any day before it
+	statePath  string    // where notBefore is kept between runs ("" = not kept)
+}
+
+const (
+	lockName      = ".wspr-live-download.lock"
+	notBeforeName = ".wspr-live-download.not-before"
+)
+
+// The not-before file holds "<endpoint> <RFC 3339 time>", so a rerun straight after a
+// Retry-After still waits it out. A time for another endpoint, in the past, or further off
+// than the clamp allows is ignored.
+func (f *fetcher) loadNotBefore() {
+	if f.statePath == "" {
+		return
+	}
+	data, err := os.ReadFile(f.statePath)
+	if err != nil {
+		return
+	}
+	ep, when, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
+	if !ok || ep != f.endpoint {
+		return
+	}
+	t, err := time.Parse(time.RFC3339, when)
+	if err != nil || time.Until(t) > maxRetryAfter {
+		return
+	}
+	if t.After(f.notBefore) {
+		f.notBefore = t
+	}
+}
+
+// saveNotBefore keeps notBefore on disk (temporary file, then rename).
+func (f *fetcher) saveNotBefore() error {
+	if f.statePath == "" {
+		return nil
+	}
+	tmp := f.statePath + ".tmp"
+	data := f.endpoint + " " + f.notBefore.UTC().Format(time.RFC3339) + "\n"
+	if err := os.WriteFile(tmp, []byte(data), 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, f.statePath); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// staging matches what a run stages beside a day: DD.jsonl.gz.partial and its pieces.
+var staging = regexp.MustCompile(`^[0-9]{2}\.jsonl\.gz\.partial(\.[0-9]{2}\.piece)?$`)
+
+// reclaim removes staging files a killed run left behind. Called under the lock, so no
+// other run is using them.
+func reclaim(root string) {
+	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() && staging.MatchString(d.Name()) {
+			if os.Remove(p) == nil {
+				log.Printf("  removed %s, left by an interrupted run", p)
+			}
+		}
+		return nil
+	})
 }
 
 // wait spaces requests: -delay after the previous one, and never before a Retry-After has
@@ -288,8 +353,12 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			n, err = f.onePiece(ctx, from, to, piece)
 			var re *restError
 			if errors.As(err, &re) {
-				// Kept on the fetcher, so it holds after the last attempt too, for the next day.
+				// Kept on the fetcher, so it holds after the last attempt too, for the next day,
+				// and on disk, so it holds for the next run.
 				f.notBefore = time.Now().Add(re.rest)
+				if serr := f.saveNotBefore(); serr != nil {
+					return 0, 0, localError{fmt.Errorf("keeping the Retry-After: %w", serr)}
+				}
 			}
 			if err == nil {
 				log.Printf("[%s] %s–%s: %d rows in %.1fs", d.Format(time.DateOnly),
@@ -448,21 +517,30 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// One run per destination. Two runs on the same root would share the staging files of
-	// a day (and double the requests to wspr.live); the second refuses instead.
-	if err := os.MkdirAll(*root, 0o755); err != nil {
-		log.Fatal(err)
-	}
-	lockFile, err := os.OpenFile(filepath.Join(*root, ".wspr-live-download.lock"), os.O_CREATE|os.O_RDWR, 0o644)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer lockFile.Close()
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		log.Fatalf("another wspr-live-download is running on %s: %v", *root, err)
-	}
-
 	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk}
+	if !*dryRun {
+		// One run per destination. Two runs on the same root would share the staging files
+		// of a day (and double the requests to wspr.live); the second refuses instead. The
+		// lock is opened read-only (common.OpenLock), so one made by an operator's run does
+		// not lock the service account out.
+		if err := os.MkdirAll(*root, 0o755); err != nil {
+			log.Fatal(err)
+		}
+		lockFile, err := common.OpenLock(filepath.Join(*root, lockName))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer lockFile.Close()
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			log.Fatalf("another wspr-live-download is running on %s: %v", *root, err)
+		}
+		reclaim(*root)
+		f.statePath = filepath.Join(*root, notBeforeName)
+		f.loadNotBefore()
+		if until := time.Until(f.notBefore); until > 0 {
+			log.Printf("  %s asked us to wait: first request in %s", *endpoint, until.Round(time.Second))
+		}
+	}
 
 	var fetched, skipped, failed, total int64
 	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
