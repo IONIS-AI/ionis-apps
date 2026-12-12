@@ -19,11 +19,11 @@ EnvironmentFile=-/etc/ionis-apps/paths.conf
 Type=oneshot
 User=ionis-ingest
 Group=ionis-data
-# -delay 60s, not the tool's default 5s. What matters is DUTY CYCLE, not the gap: each
-# day is ~156 MB and occupies wspr.live for ~19s, so a 5s gap means we are pulling 79% of
-# the time. At 60s it is 24%. The nightly job only fetches the settle window (~3 days), so
-# the slower pace costs us about three minutes and leaves their service alone the rest of
-# the time. There is no deadline on our side; there is a volunteer on theirs.
+# -delay 60s between requests, including between the 6-hour pieces each day is asked
+# for in (-chunk-hours, default 6). What matters is DUTY CYCLE, not the gap: a piece
+# holds wspr.live for a few seconds, so at 60s apart we are idle most of the time. The
+# nightly job asks for the settle window (~3 days, 12 pieces), about a quarter of an
+# hour. There is no deadline on our side; there is a volunteer on theirs.
 ExecStart=/usr/bin/wspr-live-download -dest ${IONIS_WSPR_LIVE_DIR} -delay 60s
 StandardOutput=journal
 StandardError=journal

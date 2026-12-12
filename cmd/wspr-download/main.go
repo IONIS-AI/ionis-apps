@@ -157,9 +157,8 @@ var errShrank = errors.New("refused a smaller copy")
 // errNotPublished marks an archive wsprnet.org has not published. It is NOT a failure:
 // generateFileList always enumerates through the CURRENT month, so the in-progress month
 // is guaranteed to 404 until wsprnet finalises it. Treating that as an error made this
-// unit go red at the start of every single month, by construction — and when wsprnet
-// stopped publishing entirely after 2026-05, it went permanently red. Three months of a
-// red unit that was reporting upstream's state correctly is how an alarm gets ignored.
+// unit go red at the start of every single month, by construction. A unit that is red
+// while reporting upstream's state correctly is how an alarm gets ignored.
 //
 // A 404 is never something a retry can fix, so it must not gate the exit code. It is
 // still reported by name in the summary, and the real signal for "we are missing data"
