@@ -262,13 +262,15 @@ func TestRetryAfterOutlivesTheLastAttempt(t *testing.T) {
 
 // A rerun straight after a Retry-After waits it out: the time is kept on disk.
 func TestRetryAfterKeptAcrossRuns(t *testing.T) {
-	path := filepath.Join(t.TempDir(), notBeforeName)
+	path := notBeforePath(t.TempDir(), "https://x")
 	a := &fetcher{endpoint: "https://x", statePath: path, notBefore: time.Now().Add(20 * time.Minute)}
 	if err := a.saveNotBefore(); err != nil {
 		t.Fatal(err)
 	}
 	b := &fetcher{endpoint: "https://x", statePath: path}
-	b.loadNotBefore()
+	if err := b.loadNotBefore(); err != nil {
+		t.Fatal(err)
+	}
 	if until := time.Until(b.notBefore); until < 19*time.Minute {
 		t.Fatalf("rerun would wait only %v", until)
 	}
@@ -284,7 +286,15 @@ func TestReclaimRemovesOnlyStaging(t *testing.T) {
 	dir := filepath.Join(root, "2025", "09")
 	os.MkdirAll(dir, 0o755)
 	keep := []string{"26.jsonl.gz", "notes.partial"}
-	drop := []string{"26.jsonl.gz.partial", "26.jsonl.gz.partial.06.piece"}
+	nested := filepath.Join(root, "other", "2025", "09")
+	os.MkdirAll(nested, 0o755)
+	os.WriteFile(filepath.Join(nested, "26.jsonl.gz.piece-9"), []byte("x"), 0o644)
+	defer func() {
+		if _, err := os.Stat(filepath.Join(nested, "26.jsonl.gz.piece-9")); err != nil {
+			t.Error("a nested archive's staging file was removed")
+		}
+	}()
+	drop := []string{"26.jsonl.gz.partial", "26.jsonl.gz.partial-123", "26.jsonl.gz.piece-456"}
 	for _, n := range append(keep, drop...) {
 		os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644)
 	}

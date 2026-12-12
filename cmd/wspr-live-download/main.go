@@ -86,6 +86,8 @@ const (
 	minRetryAfter = time.Minute
 	maxRetryAfter = time.Hour
 	attempts      = 3
+	// A retry waits at least this, times the attempt squared, even with -delay 0.
+	minBackoff = 10 * time.Second
 )
 
 // restError is a failed piece together with how long to wait before asking again.
@@ -237,6 +239,7 @@ type fetcher struct {
 	endpoint   string
 	delay      time.Duration
 	chunkHours int
+	minBackoff time.Duration // retry floor, independent of delay (minBackoff in production)
 	requested  bool      // a request has been sent this run, so the next one waits -delay
 	notBefore  time.Time // a Retry-After the server sent: no request of any day before it
 	statePath  string    // where notBefore is kept between runs ("" = not kept)
@@ -250,25 +253,47 @@ const (
 // The not-before file holds "<endpoint> <RFC 3339 time>", so a rerun straight after a
 // Retry-After still waits it out. A time for another endpoint, in the past, or further off
 // than the clamp allows is ignored.
-func (f *fetcher) loadNotBefore() {
+// A missing file is no wait; one that exists but cannot be read is an error, because
+// ignoring it could mean asking during a wait the server set.
+func (f *fetcher) loadNotBefore() error {
 	if f.statePath == "" {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(f.statePath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return
+		return err
 	}
 	ep, when, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
 	if !ok || ep != f.endpoint {
-		return
+		return nil
 	}
 	t, err := time.Parse(time.RFC3339, when)
 	if err != nil || time.Until(t) > maxRetryAfter {
-		return
+		return nil
 	}
 	if t.After(f.notBefore) {
 		f.notBefore = t
 	}
+	return nil
+}
+
+// notBeforePath is one file per endpoint host, so one endpoint's wait never replaces
+// another's.
+func notBeforePath(root, endpoint string) string {
+	host := endpoint
+	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	safe := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
+			return r
+		}
+		return '_'
+	}, host)
+	return filepath.Join(root, notBeforeName+"."+safe)
 }
 
 // saveNotBefore keeps notBefore on disk (temporary file, then rename).
@@ -276,10 +301,16 @@ func (f *fetcher) saveNotBefore() error {
 	if f.statePath == "" {
 		return nil
 	}
-	tmp := f.statePath + ".tmp"
-	data := f.endpoint + " " + f.notBefore.UTC().Format(time.RFC3339) + "\n"
-	if err := os.WriteFile(tmp, []byte(data), 0o644); err != nil {
+	tf, err := createStaging(filepath.Dir(f.statePath), filepath.Base(f.statePath)+".tmp-*")
+	if err != nil {
 		return err
+	}
+	tmp := tf.Name()
+	_, werr := fmt.Fprintf(tf, "%s %s\n", f.endpoint, f.notBefore.UTC().Format(time.RFC3339))
+	cerr := tf.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		return errors.Join(werr, cerr)
 	}
 	if err := os.Rename(tmp, f.statePath); err != nil {
 		os.Remove(tmp)
@@ -288,20 +319,24 @@ func (f *fetcher) saveNotBefore() error {
 	return nil
 }
 
-// staging matches what a run stages beside a day: DD.jsonl.gz.partial and its pieces.
-var staging = regexp.MustCompile(`^[0-9]{2}\.jsonl\.gz\.partial(\.[0-9]{2}\.piece)?$`)
+// staging matches what a run stages beside a day (DD.jsonl.gz.partial-N, .piece-N), and
+// the bare .partial earlier versions used.
+var staging = regexp.MustCompile(`^[0-9]{2}\.jsonl\.gz\.(partial|piece)(-[0-9]+)?$`)
 
-// reclaim removes staging files a killed run left behind. Called under the lock, so no
-// other run is using them.
+// reclaim removes staging files a killed run left behind, at this archive's own
+// YYYY/MM/ depth only, so a nested archive with its own lock is never touched. Called
+// under the lock, so no other run on this archive is using them.
 func reclaim(root string) {
-	filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.Type().IsRegular() && staging.MatchString(d.Name()) {
-			if os.Remove(p) == nil {
-				log.Printf("  removed %s, left by an interrupted run", p)
-			}
+	matches, _ := filepath.Glob(filepath.Join(root, "[0-9][0-9][0-9][0-9]", "[0-9][0-9]", "*"))
+	for _, p := range matches {
+		fi, err := os.Lstat(p)
+		if err != nil || !fi.Mode().IsRegular() || !staging.MatchString(filepath.Base(p)) {
+			continue
 		}
-		return nil
-	})
+		if os.Remove(p) == nil {
+			log.Printf("  removed %s, left by an interrupted run", p)
+		}
+	}
 }
 
 // wait spaces requests: -delay after the previous one, and never before a Retry-After has
@@ -327,7 +362,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return 0, 0, localError{err}
 	}
-	tmp := out + ".partial"
+	dir, base := filepath.Dir(out), filepath.Base(out)
 	var pieces []string
 	defer func() {
 		for _, p := range pieces {
@@ -339,9 +374,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 	for h := 0; h < 24; h += f.chunkHours {
 		from := d.Add(time.Duration(h) * time.Hour)
 		to := from.Add(time.Duration(f.chunkHours) * time.Hour)
-		piece := fmt.Sprintf("%s.%02d.piece", tmp, h)
-		pieces = append(pieces, piece)
-
+		var piece string
 		var n int64
 		var err error
 		for attempt := 1; attempt <= attempts; attempt++ {
@@ -350,7 +383,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			}
 			started := time.Now()
 			f.requested = true
-			n, err = f.onePiece(ctx, from, to, piece)
+			piece, n, err = f.onePiece(ctx, from, to, dir, base)
 			var re *restError
 			if errors.As(err, &re) {
 				// Kept on the fetcher, so it holds after the last attempt too, for the next day,
@@ -370,7 +403,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 				break
 			}
 			// Back off, never sooner than the pace; a Retry-After is waited out by f.wait.
-			rest := time.Duration(attempt*attempt) * f.delay
+			rest := time.Duration(attempt*attempt) * max(f.delay, f.minBackoff)
 			if re != nil {
 				rest = 0
 			}
@@ -383,45 +416,65 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 		if err != nil {
 			return 0, 0, fmt.Errorf("%s–%s: %w", from.Format("15:04"), to.Format("15:04"), err)
 		}
+		pieces = append(pieces, piece)
 		rows += n
 	}
 
-	size, err := assemble(tmp, out, pieces)
+	size, err := assemble(dir, base, out, pieces)
 	if err != nil {
 		return 0, 0, err
 	}
 	return rows, size, nil
 }
 
-// onePiece runs one request into a fresh temporary file.
-func (f *fetcher) onePiece(ctx context.Context, from, to time.Time, path string) (int64, error) {
-	pf, err := os.Create(path)
+// createStaging makes a new file beside the day, exclusively (it never opens an existing
+// path or follows a link), readable by the other loader accounts whatever the umask.
+func createStaging(dir, pattern string) (*os.File, error) {
+	f, err := os.CreateTemp(dir, pattern)
 	if err != nil {
-		return 0, localError{err}
+		return nil, err
 	}
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return f, nil
+}
+
+// onePiece runs one request into a new staging file and returns its path. On failure the
+// file is removed.
+func (f *fetcher) onePiece(ctx context.Context, from, to time.Time, dir, base string) (string, int64, error) {
+	pf, err := createStaging(dir, base+".piece-*")
+	if err != nil {
+		return "", 0, localError{err}
+	}
+	path := pf.Name()
 	bw := bufio.NewWriterSize(pf, 1<<20)
 	n, err := fetchPiece(ctx, f.client, f.endpoint, from, to, bw)
 	flushErr := bw.Flush()
 	closeErr := pf.Close()
+	if err == nil && flushErr != nil {
+		err = localError{flushErr}
+	}
+	if err == nil && closeErr != nil {
+		err = localError{closeErr}
+	}
 	if err != nil {
-		return 0, err
+		os.Remove(path)
+		return "", 0, err
 	}
-	if flushErr != nil {
-		return 0, localError{flushErr}
-	}
-	if closeErr != nil {
-		return 0, localError{closeErr}
-	}
-	return n, nil
+	return path, n, nil
 }
 
-// assemble compresses the pieces, in order, into tmp and renames it to out. It returns the
-// on-disk size: what `ls` shows, not the bytes that went into the compressor.
-func assemble(tmp, out string, pieces []string) (int64, error) {
-	f, err := os.Create(tmp)
+// assemble compresses the pieces, in order, into a new staging file and renames it to out.
+// It returns the on-disk size: what `ls` shows, not the bytes that went into the compressor.
+func assemble(dir, base, out string, pieces []string) (int64, error) {
+	f, err := createStaging(dir, base+".partial-*")
 	if err != nil {
 		return 0, localError{err}
 	}
+	tmp := f.Name()
 	gz := gzip.NewWriter(f)
 	var copyErr error
 	for _, p := range pieces {
@@ -517,7 +570,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk}
+	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk, minBackoff: minBackoff}
 	if !*dryRun {
 		// One run per destination. Two runs on the same root would share the staging files
 		// of a day (and double the requests to wspr.live); the second refuses instead. The
@@ -535,8 +588,10 @@ func main() {
 			log.Fatalf("another wspr-live-download is running on %s: %v", *root, err)
 		}
 		reclaim(*root)
-		f.statePath = filepath.Join(*root, notBeforeName)
-		f.loadNotBefore()
+		f.statePath = notBeforePath(*root, *endpoint)
+		if err := f.loadNotBefore(); err != nil {
+			log.Fatalf("cannot read the wait %s asked for (%v): not sending", *endpoint, err)
+		}
 		if until := time.Until(f.notBefore); until > 0 {
 			log.Printf("  %s asked us to wait: first request in %s", *endpoint, until.Round(time.Second))
 		}
