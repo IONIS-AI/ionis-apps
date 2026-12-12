@@ -56,6 +56,13 @@ func rowsFor(from string, n int) string {
 	return b.String()
 }
 
+// sent returns a copy of the request log, taken under the lock.
+func (s *fakeServer) sent() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.requests...)
+}
+
 func newFetcher(url string, chunk int) *fetcher {
 	return &fetcher{client: &http.Client{Timeout: 5 * time.Second}, endpoint: url, delay: 0, chunkHours: chunk}
 }
@@ -108,8 +115,8 @@ func TestDayInFourPieces(t *testing.T) {
 		"2025-09-26 12:00:00|2025-09-26 18:00:00",
 		"2025-09-26 18:00:00|2025-09-27 00:00:00",
 	}
-	if strings.Join(s.requests, ",") != strings.Join(want, ",") {
-		t.Fatalf("requests:\n%v\nwant\n%v", s.requests, want)
+	if strings.Join(s.sent(), ",") != strings.Join(want, ",") {
+		t.Fatalf("requests:\n%v\nwant\n%v", s.sent(), want)
 	}
 	if rows != 12 || size <= 0 {
 		t.Fatalf("rows %d size %d", rows, size)
@@ -146,8 +153,8 @@ func TestServerStoppedMidAnswerIsNotADay(t *testing.T) {
 		t.Fatalf("left behind: %v", l)
 	}
 	// Two good pieces, then the bad one three times; the last piece is never asked for.
-	if len(s.requests) != 2+attempts {
-		t.Fatalf("%d requests: %v", len(s.requests), s.requests)
+	if len(s.sent()) != 2+attempts {
+		t.Fatalf("%d requests: %v", len(s.sent()), s.sent())
 	}
 }
 
@@ -245,10 +252,51 @@ func TestRetryAfterOutlivesTheLastAttempt(t *testing.T) {
 	if err == nil {
 		t.Fatal("want a failure")
 	}
-	if len(s.requests) != 1 {
-		t.Fatalf("asked again %d times inside a 300 s Retry-After", len(s.requests)-1)
+	if len(s.sent()) != 1 {
+		t.Fatalf("asked again %d times inside a 300 s Retry-After", len(s.sent())-1)
 	}
 	if until := time.Until(f.notBefore); until < 4*time.Minute {
 		t.Fatalf("cooldown not kept: %v left", until)
+	}
+}
+
+// A rerun straight after a Retry-After waits it out: the time is kept on disk.
+func TestRetryAfterKeptAcrossRuns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), notBeforeName)
+	a := &fetcher{endpoint: "https://x", statePath: path, notBefore: time.Now().Add(20 * time.Minute)}
+	if err := a.saveNotBefore(); err != nil {
+		t.Fatal(err)
+	}
+	b := &fetcher{endpoint: "https://x", statePath: path}
+	b.loadNotBefore()
+	if until := time.Until(b.notBefore); until < 19*time.Minute {
+		t.Fatalf("rerun would wait only %v", until)
+	}
+	c := &fetcher{endpoint: "https://other", statePath: path}
+	c.loadNotBefore()
+	if !c.notBefore.IsZero() {
+		t.Fatal("another endpoint's wait applied")
+	}
+}
+
+func TestReclaimRemovesOnlyStaging(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "2025", "09")
+	os.MkdirAll(dir, 0o755)
+	keep := []string{"26.jsonl.gz", "notes.partial"}
+	drop := []string{"26.jsonl.gz.partial", "26.jsonl.gz.partial.06.piece"}
+	for _, n := range append(keep, drop...) {
+		os.WriteFile(filepath.Join(dir, n), []byte("x"), 0o644)
+	}
+	reclaim(root)
+	for _, n := range keep {
+		if _, err := os.Stat(filepath.Join(dir, n)); err != nil {
+			t.Errorf("%s removed", n)
+		}
+	}
+	for _, n := range drop {
+		if _, err := os.Stat(filepath.Join(dir, n)); err == nil {
+			t.Errorf("%s left", n)
+		}
 	}
 }
