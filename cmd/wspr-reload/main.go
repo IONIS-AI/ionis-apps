@@ -271,7 +271,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		// Retired only if the layout still holds what it stood for: a file at its path, the
 		// same day from a wspr.live folder, or the same archive or export. An input simply left
 		// off (-export forgotten on a retry, say) is refused, never dropped.
-		if !replaced(e, byMonth[e.month]) {
+		if !replaced(e, byMonth[e.month], l.SkipDaily) {
 			return fmt.Errorf("unfinished input %s (%s) is not in the current layout and nothing replaces it; give it again, or stage into a new target", e.path, e.source)
 		}
 		m := e.month
@@ -378,13 +378,15 @@ type planEntry struct{ path, source, month, day string }
 
 // replaced reports whether the month's current inputs hold a stand-in for e: a file at its
 // path, the same day from wspr.live, or the same source for a whole-month input.
-func replaced(e planEntry, month []input) bool {
-	live := func(src string) bool { return src == srcRefetch || src == srcDaily }
+func replaced(e planEntry, month []input, skip map[string]bool) bool {
 	for _, in := range month {
 		switch {
 		case in.Path == e.path,
-			// a newer refetch for a refetch (a daily file may be short of it), or either for a daily
-			e.day != "" && in.Day == e.day && live(in.Source) && live(e.source) && (in.Source == srcRefetch || e.source == srcDaily),
+			// a newer refetch for a refetch (a daily file may be short of it); for a daily file,
+			// a refetch only when -skip-daily names the day, as the daily file is otherwise
+			// kept beside the refetch
+			e.day != "" && in.Day == e.day && in.Source == srcRefetch &&
+				(e.source == srcRefetch || e.source == srcDaily && skip[e.day]),
 			e.day == "" && in.Day == "" && in.Source == e.source:
 			return true
 		}
