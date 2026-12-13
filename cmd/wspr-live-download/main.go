@@ -285,10 +285,16 @@ func (f *fetcher) loadNotBefore() error {
 // endpointHost is the key a wait is kept under: the endpoint's host, the same for lookup
 // and storage.
 func endpointHost(endpoint string) string {
-	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
-		return u.Host
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return "endpoint"
 	}
-	return "endpoint"
+	// One spelling per server: case-folded, and the scheme's default port dropped.
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || (port == "443" && u.Scheme == "https") || (port == "80" && u.Scheme == "http") {
+		return host
+	}
+	return host + ":" + port
 }
 
 // notBeforePath is one file per endpoint host, so one endpoint's wait never replaces
@@ -680,7 +686,9 @@ func main() {
 	if *dryRun {
 		log.Printf("DRY RUN — no requests were made to %s", *endpoint)
 	}
-	if failed > 0 {
+	// Stopped by a signal: whatever day was in progress was not published, and later days
+	// were not asked for, so this is not a success.
+	if failed > 0 || ctx.Err() != nil {
 		os.Exit(1)
 	}
 }
