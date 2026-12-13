@@ -26,12 +26,20 @@ type fakeServer struct {
 	counts   int      // count requests answered
 	answer   func(n int, from, to string) (status int, header http.Header, body string)
 	count    func(from string) string // the count answer; default "3", the rows rowsFor makes
+	days     string                   // the grouped day-count answer
 }
 
 func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m := window.FindStringSubmatch(r.URL.Query().Get("query"))
 	if m == nil {
 		http.Error(w, "no window", 400)
+		return
+	}
+	if strings.Contains(r.URL.Query().Get("query"), "GROUP BY d") {
+		s.mu.Lock()
+		s.counts++
+		s.mu.Unlock()
+		io.WriteString(w, s.days)
 		return
 	}
 	if strings.Contains(r.URL.Query().Get("query"), "count()") {
@@ -405,5 +413,85 @@ func TestCountNotANumberFails(t *testing.T) {
 	}
 	if len(s.sent()) != 0 {
 		t.Fatal("rows asked for after a bad count")
+	}
+}
+
+// writeDay puts a day file of n rows on disk, as a run would have left it.
+func writeDay(t *testing.T, root string, d time.Time, n int) {
+	t.Helper()
+	p := dayPath(root, d)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	io.WriteString(gz, rowsFor(d.Format(time.DateTime), n))
+	gz.Close()
+	f.Close()
+}
+
+// Spots keep reaching wspr.live days after their day ends. A file one row short of the
+// server's count is fetched again; equal, fewer on the server, and not on disk are not.
+func TestADayThatGrewIsFetchedAgain(t *testing.T) {
+	root := t.TempDir()
+	d1, d2, d3, d4 := day, day.AddDate(0, 0, 1), day.AddDate(0, 0, 2), day.AddDate(0, 0, 3)
+	writeDay(t, root, d1, 3) // the server now has 4: one arrived late
+	writeDay(t, root, d2, 3) // equal
+	writeDay(t, root, d3, 3) // the server has 2: never re-fetched to a smaller file
+	s := &fakeServer{days: "2025-09-26\t4\n2025-09-27\t3\n2025-09-28\t2\n2025-09-29\t9\n"}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, d1, d4.AddDate(0, 0, 1), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !got[0].Equal(d1) {
+		t.Errorf("grown %v, want only %s", got, d1.Format(time.DateOnly))
+	}
+	if s.counts != 1 || len(s.sent()) != 0 {
+		t.Errorf("%d count requests and %d row requests, want one grouped count and nothing else", s.counts, len(s.sent()))
+	}
+}
+
+func TestDayCountsThatAreNotDayCountsAreRefused(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	for name, answer := range map[string]string{
+		"not a number":       "2025-09-26\tlots\n",
+		"not a date":         "Sept 26\t4\n",
+		"outside the window": "2025-10-26\t4\n",
+		"a cut answer":       "2025-09-26\t4\n__exception__\nCode: 159\n",
+	} {
+		s := &fakeServer{days: answer}
+		ts := httptest.NewServer(s)
+		if _, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 1), 0); err == nil {
+			t.Errorf("%s: accepted %q", name, answer)
+		}
+		ts.Close()
+	}
+}
+
+// Late spots trickle into many days at once; one night re-fetches only the days furthest
+// behind, up to the limit, so the load stays bounded.
+func TestGrownDaysAreCappedFurthestBehindFirst(t *testing.T) {
+	root := t.TempDir()
+	var answer strings.Builder
+	for i, gap := range []int{1, 5, 2, 9} {
+		d := day.AddDate(0, 0, i)
+		writeDay(t, root, d, 3)
+		fmt.Fprintf(&answer, "%s\t%d\n", d.Format(time.DateOnly), 3+gap)
+	}
+	s := &fakeServer{days: answer.String()}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 4), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got[0].Equal(day.AddDate(0, 0, 1)) || !got[1].Equal(day.AddDate(0, 0, 3)) {
+		t.Errorf("grown %v, want the days 5 and 9 behind, in date order", got)
 	}
 }
