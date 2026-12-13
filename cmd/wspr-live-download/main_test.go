@@ -3,6 +3,7 @@ package main
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -599,5 +600,16 @@ func TestQuotedAndPlainIDsAreTheSameSpot(t *testing.T) {
 	}
 	if len(got) != 2 || got[0] != 13845390295 || got[1] != got[0] {
 		t.Errorf("ids %v", got)
+	}
+}
+
+// A row without a readable id fails that day, never the run: it is not a machine fault.
+func TestABadIDFailsTheDayNotTheRun(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "piece")
+	os.WriteFile(p, []byte(`{"id":"x","t":"x"}`+"\n"), 0o644)
+	err := eachID(context.Background(), p, false, func(uint64) {})
+	var le localError
+	if err == nil || errors.As(err, &le) {
+		t.Errorf("err %v: want a day failure, not a machine failure", err)
 	}
 }
