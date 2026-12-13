@@ -174,10 +174,10 @@ func (b *batch) flush(ctx context.Context, conn *ch.Client, table string) error 
 
 // stageInput reads one input through the shared converter into staging, then records what it held.
 // The record is written last, so a recorded input is a fully staged one.
-func stageInput(ctx context.Context, conn *ch.Client, t tables, in input, batchRows int) (tally, error) {
+func stageInput(ctx context.Context, conn *ch.Client, t tables, in input, b *batch, batchRows int) (tally, error) {
 	start := time.Now()
 	var tl tally
-	b := newBatch()
+	b.reset() // the worker's batch: whatever a failed input left in it is not this input's
 	rank, key := in.Rank(), in.Key()
 	err := read(in, func(it item) error {
 		tl.Lines++

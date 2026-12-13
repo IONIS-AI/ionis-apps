@@ -28,6 +28,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -89,6 +90,13 @@ func main() {
 
 	if *dryRun && *step != "stage" {
 		log.Fatal("-dry-run is for -step stage only; merge and check have no dry run")
+	}
+	if !*dryRun {
+		unlock, err := lockTarget(t)
+		if err != nil {
+			log.Fatalf("FAILED: %v", err)
+		}
+		defer unlock()
 	}
 	var err error
 	switch *step {
@@ -212,10 +220,29 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	if err != nil {
 		return err
 	}
-	for _, have := range []map[uint64]bool{done, staged, rejected, planned} {
+	// A COMPLETED input that is no longer listed is refused: its rows are whole and may already
+	// be merged, so a fresh target is the honest way back. An UNFINISHED one (planned, perhaps
+	// with partial rows, never recorded) is retired: its rows and plan entry go, and its
+	// replacement is staged in its place. A daily day that grows during a long reload costs
+	// one file, not the target.
+	for k := range done {
+		if !want[k] {
+			return fmt.Errorf("%s holds input %d, which the current layout no longer lists (replaced, skipped or gone); stage into a new target", t.Target, k)
+		}
+	}
+	retire := map[uint64]bool{}
+	for _, have := range []map[uint64]bool{staged, rejected, planned} {
 		for k := range have {
 			if !want[k] {
-				return fmt.Errorf("%s holds input %d, which the current layout no longer lists (replaced, skipped or gone); stage into a new target", t.Target, k)
+				retire[k] = true
+			}
+		}
+	}
+	for k := range retire {
+		log.Printf("retiring unfinished input %d, which the current layout no longer lists", k)
+		for _, table := range []string{t.Stage, t.Rejects, t.Plan} {
+			if err := conn.Do(ctx, ch.Query{Body: fmt.Sprintf("DELETE FROM %s WHERE input = %d", table, k)}); err != nil {
+				return err
 			}
 		}
 	}
@@ -274,8 +301,9 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 				return
 			}
 			defer c.Close()
+			b := newBatch() // one per worker, reset for each input
 			for in := range jobs {
-				tl, err := stageInput(ctx, c, t, in, cfg.batch)
+				tl, err := stageInput(ctx, c, t, in, b, cfg.batch)
 				if err != nil {
 					fail(err)
 					continue
@@ -587,4 +615,21 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 	}
 	log.Printf("check passed")
 	return nil
+}
+
+// lockTarget holds an exclusive lock on the target for the run, so two runs on this host can't
+// stage, merge or check the same target at once (two stage runs would both read an input as
+// not done and load it twice). The lock is a file in the temp folder, held with flock, and
+// released by the kernel if the run dies.
+func lockTarget(t tables) (func(), error) {
+	p := filepath.Join(os.TempDir(), "wspr-reload-"+t.Target+".lock")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another wspr-reload run holds %s (%s)", t.Target, p)
+	}
+	return func() { f.Close() }, nil
 }
