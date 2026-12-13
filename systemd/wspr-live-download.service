@@ -11,7 +11,9 @@
 # night also asks, in ONE grouped count() request, for the row count of the 30 days
 # before the settle window (-verify-days 30), and re-fetches only a day that has grown
 # past its file, at most 7 a night, furthest behind first (-verify-max 7). A few extra
-# pieces a night, instead of a 30-day settle window.
+# pieces a night, instead of a 30-day settle window. On a night with re-fetches the run
+# ends up to about an hour and a half later, and wspr-live-ingest (ordered after it)
+# starts that much later; nothing reads the day before the morning health check.
 [Unit]
 Description=WSPR spot download from wspr.live to local archive
 After=network-online.target

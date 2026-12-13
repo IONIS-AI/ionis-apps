@@ -334,8 +334,8 @@ func fileRows(ctx context.Context, path string) (int64, error) {
 func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]grownDay, error) {
 	var onDisk []time.Time
 	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
-		if _, err := os.Stat(dayPath(root, d)); err == nil {
-			onDisk = append(onDisk, d)
+		if fi, err := os.Lstat(dayPath(root, d)); err == nil && fi.Mode().IsRegular() {
+			onDisk = append(onDisk, d) // only a plain file: a FIFO would block the open
 		}
 	}
 	if len(onDisk) == 0 {
@@ -422,7 +422,7 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 	if gzipped {
 		gz, err := gzip.NewReader(r)
 		if err != nil {
-			return localError{fmt.Errorf("%s: %w", path, err)}
+			return fmt.Errorf("%s: %w", path, err)
 		}
 		defer gz.Close()
 		r = gz
@@ -438,12 +438,13 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 		var row struct {
 			ID json.Number `json:"id"` // ClickHouse may quote a 64-bit integer
 		}
+		// A row without a readable id fails this day only (the file is kept), never the run.
 		if err := json.Unmarshal(line, &row); err != nil {
-			return localError{fmt.Errorf("%s row %d: %w", path, n+1, err)}
+			return fmt.Errorf("%s row %d: %w", path, n+1, err)
 		}
 		id, err := strconv.ParseUint(row.ID.String(), 10, 64)
 		if err != nil {
-			return localError{fmt.Errorf("%s row %d: id %q: %w", path, n+1, row.ID, err)}
+			return fmt.Errorf("%s row %d: id %q: %w", path, n+1, row.ID, err)
 		}
 		fn(id)
 		if n++; n%(1<<16) == 0 && ctx.Err() != nil {
@@ -451,7 +452,7 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return localError{fmt.Errorf("%s: %w", path, err)}
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	return nil
 }
