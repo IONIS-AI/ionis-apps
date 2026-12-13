@@ -136,8 +136,8 @@ func readLive(r io.Reader, out emit) error {
 // exportRow is one row of the export of bronze's own rows, in bronze's types.
 type exportRow struct {
 	ID           uint64   `parquet:"id"`
-	Timestamp    int64    `parquet:"timestamp"` // milliseconds, UTC
-	Reporter     [16]byte `parquet:"reporter"`  // FixedString: as bytes, since parquet-go gives a string field hex
+	Timestamp    int64    `parquet:"timestamp,timestamp(millisecond)"` // milliseconds, UTC, as bronze exports it
+	Reporter     [16]byte `parquet:"reporter"`                         // FixedString: as bytes, since parquet-go gives a string field hex
 	ReporterGrid [8]byte  `parquet:"reporter_grid"`
 	SNR          int32    `parquet:"snr"`
 	Frequency    uint64   `parquet:"frequency"` // whole MHz; a negative source value wrapped near 2^64 (OURS-4)
@@ -205,7 +205,8 @@ func readExport(path string, out emit) error {
 			return fmt.Errorf("%s has no column %s", path, c.name)
 		}
 		typ := leaf.Node.Type()
-		if typ.Kind().String() != c.kind || (c.length > 0 && typ.Length() != c.length) {
+		if typ.Kind().String() != c.kind || (c.length > 0 && typ.Length() != c.length) ||
+			(c.name == "timestamp" && typ.String() != exportTimestamp) {
 			return fmt.Errorf("%s column %s is %s, want %s", path, c.name, typ, c.kind)
 		}
 	}
@@ -281,6 +282,10 @@ func read(in input, out emit) error {
 	}
 	return fmt.Errorf("unknown source %q", in.Source)
 }
+
+// exportTimestamp is the timestamp's logical type: exportSource reads milliseconds, so a file in
+// micro- or nanoseconds would put every spot out of range.
+const exportTimestamp = "TIMESTAMP(isAdjustedToUTC=true,unit=MILLIS)"
 
 // exportColumns is the export's required schema: the columns exportRow reads, by physical type.
 var exportColumns = []struct {
