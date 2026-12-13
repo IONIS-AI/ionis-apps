@@ -138,6 +138,14 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	for _, m := range all {
 		seen[m] = true
 	}
+	if monthList != "all" {
+		for m := range parseList(monthList) {
+			if !seen[m] {
+				seen[m] = true
+				all = append(all, m)
+			}
+		}
+	}
 	for d := range l.SkipDaily {
 		if m := d[:min(7, len(d))]; !seen[m] {
 			seen[m] = true
@@ -161,12 +169,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		ms = all
 	} else {
 		for m := range parseList(monthList) {
-			ms = append(ms, m)
-			if _, ok := byMonth[m]; !ok {
-				if byMonth[m], err = l.plan(m); err != nil {
-					return err
-				}
-			}
+			ms = append(ms, m) // planned in the one scan above
 		}
 		sort.Strings(ms)
 	}
