@@ -74,12 +74,20 @@ func lines(r io.Reader, each func(n int, line string) error) error {
 }
 
 // readArchive reads one WSPRnet monthly CSV.
-func readArchive(r io.Reader, out emit) error {
+// readArchive reads a WSPRnet monthly archive. month, when given, is the UTC month its name says
+// it holds: a spot of another month means the file is under the wrong name, and it is refused
+// (the archives keep to their month: 2012-06, 2025-01 and 2026-04 checked, every row).
+func readArchive(r io.Reader, month string, out emit) error {
 	return lines(r, func(n int, line string) error {
 		s, reason := wspr.ArchiveSource(wspr.SplitArchiveLine(line))
 		where := s.ID
 		if where == "" {
 			where = "line " + strconv.Itoa(n)
+		}
+		if month != "" && reason == "" {
+			if got := s.Time.UTC().Format("2006-01"); got != month {
+				return fmt.Errorf("line %d is a spot of %s, in the archive of %s; the file is under the wrong name", n, got, month)
+			}
 		}
 		return out(item{src: s, reason: reason, where: where})
 	})
@@ -277,7 +285,7 @@ func read(in input, out emit) error {
 		defer f.Close()
 		defer z.Close()
 		if in.Source == srcArchive {
-			err = readArchive(z, out)
+			err = readArchive(z, in.Month, out)
 		} else {
 			err = readLive(z, in.Day, out)
 		}
