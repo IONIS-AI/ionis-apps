@@ -64,6 +64,8 @@ WSPR (Weak Signal Propagation Reporter) data processing applications:
 - wspr-live-ingest:   Load those files into wspr.bronze with ingest_log watermark
 - wsprdaemon-download: Fetch WsprDaemon's spots and noise, one settled day per request
 - wsprdaemon-ingest:  Load WsprDaemon's daily Parquet files (spots, noise) as served
+- wspr-reload:        Rebuild wspr.bronze from the archive, refetched and daily wspr.live
+                       files and the 2026-05 export, by the spec merge rule, into a new table
 
 wspr-live-download and wspr-live-ingest are the PRIMARY WSPR ingest path (wspr-backfill,
 which fetched and inserted in one step with no file kept, was removed). wsprnet's monthly CSV
@@ -253,6 +255,7 @@ fi
 %{_bindir}/wspr-live-ingest
 %{_bindir}/wsprdaemon-download
 %{_bindir}/wsprdaemon-ingest
+%{_bindir}/wspr-reload
 %{_unitdir}/wspr-download.service
 %{_unitdir}/wspr-download.timer
 %{_unitdir}/wspr-live-download.service
