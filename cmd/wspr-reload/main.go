@@ -151,6 +151,11 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			return err
 		}
 	}
+	// The manifests again, after the scan: a refetch file added or moved aside while the
+	// layout was being read is caught here, before anything is written.
+	if err := l.validate(); err != nil {
+		return fmt.Errorf("the layout changed while it was read: %w", err)
+	}
 	var ms []string
 	if monthList == "all" {
 		ms = all
@@ -204,6 +209,20 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	defer conn.Close()
 	for _, q := range t.ddl() {
 		if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
+			return err
+		}
+	}
+	// A target or staging table that existed already must be in the reload's shape before a
+	// row is staged, not found wrong only at merge.
+	for _, tb := range []struct {
+		name string
+		want []column
+	}{{t.Target, targetColumns}, {t.Stage, stageColumns}} {
+		cols, err := columnTypes(ctx, conn, tb.name)
+		if err != nil {
+			return err
+		}
+		if err := sameShape(tb.name, cols, tb.want); err != nil {
 			return err
 		}
 	}
