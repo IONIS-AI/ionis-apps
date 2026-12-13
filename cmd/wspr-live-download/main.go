@@ -53,6 +53,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -296,7 +297,7 @@ func countDays(ctx context.Context, client *http.Client, endpoint string, from, 
 }
 
 // fileRows counts the rows (non-empty lines) of a day file.
-func fileRows(path string) (int64, error) {
+func fileRows(ctx context.Context, path string) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -313,6 +314,9 @@ func fileRows(path string) (int64, error) {
 	for sc.Scan() {
 		if len(sc.Bytes()) > 0 {
 			n++
+		}
+		if n%(1<<16) == 0 && ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
 	}
 	return n, sc.Err()
@@ -352,7 +356,10 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		if _, err := os.Stat(path); err != nil {
 			continue
 		}
-		have, err := fileRows(path)
+		have, err := fileRows(ctx, path)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err != nil {
 			log.Printf("[%s] cannot count the rows of %s (%v): not verified", d.Format(time.DateOnly), path, err)
 			continue
@@ -372,6 +379,74 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		all = all[:limit]
 	}
 	return all, nil
+}
+
+// lostIDs counts the spot ids in the published day file at old that none of the pieces
+// hold. Ids are compared as sorted lists, not a map: a day is millions of spots.
+func lostIDs(ctx context.Context, old string, pieces []string) (int, error) {
+	var have []uint64
+	if err := eachID(ctx, old, true, func(id uint64) { have = append(have, id) }); err != nil {
+		return 0, err
+	}
+	var got []uint64
+	for _, p := range pieces {
+		if err := eachID(ctx, p, false, func(id uint64) { got = append(got, id) }); err != nil {
+			return 0, err
+		}
+	}
+	slices.Sort(have)
+	slices.Sort(got)
+	lost, j := 0, 0
+	for _, id := range have {
+		for j < len(got) && got[j] < id {
+			j++
+		}
+		if j == len(got) || got[j] != id {
+			lost++
+		}
+	}
+	return lost, nil
+}
+
+// eachID calls fn with the id of every row of a day file (gzipped) or piece (plain).
+func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return localError{err}
+	}
+	defer f.Close()
+	var r io.Reader = bufio.NewReaderSize(f, 1<<20)
+	if gzipped {
+		gz, err := gzip.NewReader(r)
+		if err != nil {
+			return localError{fmt.Errorf("%s: %w", path, err)}
+		}
+		defer gz.Close()
+		r = gz
+	}
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 1<<16), 1<<22)
+	n := 0
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var row struct {
+			ID uint64 `json:"id"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			return localError{fmt.Errorf("%s row %d: %w", path, n+1, err)}
+		}
+		fn(row.ID)
+		if n++; n%(1<<16) == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return localError{fmt.Errorf("%s: %w", path, err)}
+	}
+	return nil
 }
 
 // grownDay is a day the server holds more rows of than its file, and the rows the file holds.
@@ -652,6 +727,17 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 	if rows < atLeast {
 		return 0, 0, fmt.Errorf("got %d rows, fewer than the %d the file on disk holds: the file is kept", rows, atLeast)
 	}
+	if atLeast > 0 {
+		// More rows is not the same as every row: a spot the server has since dropped would
+		// be lost from the archive. The new answer must hold every id the file does.
+		lost, err := lostIDs(ctx, out, pieces)
+		if err != nil {
+			return 0, 0, err
+		}
+		if lost > 0 {
+			return 0, 0, fmt.Errorf("the answer lacks %d spots the file on disk holds: the file is kept", lost)
+		}
+	}
 	size, err := assemble(dir, base, out, pieces)
 	if err != nil {
 		return 0, 0, err
@@ -832,89 +918,98 @@ func main() {
 	}
 
 	var fetched, skipped, failed, total int64
-	// The regular window first, so -max-days is spent on current data before re-fetches.
-	days := []time.Time{}
+	// run fetches the days in order; it returns false when the run must stop (a signal, a
+	// failure on this machine, or -max-days reached). grown holds, for a day re-fetched
+	// because the server's count grew, the rows its file holds now.
+	grown := map[time.Time]int64{}
+	run := func(days []time.Time) bool {
+		for _, d := range days {
+			if ctx.Err() != nil {
+				log.Printf("interrupted — re-run to continue; completed days are already on disk")
+				return false
+			}
+			if *maxDays > 0 && int(fetched) >= *maxDays {
+				log.Printf("reached -max-days=%d; remaining days left for the next run", *maxDays)
+				return false
+			}
+
+			path := dayPath(*root, d)
+			_, statErr := os.Stat(path)
+			onDisk := statErr == nil
+			settling := !d.Before(settleFrom)
+
+			// The politeness rule: a complete day already on disk is final. Only the settle
+			// window, and a day the server's count shows has grown, are asked about again.
+			atLeast, isGrown := grown[d]
+			if onDisk && !settling && !*force && !isGrown {
+				skipped++
+				continue
+			}
+			if *dryRun {
+				reason := "missing"
+				if onDisk {
+					reason = "settling — would refresh"
+				}
+				log.Printf("[%s] would fetch (%s)", d.Format("2006-01-02"), reason)
+				fetched++
+				continue
+			}
+
+			rows, n, err := f.fetchDay(ctx, *root, d, atLeast)
+			if err != nil {
+				if ctx.Err() != nil {
+					log.Printf("interrupted — re-run to continue; completed days are already on disk")
+					return false
+				}
+				log.Printf("[%s] FAILED: %v", d.Format("2006-01-02"), err)
+				failed++
+				var le localError
+				if errors.As(err, &le) {
+					log.Printf("stopping: a failure on this machine will not clear by asking again")
+					return false
+				}
+				continue
+			}
+
+			fetched++
+			total += n
+			log.Printf("[%s] %s: %d rows (%.1f MB)", d.Format("2006-01-02"), filepath.Base(path), rows, float64(n)/1024/1024)
+		}
+		return true
+	}
+
+	// The regular window first, so current data never waits on the check of older days.
+	var days []time.Time
 	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
 		days = append(days, d)
 	}
-	grown := map[time.Time]int64{}
+	more := run(days)
+
+	// Then the days before the window: one grouped count, and a re-fetch of any day that
+	// has grown since its file was written.
 	switch {
-	case *verify <= 0:
+	case *verify <= 0 || !more:
 	case *startStr != "" || *endStr != "":
-		log.Printf("  verify:   not done (a -start/-end range run)")
+		log.Printf("verify: not done (a -start/-end range run)")
 	case *dryRun:
-		log.Printf("  verify:   not done (dry run: no requests)")
+		log.Printf("verify: not done (dry run: no requests)")
 	default:
-		from := settleFrom.AddDate(0, 0, -*verify)
-		g, err := f.grown(ctx, *root, from, settleFrom, *verifyMx)
+		from := start.AddDate(0, 0, -*verify)
+		g, err := f.grown(ctx, *root, from, start, *verifyMx)
 		if err != nil {
-			log.Printf("checking %s..%s against the server's day counts FAILED: %v", from.Format(time.DateOnly),
-				settleFrom.AddDate(0, 0, -1).Format(time.DateOnly), err)
-			failed++
-			var le localError
-			if errors.As(err, &le) {
-				log.Printf("stopping: a failure on this machine will not clear by asking again")
-				os.Exit(1)
+			if ctx.Err() == nil {
+				log.Printf("checking %s..%s against the server's day counts FAILED: %v", from.Format(time.DateOnly),
+					start.AddDate(0, 0, -1).Format(time.DateOnly), err)
+				failed++
 			}
-		}
-		for _, g := range g {
-			if g.Day.Before(start) {
-				days = append(days, g.Day)
-			}
-			grown[g.Day] = g.Have
-		}
-	}
-	for _, d := range days {
-		if ctx.Err() != nil {
-			log.Printf("interrupted — re-run to continue; completed days are already on disk")
 			break
 		}
-		if *maxDays > 0 && int(fetched) >= *maxDays {
-			log.Printf("reached -max-days=%d; remaining days left for the next run", *maxDays)
-			break
+		days = days[:0]
+		for _, gd := range g {
+			grown[gd.Day] = gd.Have
+			days = append(days, gd.Day)
 		}
-
-		path := dayPath(*root, d)
-		_, statErr := os.Stat(path)
-		onDisk := statErr == nil
-		settling := !d.Before(settleFrom)
-
-		// The politeness rule: a complete day already on disk is final. Only the settle
-		// window is worth asking about again.
-		_, isGrown := grown[d]
-		if onDisk && !settling && !*force && !isGrown {
-			skipped++
-			continue
-		}
-		if *dryRun {
-			reason := "missing"
-			if onDisk {
-				reason = "settling — would refresh"
-			}
-			log.Printf("[%s] would fetch (%s)", d.Format("2006-01-02"), reason)
-			fetched++
-			continue
-		}
-
-		rows, n, err := f.fetchDay(ctx, *root, d, grown[d])
-		if err != nil {
-			if ctx.Err() != nil {
-				log.Printf("interrupted — re-run to continue; completed days are already on disk")
-				break
-			}
-			log.Printf("[%s] FAILED: %v", d.Format("2006-01-02"), err)
-			failed++
-			var le localError
-			if errors.As(err, &le) {
-				log.Printf("stopping: a failure on this machine will not clear by asking again")
-				break
-			}
-			continue
-		}
-
-		fetched++
-		total += n
-		log.Printf("[%s] %s: %d rows (%.1f MB)", d.Format("2006-01-02"), filepath.Base(path), rows, float64(n)/1024/1024)
+		run(days)
 	}
 
 	log.Printf("---------------------------------------------------------")
