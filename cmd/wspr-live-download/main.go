@@ -161,14 +161,15 @@ func fetchPiece(ctx context.Context, client *http.Client, endpoint string, from,
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		err := fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		// A wait is returned from the headers alone, before any body is read, so it is
+		// kept even if the body never arrives.
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
-				return 0, &restError{err: err, rest: d}
+				return 0, &restError{err: fmt.Errorf("HTTP %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After")), rest: d}
 			}
 		}
-		return 0, err
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
 		return 0, fmt.Errorf("ClickHouse exception %s", code)
@@ -240,9 +241,9 @@ type fetcher struct {
 	delay      time.Duration
 	chunkHours int
 	minBackoff time.Duration // retry floor, independent of delay (minBackoff in production)
-	requested  bool      // a request has been sent this run, so the next one waits -delay
-	notBefore  time.Time // a Retry-After the server sent: no request of any day before it
-	statePath  string    // where notBefore is kept between runs ("" = not kept)
+	requested  bool          // a request has been sent this run, so the next one waits -delay
+	notBefore  time.Time     // a Retry-After the server sent: no request of any day before it
+	statePath  string        // where notBefore is kept between runs ("" = not kept)
 }
 
 const (
@@ -250,7 +251,8 @@ const (
 	notBeforeName = ".wspr-live-download.not-before"
 )
 
-// The not-before file holds "<endpoint> <RFC 3339 time>", so a rerun straight after a
+// The not-before file holds "<endpoint host> <RFC 3339 time>" (the host only: never a
+// path, and never credentials a URL might carry), so a rerun straight after a
 // Retry-After still waits it out. A time for another endpoint, in the past, or further off
 // than the clamp allows is ignored.
 // A missing file is no wait; one that exists but cannot be read is an error, because
@@ -267,7 +269,7 @@ func (f *fetcher) loadNotBefore() error {
 		return err
 	}
 	ep, when, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
-	if !ok || ep != f.endpoint {
+	if !ok || ep != endpointHost(f.endpoint) {
 		return nil
 	}
 	t, err := time.Parse(time.RFC3339, when)
@@ -280,19 +282,24 @@ func (f *fetcher) loadNotBefore() error {
 	return nil
 }
 
+// endpointHost is the key a wait is kept under: the endpoint's host, the same for lookup
+// and storage.
+func endpointHost(endpoint string) string {
+	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
+		return u.Host
+	}
+	return "endpoint"
+}
+
 // notBeforePath is one file per endpoint host, so one endpoint's wait never replaces
 // another's.
 func notBeforePath(root, endpoint string) string {
-	host := endpoint
-	if u, err := url.Parse(endpoint); err == nil && u.Host != "" {
-		host = u.Host
-	}
 	safe := strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
 			return r
 		}
 		return '_'
-	}, host)
+	}, endpointHost(endpoint))
 	return filepath.Join(root, notBeforeName+"."+safe)
 }
 
@@ -306,7 +313,7 @@ func (f *fetcher) saveNotBefore() error {
 		return err
 	}
 	tmp := tf.Name()
-	_, werr := fmt.Fprintf(tf, "%s %s\n", f.endpoint, f.notBefore.UTC().Format(time.RFC3339))
+	_, werr := fmt.Fprintf(tf, "%s %s\n", endpointHost(f.endpoint), f.notBefore.UTC().Format(time.RFC3339))
 	cerr := tf.Close()
 	if werr != nil || cerr != nil {
 		os.Remove(tmp)
@@ -327,14 +334,31 @@ var staging = regexp.MustCompile(`^[0-9]{2}\.jsonl\.gz\.(partial|piece)(-[0-9]+)
 // YYYY/MM/ depth only, so a nested archive with its own lock is never touched. Called
 // under the lock, so no other run on this archive is using them.
 func reclaim(root string) {
-	matches, _ := filepath.Glob(filepath.Join(root, "[0-9][0-9][0-9][0-9]", "[0-9][0-9]", "*"))
-	for _, p := range matches {
-		fi, err := os.Lstat(p)
-		if err != nil || !fi.Mode().IsRegular() || !staging.MatchString(filepath.Base(p)) {
-			continue
+	digits := regexp.MustCompile(`^[0-9]+$`)
+	// Real directories only, named from the literal root (no pattern matching on it), so
+	// clean-up never follows a link or reaches a neighbouring archive.
+	subdirs := func(dir string, n int) []string {
+		ents, _ := os.ReadDir(dir)
+		var out []string
+		for _, e := range ents {
+			if e.Type().IsDir() && len(e.Name()) == n && digits.MatchString(e.Name()) {
+				out = append(out, filepath.Join(dir, e.Name()))
+			}
 		}
-		if os.Remove(p) == nil {
-			log.Printf("  removed %s, left by an interrupted run", p)
+		return out
+	}
+	for _, y := range subdirs(root, 4) {
+		for _, m := range subdirs(y, 2) {
+			ents, _ := os.ReadDir(m)
+			for _, e := range ents {
+				if !e.Type().IsRegular() || !staging.MatchString(e.Name()) {
+					continue
+				}
+				p := filepath.Join(m, e.Name())
+				if os.Remove(p) == nil {
+					log.Printf("  removed %s, left by an interrupted run", p)
+				}
+			}
 		}
 	}
 }
