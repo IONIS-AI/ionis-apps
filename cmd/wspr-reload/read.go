@@ -263,9 +263,21 @@ func read(in input, out emit) error {
 		defer f.Close()
 		defer z.Close()
 		if in.Source == srcArchive {
-			return readArchive(z, out)
+			err = readArchive(z, out)
+		} else {
+			err = readLive(z, out)
 		}
-		return readLive(z, out)
+		if err != nil {
+			return err
+		}
+		// The open file stays the planned one while it is read, but a newer copy may have been
+		// renamed over the path meanwhile. Then what was read is already old: refused, so the
+		// input is not recorded and the next run stages the new copy.
+		fi, err := os.Stat(in.Path)
+		if err != nil {
+			return err
+		}
+		return same(in, fi)
 	}
 	return fmt.Errorf("unknown source %q", in.Source)
 }

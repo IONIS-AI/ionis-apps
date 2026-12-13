@@ -200,6 +200,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		return err
 	}
 	want := map[uint64]bool{}
+	byPath := map[string][]input{}
 	for _, m := range all {
 		p, err := l.plan(m)
 		if err != nil {
@@ -207,6 +208,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		}
 		for _, in := range p {
 			want[in.Key()] = true
+			byPath[in.Path] = append(byPath[in.Path], in)
 		}
 	}
 	// The files were read twice, for this run and for the whole plan: one replaced in between
@@ -238,6 +240,34 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			}
 		}
 	}
+	// The replacement of a retired input joins this run before the old entry goes, whatever
+	// months were asked for: _plan then never lacks a file the layout lists, even if this run
+	// stops between the two steps. A retired key with no plan entry (or no file at its path any
+	// more, a skipped day, say) has nothing to stand in for it, and is dropped as the layout says.
+	paths, err := planPaths(ctx, conn, t)
+	if err != nil {
+		return err
+	}
+	inRun := map[uint64]bool{}
+	for _, in := range ins {
+		inRun[in.Key()] = true
+	}
+	for k := range retire {
+		p, ok := paths[k]
+		if !ok && (staged[k] || rejected[k]) {
+			return fmt.Errorf("%s holds rows of input %d, which is unfinished, unplanned and no longer listed; stage into a new target", t.Target, k)
+		}
+		for _, in := range byPath[p] {
+			if !inRun[in.Key()] && !done[in.Key()] {
+				log.Printf("%s changed; its new copy is staged in this run", p)
+				ins = append(ins, in)
+				inRun[in.Key()] = true
+			}
+		}
+	}
+	if err := writePlan(ctx, conn, t, ins); err != nil {
+		return err
+	}
 	for k := range retire {
 		log.Printf("retiring unfinished input %d, which the current layout no longer lists", k)
 		for _, table := range []string{t.Stage, t.Rejects, t.Plan} {
@@ -245,9 +275,6 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 				return err
 			}
 		}
-	}
-	if err := writePlan(ctx, conn, t, ins); err != nil {
-		return err
 	}
 	var todo []input
 	for _, in := range ins {
@@ -327,6 +354,24 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		return first
 	}
 	return ctx.Err()
+}
+
+// planPaths maps each planned input to its file's path.
+func planPaths(ctx context.Context, conn *ch.Client, t tables) (map[uint64]string, error) {
+	var in proto.ColUInt64
+	var path proto.ColStr
+	out := map[uint64]string{}
+	err := conn.Do(ctx, ch.Query{Body: "SELECT input, any(path) AS path FROM " + t.Plan + " GROUP BY input",
+		Result: proto.Results{{Name: "input", Data: &in}, {Name: "path", Data: &path}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < in.Rows(); i++ {
+				out[in.Row(i)] = path.Row(i)
+			}
+			in.Reset()
+			path.Reset()
+			return nil
+		}})
+	return out, err
 }
 
 func keys(ctx context.Context, conn *ch.Client, q string) (map[uint64]bool, error) {
@@ -622,7 +667,8 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 // not done and load it twice). The lock is a file in the temp folder, held with flock, and
 // released by the kernel if the run dies.
 func lockTarget(t tables) (func(), error) {
-	p := filepath.Join(os.TempDir(), "wspr-reload-"+t.Target+".lock")
+	// A fixed folder, not os.TempDir(): two runs with different TMPDIRs must meet the same file.
+	p := filepath.Join("/tmp", "wspr-reload-"+t.Target+".lock")
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
