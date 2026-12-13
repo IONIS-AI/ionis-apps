@@ -170,7 +170,7 @@ func TestExportRowsUndoBronzesWraps(t *testing.T) {
 func TestLiveLinesThatAreNotSpotsAreCounted(t *testing.T) {
 	in := strings.Join([]string{
 		`{"id":13845390295,"t":"2026-12-11 00:00:00","rx_sign":"DL2NL\/1","rx_loc":"JO31","snr":1,"frequency":7040090,"tx_sign":"DL2NL","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
-		`__exception__`,
+		`{"id":`,
 		`{"id":2,"t":"yesterday","frequency":1}`,
 		`{"id":3,"t":"2026-12-11 00:00:00","rx_sign":"A","rx_loc":"JO31","snr":1,"frequency":-7040090,"tx_sign":"B","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
 		``,
@@ -236,5 +236,66 @@ func TestMergeSQLOrdersByTheRule(t *testing.T) {
 		if !strings.Contains(q, want) {
 			t.Errorf("merge SQL lacks %q:\n%s", want, q)
 		}
+	}
+}
+
+func TestALiveFileHoldingAServerErrorIsRefused(t *testing.T) {
+	for _, bad := range []string{
+		`__exception__`,
+		`Code: 159. DB::Exception: Timeout exceeded: elapsed 15.0 seconds. (TIMEOUT_EXCEEDED)`,
+	} {
+		in := `{"id":1,"t":"2026-12-11 00:00:00","rx_sign":"A","rx_loc":"JO31","snr":1,"frequency":7040090,"tx_sign":"B","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}` + "\n" + bad + "\n"
+		err := readLive(strings.NewReader(in), func(item) error { return nil })
+		if err == nil || !strings.Contains(err.Error(), "server error") {
+			t.Errorf("%q: got %v, want the file refused", bad, err)
+		}
+	}
+}
+
+func TestANamedFolderThatIsNotThereIsRefused(t *testing.T) {
+	root := t.TempDir()
+	for _, l := range []layout{
+		{ArchiveDir: filepath.Join(root, "nope")},
+		{DailyDir: filepath.Join(root, "nope")},
+		{RefetchDirs: []string{filepath.Join(root, "nope")}},
+		{Export: filepath.Join(root, "nope.parquet")},
+	} {
+		if err := l.validate(); err == nil {
+			t.Errorf("%+v: validated", l)
+		}
+	}
+}
+
+func TestARefetchFolderMustMatchItsManifest(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "refetch")
+	man := dir + ".days"
+	write := func(s string) {
+		if err := os.WriteFile(man, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch(t, filepath.Join(dir, "2025", "01", "13.jsonl.gz"))
+	l := layout{RefetchDirs: []string{dir}}
+
+	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "no manifest") {
+		t.Errorf("no manifest: %v", err)
+	}
+	write("2025-01-13\n2025-09-22\n")
+	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "have no file yet") {
+		t.Errorf("a listed day missing: %v", err)
+	}
+	write("2025-09-22\n")
+	touch(t, filepath.Join(dir, "2025", "09", "22.jsonl.gz"))
+	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "does not list") {
+		t.Errorf("an unlisted file: %v", err)
+	}
+	write("2025-01-13\n2025-09-22\n")
+	if err := l.validate(); err != nil {
+		t.Errorf("complete: %v", err)
+	}
+	write("2025-1-13\n")
+	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "not YYYY-MM-DD") {
+		t.Errorf("a bad line: %v", err)
 	}
 }

@@ -99,6 +99,11 @@ func readLive(r io.Reader, out emit) error {
 		var v liveRow
 		where := "line " + strconv.Itoa(n)
 		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			// wspr.live's server writes its error into a body it has already started with a 200
+			// (spec OURS-11): the day is cut short, not one bad spot. The file is refused.
+			if strings.Contains(line, "__exception__") || strings.HasPrefix(strings.TrimSpace(line), "Code: ") {
+				return fmt.Errorf("%s: the file holds a wspr.live server error, so the day is cut short; fetch it again", where)
+			}
 			return out(item{reason: "json invalid", where: where})
 		}
 		if v.ID != "" {

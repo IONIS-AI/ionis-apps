@@ -107,6 +107,89 @@ func (l layout) plan(month string) ([]input, error) {
 	return ins, nil
 }
 
+// validate checks the layout once, before any month is planned. A folder that is named must
+// exist: a mistyped or unmounted -refetch-dir would otherwise read as a source with no files,
+// and the reload would pass its checks without that source. A month folder inside a root may be
+// absent; the root may not.
+//
+// Each refetch folder must have its manifest beside it, <folder>.days: one YYYY-MM-DD per line,
+// the days that fetch was asked for. Every listed day must have its file and every file must be
+// listed, so a reload never runs on a batch still being fetched, nor reads a day nobody asked for.
+func (l layout) validate() error {
+	roots := append([]string{l.ArchiveDir, l.DailyDir}, l.RefetchDirs...)
+	for _, r := range roots {
+		if r == "" {
+			continue
+		}
+		fi, err := os.Stat(r)
+		if err != nil {
+			return fmt.Errorf("source folder: %w", err)
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("source folder %s is not a folder", r)
+		}
+	}
+	if l.Export != "" {
+		if _, err := os.Stat(l.Export); err != nil {
+			return fmt.Errorf("export: %w", err)
+		}
+	}
+	for _, dir := range l.RefetchDirs {
+		if err := checkManifest(dir); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var manifestDayRe = regexp.MustCompile(`^([0-9]{4})-(0[1-9]|1[0-2])-([0-3][0-9])$`)
+
+func checkManifest(dir string) error {
+	man := strings.TrimRight(dir, string(filepath.Separator)) + ".days"
+	b, err := os.ReadFile(man)
+	if err != nil {
+		return fmt.Errorf("refetch folder %s has no manifest: %w", dir, err)
+	}
+	listed := map[string]bool{}
+	for n, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		m := manifestDayRe.FindStringSubmatch(line)
+		if m == nil {
+			return fmt.Errorf("%s line %d: %q is not YYYY-MM-DD", man, n+1, line)
+		}
+		listed[filepath.Join(m[1], m[2], m[3]+".jsonl.gz")] = true
+	}
+	if len(listed) == 0 {
+		return fmt.Errorf("%s lists no days", man)
+	}
+	var missing []string
+	for rel := range listed {
+		fi, err := os.Stat(filepath.Join(dir, rel))
+		if err != nil || !fi.Mode().IsRegular() {
+			missing = append(missing, rel)
+		}
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		return fmt.Errorf("refetch folder %s: %d of the %d days in %s have no file yet (first: %s); wait for the fetch to finish",
+			dir, len(missing), len(listed), filepath.Base(man), missing[0])
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "[0-9][0-9][0-9][0-9]", "[0-1][0-9]", "[0-3][0-9].jsonl.gz"))
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		rel, _ := filepath.Rel(dir, f)
+		if !listed[rel] {
+			return fmt.Errorf("refetch folder %s holds %s, which %s does not list", dir, rel, filepath.Base(man))
+		}
+	}
+	return nil
+}
+
 func dayFiles(root, month string) ([]input, error) {
 	dir := filepath.Join(root, month[:4], month[5:])
 	ents, err := os.ReadDir(dir)

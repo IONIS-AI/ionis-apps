@@ -108,6 +108,9 @@ func main() {
 }
 
 func runStage(ctx context.Context, cfg config, t tables, l layout, monthList string, dryRun bool) error {
+	if err := l.validate(); err != nil {
+		return err
+	}
 	var ms []string
 	if monthList == "all" {
 		var err error
@@ -160,15 +163,52 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	if err != nil {
 		return err
 	}
+	rejected, err := keys(ctx, conn, "SELECT DISTINCT input FROM "+t.Rejects)
+	if err != nil {
+		return err
+	}
+	// EVERY INPUT ALREADY IN THE TABLES MUST STILL BE AN INPUT. A newer refetch of a day, a
+	// day added to -skip-daily, or a file gone from disk leaves the old copy's rows staged,
+	// and the merge would read them beside their replacement. The whole plan is compared, not
+	// only this run's months, so staging a few months at a time still sees every one.
+	all, err := l.months()
+	if err != nil {
+		return err
+	}
+	want := map[uint64]bool{}
+	for _, m := range all {
+		p, err := l.plan(m)
+		if err != nil {
+			return err
+		}
+		for _, in := range p {
+			want[in.Key()] = true
+		}
+	}
+	for _, have := range []map[uint64]bool{done, staged, rejected} {
+		for k := range have {
+			if !want[k] {
+				return fmt.Errorf("%s holds input %d, which the current layout no longer lists (replaced, skipped or gone); stage into a new target", t.Target, k)
+			}
+		}
+	}
 	var todo []input
 	for _, in := range ins {
 		k := in.Key()
 		if done[k] {
 			continue
 		}
-		if staged[k] { // an earlier run stopped inside this input
-			log.Printf("removing the partial rows of %s", in.Path)
-			q := fmt.Sprintf("DELETE FROM %s WHERE input = %d", t.Stage, k)
+		// An earlier run stopped inside this input: its rows and any reject counts it wrote
+		// go, since the input is read again from the start and records them again.
+		for _, part := range []struct {
+			table string
+			has   bool
+		}{{t.Stage, staged[k]}, {t.Rejects, rejected[k]}} {
+			if !part.has {
+				continue
+			}
+			log.Printf("removing the partial %s of %s", part.table, in.Path)
+			q := fmt.Sprintf("DELETE FROM %s WHERE input = %d", part.table, k)
 			if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
 				return err
 			}
@@ -259,6 +299,27 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 	return out, err
 }
 
+// fingerprint is one id range's count and hash sums (sums wrap, the same on both sides).
+type fingerprint struct{ n, a, b uint64 }
+
+func fingerprints(ctx context.Context, conn *ch.Client, q string) (map[uint64]fingerprint, error) {
+	var p, n, a, b proto.ColUInt64
+	out := map[uint64]fingerprint{}
+	err := conn.Do(ctx, ch.Query{Body: q,
+		Result: proto.Results{{Name: "p", Data: &p}, {Name: "n", Data: &n}, {Name: "a", Data: &a}, {Name: "b", Data: &b}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < p.Rows(); i++ {
+				out[p.Row(i)] = fingerprint{n.Row(i), a.Row(i), b.Row(i)}
+			}
+			p.Reset()
+			n.Reset()
+			a.Reset()
+			b.Reset()
+			return nil
+		}})
+	return out, err
+}
+
 // rowHash is the last tie-break inside one input: the lowest hash of the row's values.
 const rowHash = "cityHash64(timestamp, reporter, reporter_grid, snr, frequency, callsign, grid, power, drift, distance, azimuth, band, version, code)"
 
@@ -335,8 +396,6 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s"},
 		{"staged inputs with no record (a partial load)",
 			"SELECT count() AS v FROM (SELECT DISTINCT input FROM " + t.Stage + ") WHERE input NOT IN (SELECT input FROM " + t.Inputs + ")"},
-		{"target ids held more than once",
-			"SELECT toUInt64(count() - uniqExact(id)) AS v FROM " + t.Target},
 	}
 	for _, c := range checks {
 		n, err := one(c.q)
@@ -348,17 +407,44 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 			bad = append(bad, c.what)
 		}
 	}
-	staged, err := one("SELECT toUInt64(uniqExact(id)) AS v FROM " + t.Stage)
+	// THE TARGET HOLDS EXACTLY THE STAGED IDS, ONCE EACH. Checked per id range of 10^8, on a
+	// fingerprint: the number of ids and two independent 64-bit hash sums. A missing id, an
+	// extra one or a duplicate changes the count or both sums; a missing id and an extra one
+	// together still change the sums. Each range's distinct staged ids are read from its own
+	// staging partition, and the target is read once, grouped, so neither side ever holds
+	// billions of ids at once (uniqExact over the whole table would).
+	tgt, err := fingerprints(ctx, conn, "SELECT toUInt64(intDiv(id, 100000000)) AS p, count() AS n, "+
+		"sum(cityHash64(id)) AS a, sum(sipHash64(id)) AS b FROM "+t.Target+" GROUP BY p")
 	if err != nil {
 		return err
 	}
-	target, err := one("SELECT count() AS v FROM " + t.Target)
+	parts, err := uint64s(ctx, conn, "SELECT DISTINCT toUInt64(intDiv(id, 100000000)) AS v FROM "+t.Stage+" ORDER BY v")
 	if err != nil {
 		return err
 	}
-	log.Printf("distinct ids staged %d, target rows %d", staged, target)
-	if staged != target {
-		bad = append(bad, "target rows are not the distinct staged ids")
+	var wrong []string
+	var ids uint64
+	for _, p := range parts {
+		st, err := fingerprints(ctx, conn, fmt.Sprintf("SELECT toUInt64(%d) AS p, count() AS n, "+
+			"sum(cityHash64(id)) AS a, sum(sipHash64(id)) AS b FROM (SELECT DISTINCT id FROM %s WHERE intDiv(id, 100000000) = %d)",
+			p, t.Stage, p))
+		if err != nil {
+			return err
+		}
+		ids += st[p].n
+		if st[p] != tgt[p] {
+			wrong = append(wrong, fmt.Sprintf("%d00000000.. (staged %d ids, target %d rows)", p, st[p].n, tgt[p].n))
+		}
+		delete(tgt, p)
+	}
+	for p, f := range tgt {
+		wrong = append(wrong, fmt.Sprintf("%d00000000.. (target %d rows, nothing staged)", p, f.n))
+	}
+	log.Printf("%-48s %d of %d", "id ranges whose ids differ from the staged ids", len(wrong), len(parts))
+	log.Printf("distinct ids staged %d", ids)
+	if len(wrong) > 0 {
+		sort.Strings(wrong)
+		bad = append(bad, "the target's ids are not the staged ids in "+strings.Join(wrong, ", "))
 	}
 	if len(bad) > 0 {
 		return errors.New(strings.Join(bad, "; "))
