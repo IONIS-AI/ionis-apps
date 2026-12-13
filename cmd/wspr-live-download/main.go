@@ -88,6 +88,8 @@ const (
 	minRetryAfter = time.Minute
 	maxRetryAfter = time.Hour
 	attempts      = 3
+	// A window that ended this long ago no longer gains rows: its count must match exactly.
+	settledAfter = time.Hour
 	// A retry waits at least this, times the attempt squared, even with -delay 0.
 	minBackoff = 10 * time.Second
 )
@@ -462,9 +464,14 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 				started = time.Now()
 				piece, n, err = f.onePiece(ctx, from, to, dir, base)
 			}
-			if err == nil && n < count {
+			// A closed window (ended over an hour ago, after the late uploads) must match its
+			// count exactly. One still filling may have grown since the count, so there fewer
+			// rows than counted is the failure; that day is in the settle window and is asked
+			// for again on later nights, when the exact rule applies.
+			closed := started.Sub(to) > settledAfter
+			if err == nil && (n < count || (closed && n != count)) {
 				os.Remove(piece)
-				err = fmt.Errorf("got %d rows; the server counted %d just before: the answer was cut short", n, count)
+				err = fmt.Errorf("got %d rows; the server counted %d just before: the answer is not the whole window", n, count)
 			}
 			var re *restError
 			if errors.As(err, &re) {
