@@ -87,6 +87,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *dryRun && *step != "stage" {
+		log.Fatal("-dry-run is for -step stage only; merge and check have no dry run")
+	}
 	var err error
 	switch *step {
 	case "stage":
@@ -131,6 +134,9 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		p, err := l.plan(m)
 		if err != nil {
 			return err
+		}
+		if len(p) == 0 {
+			return fmt.Errorf("month %s has no inputs in any source folder", m)
 		}
 		ins = append(ins, p...)
 	}
@@ -185,7 +191,11 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			want[in.Key()] = true
 		}
 	}
-	for _, have := range []map[uint64]bool{done, staged, rejected} {
+	planned, err := keys(ctx, conn, "SELECT DISTINCT input FROM "+t.Plan)
+	if err != nil {
+		return err
+	}
+	for _, have := range []map[uint64]bool{done, staged, rejected, planned} {
 		for k := range have {
 			if !want[k] {
 				return fmt.Errorf("%s holds input %d, which the current layout no longer lists (replaced, skipped or gone); stage into a new target", t.Target, k)
@@ -512,6 +522,11 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 	}
 	var stored, recomputed []string
 	for _, c := range cols {
+		if c.name == "timestamp" { // an instant, not a wall-clock string: the same in any time zone
+			stored = append(stored, "toString(toUnixTimestamp(timestamp))")
+			recomputed = append(recomputed, "toString(toUnixTimestamp(CAST(timestamp AS "+c.typ+")))")
+			continue
+		}
 		stored = append(stored, "toString("+c.name+")")
 		recomputed = append(recomputed, "toString(CAST("+c.name+" AS "+c.typ+"))")
 	}

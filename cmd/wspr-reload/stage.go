@@ -35,7 +35,7 @@ func (t tables) ddl() []string {
     distance UInt32, azimuth UInt16, band Int32, mode FixedString(8),
     version String, code Int8, column_count UInt8,
     source LowCardinality(String) COMMENT 'the input the row came from'
-) ENGINE = MergeTree PARTITION BY toYYYYMM(timestamp) ORDER BY (timestamp, band, callsign)`,
+) ENGINE = MergeTree PARTITION BY toYYYYMM(timestamp, 'UTC') ORDER BY (timestamp, band, callsign)`,
 		`CREATE TABLE IF NOT EXISTS ` + t.Stage + ` (
     id UInt64, timestamp DateTime,
     reporter FixedString(16), reporter_grid FixedString(8), snr Int8, frequency UInt64,

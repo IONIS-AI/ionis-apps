@@ -164,6 +164,11 @@ func exportSource(e exportRow) item {
 		freq = strconv.FormatInt(int64(e.Frequency), 10)
 	}
 	code := strconv.FormatInt(int64(int8(uint8(e.Code))), 10)
+	// wspr-turbo stored the source's -1 as 0 (spec OURS-3), and the source has used 0 only
+	// through 2020: a 0 after 2020 is a lost -1.
+	if e.Code == 0 && time.UnixMilli(e.Timestamp).UTC().Year() > 2020 {
+		code = "-1"
+	}
 	if e.Code > math.MaxUint8 {
 		code = strconv.FormatUint(uint64(e.Code), 10) // not a byte: let the converter reject it
 	}
@@ -191,6 +196,18 @@ func readExport(path string, out emit) error {
 	pf, err := parquet.OpenFile(f, fi.Size())
 	if err != nil {
 		return err
+	}
+	// The reader fills a column the file lacks with zeros, which would stage invented values.
+	// Every column read must be in the file, with the physical type bronze exported.
+	for _, c := range exportColumns {
+		leaf, ok := pf.Schema().Lookup(c.name)
+		if !ok {
+			return fmt.Errorf("%s has no column %s", path, c.name)
+		}
+		typ := leaf.Node.Type()
+		if typ.Kind().String() != c.kind || (c.length > 0 && typ.Length() != c.length) {
+			return fmt.Errorf("%s column %s is %s, want %s", path, c.name, typ, c.kind)
+		}
 	}
 	rd := parquet.NewGenericReader[exportRow](pf)
 	defer rd.Close()
@@ -251,4 +268,16 @@ func read(in input, out emit) error {
 		return readLive(z, out)
 	}
 	return fmt.Errorf("unknown source %q", in.Source)
+}
+
+// exportColumns is the export's required schema: the columns exportRow reads, by physical type.
+var exportColumns = []struct {
+	name, kind string
+	length     int
+}{
+	{"id", "INT64", 0}, {"timestamp", "INT64", 0}, {"reporter", "FIXED_LEN_BYTE_ARRAY", 16},
+	{"reporter_grid", "FIXED_LEN_BYTE_ARRAY", 8}, {"snr", "INT32", 0}, {"frequency", "INT64", 0},
+	{"callsign", "FIXED_LEN_BYTE_ARRAY", 16}, {"grid", "FIXED_LEN_BYTE_ARRAY", 8}, {"power", "INT32", 0},
+	{"drift", "INT32", 0}, {"distance", "INT32", 0}, {"azimuth", "INT32", 0}, {"band", "INT32", 0},
+	{"version", "FIXED_LEN_BYTE_ARRAY", 8}, {"code", "INT32", 0},
 }

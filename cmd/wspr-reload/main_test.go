@@ -418,3 +418,53 @@ func TestAManifestDayUnderASymlinkedFolderIsNotAFile(t *testing.T) {
 		t.Error("a day under a symlinked month passed the manifest")
 	}
 }
+
+func TestAnExportCodeOfZeroAfter2020IsALostMinusOne(t *testing.T) {
+	at := func(y int) int64 { return int64(y-1970) * 365 * 86400 * 1000 }
+	if c := exportSource(exportRow{Timestamp: at(2026), Code: 0}).src.Code; c != "-1" {
+		t.Errorf("2026 code 0 gave %q, want -1", c)
+	}
+	if c := exportSource(exportRow{Timestamp: at(2015), Code: 0}).src.Code; c != "0" {
+		t.Errorf("2015 code 0 gave %q, want 0", c)
+	}
+}
+
+func TestAnExportMissingAColumnIsRefused(t *testing.T) {
+	type short struct {
+		ID        uint64 `parquet:"id"`
+		Timestamp int64  `parquet:"timestamp"`
+	}
+	p := filepath.Join(t.TempDir(), "e.parquet")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[short](f)
+	if _, err := w.Write([]short{{ID: 1, Timestamp: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	err = readExport(p, func(item) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "has no column") {
+		t.Errorf("an export without its columns: %v", err)
+	}
+}
+
+func TestAMonthUnderASymlinkIsNotPlanned(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "elsewhere")
+	touch(t, filepath.Join(real, "13.jsonl.gz"))
+	d := filepath.Join(root, "d")
+	if err := os.MkdirAll(filepath.Join(d, "2025"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(d, "2025", "01")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dayFiles(d, "2025-01"); err == nil {
+		t.Error("a symlinked month was read")
+	}
+}
