@@ -332,8 +332,14 @@ func fileRows(ctx context.Context, path string) (int64, error) {
 // month's re-fetch, and the days left for later nights are the newest, which stay in
 // the window longest.
 func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]grownDay, error) {
-	if !from.Before(to) {
-		return nil, nil
+	var onDisk []time.Time
+	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
+		if _, err := os.Stat(dayPath(root, d)); err == nil {
+			onDisk = append(onDisk, d)
+		}
+	}
+	if len(onDisk) == 0 {
+		return nil, nil // nothing to compare: no request
 	}
 	if err := f.wait(ctx); err != nil {
 		return nil, err
@@ -351,11 +357,8 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		return nil, err
 	}
 	var all []grownDay
-	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
+	for _, d := range onDisk {
 		path := dayPath(root, d)
-		if _, err := os.Stat(path); err != nil {
-			continue
-		}
 		have, err := fileRows(ctx, path)
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -433,12 +436,16 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 			continue
 		}
 		var row struct {
-			ID uint64 `json:"id"`
+			ID json.Number `json:"id"` // ClickHouse may quote a 64-bit integer
 		}
 		if err := json.Unmarshal(line, &row); err != nil {
 			return localError{fmt.Errorf("%s row %d: %w", path, n+1, err)}
 		}
-		fn(row.ID)
+		id, err := strconv.ParseUint(row.ID.String(), 10, 64)
+		if err != nil {
+			return localError{fmt.Errorf("%s row %d: id %q: %w", path, n+1, row.ID, err)}
+		}
+		fn(id)
 		if n++; n%(1<<16) == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -988,7 +995,7 @@ func main() {
 	// Then the days before the window: one grouped count, and a re-fetch of any day that
 	// has grown since its file was written.
 	switch {
-	case *verify <= 0 || !more:
+	case *verify <= 0 || !more || (*maxDays > 0 && int(fetched) >= *maxDays):
 	case *startStr != "" || *endStr != "":
 		log.Printf("verify: not done (a -start/-end range run)")
 	case *dryRun:

@@ -573,3 +573,31 @@ func TestARefetchKeepsEverySpotTheFileHolds(t *testing.T) {
 		t.Errorf("the file changed: %v", got)
 	}
 }
+
+// No older file on disk: nothing to compare, so nothing is asked.
+func TestNoFilesNoCountRequest(t *testing.T) {
+	s := &fakeServer{days: "2025-09-26\t4\n"}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), t.TempDir(), day, day.AddDate(0, 0, 30), 0)
+	if err != nil || len(got) != 0 || s.counts != 0 {
+		t.Errorf("grown %v, %v, %d requests: want nothing asked", got, err, s.counts)
+	}
+}
+
+// ClickHouse may send a 64-bit id quoted; both forms are the same spot.
+func TestQuotedAndPlainIDsAreTheSameSpot(t *testing.T) {
+	dir := t.TempDir()
+	plain, quoted := filepath.Join(dir, "plain"), filepath.Join(dir, "quoted")
+	os.WriteFile(plain, []byte(`{"id":13845390295,"t":"x"}`+"\n"), 0o644)
+	os.WriteFile(quoted, []byte(`{"id":"13845390295","t":"x"}`+"\n"), 0o644)
+	var got []uint64
+	for _, p := range []string{plain, quoted} {
+		if err := eachID(context.Background(), p, false, func(id uint64) { got = append(got, id) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 2 || got[0] != 13845390295 || got[1] != got[0] {
+		t.Errorf("ids %v", got)
+	}
+}
