@@ -328,3 +328,14 @@ func TestWaitFileHoldsHostOnly(t *testing.T) {
 		t.Fatalf("same host did not see the wait: %v", err)
 	}
 }
+
+func TestEndpointHostOneSpelling(t *testing.T) {
+	for _, ep := range []string{"https://db1.wspr.live", "https://DB1.wspr.live:443", "https://db1.wspr.live/"} {
+		if h := endpointHost(ep); h != "db1.wspr.live" {
+			t.Errorf("%s -> %s", ep, h)
+		}
+	}
+	if h := endpointHost("https://db1.wspr.live:8443"); h != "db1.wspr.live:8443" {
+		t.Errorf("non-default port dropped: %s", h)
+	}
+}
