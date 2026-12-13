@@ -3,6 +3,7 @@ package main
 import (
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -26,12 +27,20 @@ type fakeServer struct {
 	counts   int      // count requests answered
 	answer   func(n int, from, to string) (status int, header http.Header, body string)
 	count    func(from string) string // the count answer; default "3", the rows rowsFor makes
+	days     string                   // the grouped day-count answer
 }
 
 func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m := window.FindStringSubmatch(r.URL.Query().Get("query"))
 	if m == nil {
 		http.Error(w, "no window", 400)
+		return
+	}
+	if strings.Contains(r.URL.Query().Get("query"), "GROUP BY d") {
+		s.mu.Lock()
+		s.counts++
+		s.mu.Unlock()
+		io.WriteString(w, s.days)
 		return
 	}
 	if strings.Contains(r.URL.Query().Get("query"), "count()") {
@@ -118,7 +127,7 @@ func TestDayInFourPieces(t *testing.T) {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	root := t.TempDir()
-	rows, size, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	rows, size, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,7 +164,7 @@ func TestServerStoppedMidAnswerIsNotADay(t *testing.T) {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	root := t.TempDir()
-	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0)
 	if err == nil || !strings.Contains(err.Error(), "not a JSON row") {
 		t.Fatalf("want a not-a-JSON-row failure, got %v", err)
 	}
@@ -181,7 +190,7 @@ func TestRetryRecoversThePiece(t *testing.T) {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	root := t.TempDir()
-	rows, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	rows, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +206,7 @@ func TestRowOutsideThePieceFails(t *testing.T) {
 	}}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day, 0)
 	if err == nil || !strings.Contains(err.Error(), "outside") {
 		t.Fatalf("want an outside-the-window failure, got %v", err)
 	}
@@ -209,7 +218,7 @@ func TestHeaderExceptionFails(t *testing.T) {
 	}}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day, 0)
 	if err == nil || !strings.Contains(err.Error(), "ClickHouse exception 159") {
 		t.Fatalf("got %v", err)
 	}
@@ -261,7 +270,7 @@ func TestRetryAfterOutlivesTheLastAttempt(t *testing.T) {
 	f := newFetcher(ts.URL, 24)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, _, err := f.fetchDay(ctx, t.TempDir(), day)
+	_, _, err := f.fetchDay(ctx, t.TempDir(), day, 0)
 	if err == nil {
 		t.Fatal("want a failure")
 	}
@@ -365,7 +374,7 @@ func TestCleanCutIsRefusedByTheCount(t *testing.T) {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	root := t.TempDir()
-	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0)
 	if err == nil || !strings.Contains(err.Error(), "not the whole window") {
 		t.Fatalf("want a not-the-whole-window failure, got %v", err)
 	}
@@ -384,11 +393,11 @@ func TestRowsBeyondTheCount(t *testing.T) {
 	ts := httptest.NewServer(s)
 	defer ts.Close()
 	today := time.Now().UTC().Truncate(24 * time.Hour)
-	rows, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), today)
+	rows, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), today, 0)
 	if err != nil || rows != 3 {
 		t.Fatalf("filling window: rows %d, err %v", rows, err)
 	}
-	_, _, err = newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	_, _, err = newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day, 0)
 	if err == nil || !strings.Contains(err.Error(), "not the whole window") {
 		t.Fatalf("closed window with rows beyond its count: got %v", err)
 	}
@@ -399,11 +408,208 @@ func TestCountNotANumberFails(t *testing.T) {
 	s := &fakeServer{count: func(string) string { return "Code: 159. DB::Exception" }}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day, 0)
 	if err == nil || !strings.Contains(err.Error(), "not a number") {
 		t.Fatalf("got %v", err)
 	}
 	if len(s.sent()) != 0 {
 		t.Fatal("rows asked for after a bad count")
+	}
+}
+
+// writeDay puts a day file of n rows on disk, as a run would have left it.
+func writeDay(t *testing.T, root string, d time.Time, n int) {
+	t.Helper()
+	p := dayPath(root, d)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	io.WriteString(gz, rowsFor(d.Format(time.DateTime), n))
+	gz.Close()
+	f.Close()
+}
+
+// Spots keep reaching wspr.live days after their day ends. A file one row short of the
+// server's count is fetched again; equal, fewer on the server, and not on disk are not.
+func TestADayThatGrewIsFetchedAgain(t *testing.T) {
+	root := t.TempDir()
+	d1, d2, d3, d4 := day, day.AddDate(0, 0, 1), day.AddDate(0, 0, 2), day.AddDate(0, 0, 3)
+	writeDay(t, root, d1, 3) // the server now has 4: one arrived late
+	writeDay(t, root, d2, 3) // equal
+	writeDay(t, root, d3, 3) // the server has 2: never re-fetched to a smaller file
+	s := &fakeServer{days: "2025-09-26\t4\n2025-09-27\t3\n2025-09-28\t2\n2025-09-29\t9\n"}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, d1, d4.AddDate(0, 0, 1), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || !got[0].Day.Equal(d1) || got[0].Have != 3 {
+		t.Errorf("grown %v, want only %s", got, d1.Format(time.DateOnly))
+	}
+	if s.counts != 1 || len(s.sent()) != 0 {
+		t.Errorf("%d count requests and %d row requests, want one grouped count and nothing else", s.counts, len(s.sent()))
+	}
+}
+
+func TestDayCountsThatAreNotDayCountsAreRefused(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	for name, answer := range map[string]string{
+		"not a number":       "2025-09-26\tlots\n",
+		"not a date":         "Sept 26\t4\n",
+		"outside the window": "2025-10-26\t4\n",
+		"a cut answer":       "2025-09-26\t4\n__exception__\nCode: 159\n",
+	} {
+		s := &fakeServer{days: answer}
+		ts := httptest.NewServer(s)
+		if _, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 1), 0); err == nil {
+			t.Errorf("%s: accepted %q", name, answer)
+		}
+		ts.Close()
+	}
+}
+
+// Late spots trickle into many days at once; one night re-fetches only the oldest, up to
+// the limit, so the load stays bounded and no day ages out of the window unseen.
+func TestGrownDaysAreCappedOldestFirst(t *testing.T) {
+	root := t.TempDir()
+	var answer strings.Builder
+	for i, gap := range []int{1, 5, 2, 9} {
+		d := day.AddDate(0, 0, i)
+		writeDay(t, root, d, 3)
+		fmt.Fprintf(&answer, "%s\t%d\n", d.Format(time.DateOnly), 3+gap)
+	}
+	s := &fakeServer{days: answer.String()}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 4), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got[0].Day.Equal(day) || !got[1].Day.Equal(day.AddDate(0, 0, 1)) {
+		t.Errorf("grown %v, want the two oldest", got)
+	}
+}
+
+// A file that cannot be read is skipped, never a reason to stop the night's download.
+func TestAnUnreadableFileIsSkipped(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	bad := dayPath(root, day.AddDate(0, 0, 1))
+	if err := os.WriteFile(bad, []byte("not gzip"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &fakeServer{days: "2025-09-26\t4\n2025-09-27\t9\n"}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 2), 0)
+	if err != nil || len(got) != 1 || !got[0].Day.Equal(day) {
+		t.Errorf("grown %v, %v: want the readable day and no error", got, err)
+	}
+}
+
+// The server can drop rows between the count and the fetch: a re-fetch with fewer rows
+// than the file on disk never replaces it.
+func TestARefetchNeverShrinksTheFile(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 20)
+	before := readDay(t, dayPath(root, day))
+	s := &fakeServer{} // 3 rows a piece, 12 a day
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 20); err == nil {
+		t.Fatal("a 12-row answer replaced a 20-row file")
+	}
+	if after := readDay(t, dayPath(root, day)); len(after) != len(before) {
+		t.Errorf("file now %d rows, was %d", len(after), len(before))
+	}
+	if left := leftovers(t, root); len(left) != 0 {
+		t.Errorf("left behind: %v", left)
+	}
+}
+
+func TestOversizedDayCountsAreRefused(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	s := &fakeServer{days: "2025-09-26\t4\n" + strings.Repeat("\n", 64<<10)}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	if _, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 1), 0); err == nil {
+		t.Error("an answer over the limit was read as a part")
+	}
+}
+
+// More rows is not every row: a spot the server has dropped since the file was written
+// must not leave the archive with the re-fetch.
+func TestARefetchKeepsEverySpotTheFileHolds(t *testing.T) {
+	root := t.TempDir()
+	p := dayPath(root, day)
+	writeDay(t, root, day, 3) // ids 0, 1, 2: each piece of the answer holds them
+	s := &fakeServer{}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3); err != nil {
+		t.Fatalf("an answer holding every id was refused: %v", err)
+	}
+
+	f, err := os.Create(p) // now a file holding id 77, which the server no longer has
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	io.WriteString(gz, strings.Replace(rowsFor(day.Format(time.DateTime), 1), `"id":0`, `"id":77`, 1))
+	gz.Close()
+	f.Close()
+	_, _, err = newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 1)
+	if err == nil || !strings.Contains(err.Error(), "lacks 1 spots") {
+		t.Fatalf("the file's spot 77 was dropped: %v", err)
+	}
+	if got := readDay(t, p); len(got) != 1 || !strings.Contains(got[0], `"id":77`) {
+		t.Errorf("the file changed: %v", got)
+	}
+}
+
+// No older file on disk: nothing to compare, so nothing is asked.
+func TestNoFilesNoCountRequest(t *testing.T) {
+	s := &fakeServer{days: "2025-09-26\t4\n"}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), t.TempDir(), day, day.AddDate(0, 0, 30), 0)
+	if err != nil || len(got) != 0 || s.counts != 0 {
+		t.Errorf("grown %v, %v, %d requests: want nothing asked", got, err, s.counts)
+	}
+}
+
+// ClickHouse may send a 64-bit id quoted; both forms are the same spot.
+func TestQuotedAndPlainIDsAreTheSameSpot(t *testing.T) {
+	dir := t.TempDir()
+	plain, quoted := filepath.Join(dir, "plain"), filepath.Join(dir, "quoted")
+	os.WriteFile(plain, []byte(`{"id":13845390295,"t":"x"}`+"\n"), 0o644)
+	os.WriteFile(quoted, []byte(`{"id":"13845390295","t":"x"}`+"\n"), 0o644)
+	var got []uint64
+	for _, p := range []string{plain, quoted} {
+		if err := eachID(context.Background(), p, false, func(id uint64) { got = append(got, id) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(got) != 2 || got[0] != 13845390295 || got[1] != got[0] {
+		t.Errorf("ids %v", got)
+	}
+}
+
+// A row without a readable id fails that day, never the run: it is not a machine fault.
+func TestABadIDFailsTheDayNotTheRun(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "piece")
+	os.WriteFile(p, []byte(`{"id":"x","t":"x"}`+"\n"), 0o644)
+	err := eachID(context.Background(), p, false, func(uint64) {})
+	var le localError
+	if err == nil || errors.As(err, &le) {
+		t.Errorf("err %v: want a day failure, not a machine failure", err)
 	}
 }

@@ -6,6 +6,14 @@
 # than -settle-days is never requested again, so steady-state load on wspr.live is a few
 # days per night rather than a full re-query — and a ClickHouse rebuild costs them
 # nothing, because the archive is already local.
+#
+# Spots keep reaching wspr.live for days (about 0.2% of a day after 3 days), so each
+# night also asks, in ONE grouped count() request, for the row count of the 30 days
+# before the settle window (-verify-days 30), and re-fetches only a day that has grown
+# past its file, at most 7 a night, furthest behind first (-verify-max 7). A few extra
+# pieces a night, instead of a 30-day settle window. On a night with re-fetches the run
+# ends up to about an hour and a half later, and wspr-live-ingest (ordered after it)
+# starts that much later; nothing reads the day before the morning health check.
 [Unit]
 Description=WSPR spot download from wspr.live to local archive
 After=network-online.target
@@ -23,7 +31,7 @@ Group=ionis-data
 # for in (-chunk-hours, default 6). What matters is DUTY CYCLE, not the gap: a piece
 # holds wspr.live for a few seconds, so at 60s apart we are idle most of the time. The
 # nightly job asks for the settle window (~3 days, 12 pieces, each a count and then the
-# rows: 24 requests), under half an hour. There is no deadline on our side; there is a volunteer on theirs.
+# rows: 24 requests) plus the one verify count and any grown days, under an hour. There is no deadline on our side; there is a volunteer on theirs.
 ExecStart=/usr/bin/wspr-live-download -dest ${IONIS_WSPR_LIVE_DIR} -delay 60s
 StandardOutput=journal
 StandardError=journal
