@@ -128,6 +128,9 @@ func (l layout) plan(month string) ([]input, error) {
 // the days that fetch was asked for. Every listed day must have its file and every file must be
 // listed, so a reload never runs on a batch still being fetched, nor reads a day nobody asked for.
 func (l layout) validate() error {
+	if l.Export != "" && !monthRe.MatchString(l.ExportMonth) {
+		return fmt.Errorf("-export-month %q is not YYYY-MM", l.ExportMonth)
+	}
 	roots := append([]string{l.ArchiveDir, l.DailyDir}, l.RefetchDirs...)
 	for _, r := range roots {
 		if r == "" {

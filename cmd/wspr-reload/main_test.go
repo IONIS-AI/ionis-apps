@@ -468,3 +468,29 @@ func TestAMonthUnderASymlinkIsNotPlanned(t *testing.T) {
 		t.Error("a symlinked month was read")
 	}
 }
+
+func TestASecondRunOnTheSameTargetIsRefused(t *testing.T) {
+	tb := names("db", "locktest_"+strings.ReplaceAll(t.Name(), "/", "_"))
+	unlock, err := lockTarget(tb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockTarget(tb); err == nil {
+		t.Error("a second lock on the same target was granted")
+	}
+	unlock()
+	again, err := lockTarget(tb)
+	if err != nil {
+		t.Errorf("after unlock: %v", err)
+	} else {
+		again()
+	}
+}
+
+func TestAMalformedExportMonthIsRefused(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "e.parquet")
+	touch(t, p)
+	if err := (layout{Export: p, ExportMonth: "2026-5"}).validate(); err == nil {
+		t.Error("-export-month 2026-5 passed")
+	}
+}
