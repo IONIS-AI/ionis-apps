@@ -342,3 +342,48 @@ func TestAManifestDayThatIsASymlinkIsNotAFile(t *testing.T) {
 		t.Error("a symlinked day passed the manifest")
 	}
 }
+
+func TestAFileChangedAfterPlanningIsNotRead(t *testing.T) {
+	root := t.TempDir()
+	l := layout{DailyDir: filepath.Join(root, "d")}
+	p := filepath.Join(l.DailyDir, "2026", "08", "26.jsonl.gz")
+	touch(t, p)
+	ins, err := l.plan("2026-08")
+	if err != nil || len(ins) != 1 {
+		t.Fatalf("plan: %v %v", ins, err)
+	}
+	if err := os.WriteFile(p, []byte("grown"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = read(ins[0], func(item) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "changed after it was planned") {
+		t.Errorf("a replaced file was read: %v", err)
+	}
+}
+
+func TestASourceFolderIsAPathNotAPattern(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "refetch[2]")
+	touch(t, filepath.Join(dir, "2025", "01", "13.jsonl.gz"))
+	touch(t, filepath.Join(dir, "2025", "02", "01.jsonl.gz")) // not in the manifest
+	if err := os.WriteFile(dir+".days", []byte("2025-01-13\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := layout{RefetchDirs: []string{dir}}
+	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "does not list") {
+		t.Errorf("the unlisted day in a bracketed folder: %v", err)
+	}
+	ms, err := l.months()
+	if err != nil || strings.Join(ms, ",") != "2025-01,2025-02" {
+		t.Errorf("months %v %v", ms, err)
+	}
+}
+
+func TestTheSourceIsPartOfAnInputsIdentity(t *testing.T) {
+	a := input{Path: "/x/2026/08/26.jsonl.gz", Source: srcDaily, Size: 1, MTime: 1}
+	b := a
+	b.Source = srcRefetch
+	if a.Key() == b.Key() {
+		t.Error("the same file as daily and as refetch has one key")
+	}
+}
