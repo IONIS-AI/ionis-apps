@@ -1,0 +1,240 @@
+package main
+
+import (
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/parquet-go/parquet-go"
+
+	"github.com/IONIS-AI/ionis-apps/internal/wspr"
+)
+
+func touch(t *testing.T, p string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanTakesExactlyTheListedInputs(t *testing.T) {
+	root := t.TempDir()
+	l := layout{
+		ArchiveDir: filepath.Join(root, "a"), RefetchDirs: []string{filepath.Join(root, "r2"), filepath.Join(root, "r")},
+		DailyDir:  filepath.Join(root, "d"),
+		SkipDaily: parseList("2026-08-25"), Export: filepath.Join(root, "e.parquet"), ExportMonth: "2026-05",
+	}
+	touch(t, filepath.Join(l.ArchiveDir, "wsprspots-2026-05.csv.gz"))
+	touch(t, filepath.Join(root, "r/2026/05/01.jsonl.gz"))
+	touch(t, filepath.Join(root, "r/2026/05/03.jsonl.gz"))         // a newer refetch replaces it
+	touch(t, filepath.Join(root, "r2/2026/05/03.jsonl.gz"))        // the newer refetch
+	touch(t, filepath.Join(root, "r/2026/05/02.jsonl.gz.partial")) // staging, never an input
+	touch(t, filepath.Join(root, "r/2026/05/.wspr-live-download.lock"))
+	touch(t, filepath.Join(l.DailyDir, "2026/05/22.jsonl.gz"))
+	touch(t, filepath.Join(l.DailyDir, "2026/08/25.jsonl.gz")) // cut: the refetched copy replaces it
+	touch(t, filepath.Join(l.DailyDir, "2026/08/26.jsonl.gz"))
+	touch(t, l.Export)
+
+	may, err := l.plan("2026-05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, in := range may {
+		got = append(got, in.Source+" "+strings.TrimPrefix(in.Path, root))
+	}
+	want := []string{
+		"archive /a/wsprspots-2026-05.csv.gz",
+		"wspr.live refetch /r2/2026/05/03.jsonl.gz",
+		"wspr.live refetch /r/2026/05/01.jsonl.gz",
+		"wspr.live daily /d/2026/05/22.jsonl.gz",
+		"bronze 2026-05 export /e.parquet",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("2026-05 inputs:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	aug, err := l.plan("2026-08")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aug) != 1 || aug[0].Day != "2026-08-26" {
+		t.Errorf("2026-08 inputs %+v, want only the 26th: the 25th is skipped and there is no export", aug)
+	}
+	ms, err := l.months()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(ms, ",") != "2026-05,2026-08" {
+		t.Errorf("months %v", ms)
+	}
+	if _, err := l.plan("2026-13"); err == nil {
+		t.Error("a bad month was accepted")
+	}
+}
+
+func TestRanksFollowTheMergeRule(t *testing.T) {
+	order := []string{srcArchive, srcRefetch, srcDaily, srcExport}
+	for i := 1; i < len(order); i++ {
+		if ranks[order[i-1]] >= ranks[order[i]] {
+			t.Errorf("%s must come before %s", order[i-1], order[i])
+		}
+	}
+}
+
+func convertItem(it item) (wspr.Row, string) {
+	if it.reason != "" {
+		return wspr.Row{}, it.reason
+	}
+	r, reason := wspr.Convert(it.src)
+	if reason == "" && it.wholeMHz {
+		r.Band = it.band
+	}
+	return r, reason
+}
+
+func b16(s string) (b [16]byte) { copy(b[:], s); return }
+func b8(s string) (b [8]byte)   { copy(b[:], s); return }
+
+func sampleExport() exportRow {
+	return exportRow{ID: 13000000001, Timestamp: 1778630400000, Reporter: b16("K1ABC"), ReporterGrid: b8("FN42"),
+		SNR: -18, Frequency: 14, Callsign: b16("K2XYZ"), Grid: b8("FN31"), Power: 23, Distance: 5, Azimuth: 10, Band: 107,
+		Version: b8("2.6.1"), Code: 255}
+}
+
+// The export's text columns are FixedString, which Parquet holds as fixed-length bytes. Read into a Go
+// string, parquet-go hands them back hex-encoded ("4b31414243..."), and every row would be rejected
+// as too long; this reads a written file back through readExport.
+func TestExportFileReadsFixedStringsAsText(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "e.parquet")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[exportRow](f)
+	if _, err := w.Write([]exportRow{sampleExport()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	var got []item
+	if err := readExport(p, func(it item) error { got = append(got, it); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].src.Reporter != "K1ABC" || got[0].src.ReporterGrid != "FN42" ||
+		got[0].src.Callsign != "K2XYZ" || got[0].src.Version != "2.6.1" || got[0].src.Time.Unix() != 1778630400 {
+		t.Errorf("read back %+v", got)
+	}
+}
+
+func TestInsertNamesTheQualifiedTable(t *testing.T) {
+	b := newBatch()
+	if q := insertInto("scratch.reload_stage", b.cols()); !strings.HasPrefix(q, `INSERT INTO scratch.reload_stage ("id","timestamp",`) {
+		t.Errorf("insert: %s", q)
+	}
+}
+
+func TestExportRowsUndoBronzesWraps(t *testing.T) {
+	base := sampleExport()
+
+	r, reason := convertItem(exportSource(base))
+	if reason != "" {
+		t.Fatalf("rejected: %s", reason)
+	}
+	if r.FrequencyHz != 14_000_000 || r.Band != 107 || r.Code != -1 || r.Reporter != "K1ABC" || r.Version != "2.6.1" {
+		t.Errorf("row %+v: want 14 MHz in Hz, bronze's band, code -1, NULs trimmed", r)
+	}
+
+	sub := base // a 475 kHz spot bronze held as 0 MHz keeps bronze's band, never one computed from 0
+	sub.Frequency, sub.Band = 0, 2190
+	if r, _ := convertItem(exportSource(sub)); r.Band != 2190 {
+		t.Errorf("band %d, want bronze's 2190", r.Band)
+	}
+
+	neg := base // OURS-4: -1 MHz held in UInt64
+	neg.Frequency = math.MaxUint64
+	if _, reason := convertItem(exportSource(neg)); reason != "frequency negative" {
+		t.Errorf("wrapped frequency: reason %q, want frequency negative", reason)
+	}
+	if exportSource(neg).src.Frequency != "-1" {
+		t.Errorf("wrapped frequency handed on as %q", exportSource(neg).src.Frequency)
+	}
+}
+
+func TestLiveLinesThatAreNotSpotsAreCounted(t *testing.T) {
+	in := strings.Join([]string{
+		`{"id":13845390295,"t":"2026-12-11 00:00:00","rx_sign":"DL2NL\/1","rx_loc":"JO31","snr":1,"frequency":7040090,"tx_sign":"DL2NL","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
+		`__exception__`,
+		`{"id":2,"t":"yesterday","frequency":1}`,
+		`{"id":3,"t":"2026-12-11 00:00:00","rx_sign":"A","rx_loc":"JO31","snr":1,"frequency":-7040090,"tx_sign":"B","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
+		``,
+	}, "\n")
+	var tl tally
+	var kept []wspr.Row
+	err := readLive(strings.NewReader(in), func(it item) error {
+		tl.Lines++
+		r, reason := convertItem(it)
+		if reason != "" {
+			tl.reject(reason, it.where)
+			return nil
+		}
+		tl.Kept++
+		kept = append(kept, r)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tl.Lines != 4 || tl.Kept != 1 || tl.Rejected() != 3 {
+		t.Fatalf("lines %d kept %d rejected %d, want 4 1 3", tl.Lines, tl.Kept, tl.Rejected())
+	}
+	for reason, where := range map[string]string{"json invalid": "line 2", "timestamp invalid": "2", "frequency negative": "3"} {
+		if tl.Reasons[reason] != 1 || tl.Example[reason] != where {
+			t.Errorf("%s: %d at %q", reason, tl.Reasons[reason], tl.Example[reason])
+		}
+	}
+	if kept[0].FrequencyHz != 7_040_090 || kept[0].Reporter != "DL2NL/1" {
+		t.Errorf("kept %+v", kept[0])
+	}
+}
+
+func TestArchiveLinesAreHz(t *testing.T) {
+	in := "337246515,1446336000,K1ABC,FN42,-18,14.097120,K2XYZ,FN31,23,0,5,10,20,2.6.1,-1\n" +
+		"337246516,1446336000,K1ABC,FN42,-18,-1.700000,K2XYZ,FN31,23,0,5,10,20,v,1\n" +
+		"short,line\n"
+	var reasons []string
+	var hz uint64
+	err := readArchive(strings.NewReader(in), func(it item) error {
+		r, reason := convertItem(it)
+		if reason == "" {
+			hz = r.FrequencyHz
+		}
+		reasons = append(reasons, reason)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hz != 14_097_120 || strings.Join(reasons, "|") != "|frequency negative|not 15 columns" {
+		t.Errorf("hz %d reasons %q", hz, reasons)
+	}
+}
+
+func TestMergeSQLOrdersByTheRule(t *testing.T) {
+	q := mergeSQL(names("scratch", "reload"), 138)
+	for _, want := range []string{
+		"FROM scratch.reload_stage", "intDiv(id, 100000000) = 138",
+		"ORDER BY id, rank, timestamp, distance = 0, cityHash64(", "LIMIT 1 BY id",
+		"if(rank = 4, 'MHz', 'Hz')", "rank = 1, 'archive'", "'bronze 2026-05 export') AS source",
+	} {
+		if !strings.Contains(q, want) {
+			t.Errorf("merge SQL lacks %q:\n%s", want, q)
+		}
+	}
+}
