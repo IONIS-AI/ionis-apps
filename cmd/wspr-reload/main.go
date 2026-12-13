@@ -289,7 +289,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	for k := range retire {
 		log.Printf("retiring unfinished input %d, which the current layout no longer lists", k)
 		for _, table := range []string{t.Stage, t.Rejects, t.Plan} {
-			if err := conn.Do(ctx, ch.Query{Body: fmt.Sprintf("DELETE FROM %s WHERE input = %d", table, k)}); err != nil {
+			if err := conn.Do(ctx, ch.Query{Body: fmt.Sprintf("DELETE FROM %s WHERE input = %d SETTINGS lightweight_deletes_sync = 2", table, k)}); err != nil {
 				return err
 			}
 		}
@@ -310,7 +310,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 				continue
 			}
 			log.Printf("removing the partial %s of %s", part.table, in.Path)
-			q := fmt.Sprintf("DELETE FROM %s WHERE input = %d", part.table, k)
+			q := fmt.Sprintf("DELETE FROM %s WHERE input = %d SETTINGS lightweight_deletes_sync = 2", part.table, k)
 			if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
 				return err
 			}
@@ -443,6 +443,35 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 
 type column struct{ name, typ string }
 
+// sameShape compares a table's columns with the shape the reload creates it in.
+func sameShape(table string, cols, want []column) error {
+	if len(cols) != len(want) {
+		return fmt.Errorf("%s has %d columns, the reload's shape has %d", table, len(cols), len(want))
+	}
+	for i, c := range cols {
+		if c != want[i] {
+			return fmt.Errorf("%s column %d is %s %s; the reload's shape has %s %s", table, i+1, c.name, c.typ, want[i].name, want[i].typ)
+		}
+	}
+	return nil
+}
+
+// stagingChecks are the per-input counts staging must agree with: each must come to 0.
+// join_use_nulls is off: an input with no staged or rejected rows must compare as 0, not as
+// NULL, which != would drop and so pass.
+func stagingChecks(t tables) []struct{ what, q string } {
+	return []struct{ what, q string }{
+		{"inputs whose lines are not kept + rejected",
+			"SELECT count() AS v FROM " + t.Inputs + " WHERE lines != kept + rejected"},
+		{"inputs whose rejects table disagrees",
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, sum(n) AS r FROM " + t.Rejects + " GROUP BY input) j USING input WHERE i.rejected != j.r SETTINGS join_use_nulls = 0"},
+		{"inputs whose staged rows are not what they kept",
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s SETTINGS join_use_nulls = 0"},
+		{"staged inputs with no record (a partial load)",
+			"SELECT count() AS v FROM (SELECT DISTINCT input FROM " + t.Stage + ") WHERE input NOT IN (SELECT input FROM " + t.Inputs + ")"},
+	}
+}
+
 // writePlan records every planned input before any row is read (stage.go, _plan).
 func writePlan(ctx context.Context, conn *ch.Client, t tables, ins []input) error {
 	if len(ins) == 0 {
@@ -469,13 +498,14 @@ func ready(ctx context.Context, conn *ch.Client, t tables) error {
 	if err != nil {
 		return err
 	}
-	if len(cols) != len(targetColumns) {
-		return fmt.Errorf("%s has %d columns, the reload's shape has %d", t.Target, len(cols), len(targetColumns))
+	if err := sameShape(t.Target, cols, targetColumns); err != nil {
+		return err
 	}
-	for i, c := range cols {
-		if c != targetColumns[i] {
-			return fmt.Errorf("%s column %d is %s %s; the reload's shape has %s %s", t.Target, i+1, c.name, c.typ, targetColumns[i].name, targetColumns[i].typ)
-		}
+	if cols, err = columnTypes(ctx, conn, t.Stage); err != nil {
+		return err
+	}
+	if err := sameShape(t.Stage, cols, stageColumns); err != nil {
+		return err
 	}
 	n, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Plan)
 	if err != nil {
@@ -590,6 +620,17 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 	if err != nil {
 		return err
 	}
+	// Staging must agree with its own records before the target is touched: rows lost from
+	// staging after an input was recorded are found here, not after -replace has emptied it.
+	for _, c := range stagingChecks(t) {
+		v, err := uint64s(ctx, conn, c.q)
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.what, err)
+		}
+		if v[0] != 0 {
+			return fmt.Errorf("staging is not whole (%s: %d); stage again before merging", c.what, v[0])
+		}
+	}
 	if n[0] > 0 {
 		if !replace {
 			return fmt.Errorf("%s already holds %d rows; -replace empties it first", t.Target, n[0])
@@ -628,16 +669,7 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 	var bad []string
 	// join_use_nulls off for these: an input with no staged or rejected rows must compare as
 	// 0, not as NULL, which != would drop and so pass.
-	checks := []struct{ what, q string }{
-		{"inputs whose lines are not kept + rejected",
-			"SELECT count() AS v FROM " + t.Inputs + " WHERE lines != kept + rejected"},
-		{"inputs whose rejects table disagrees",
-			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, sum(n) AS r FROM " + t.Rejects + " GROUP BY input) j USING input WHERE i.rejected != j.r SETTINGS join_use_nulls = 0"},
-		{"inputs whose staged rows are not what they kept",
-			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s SETTINGS join_use_nulls = 0"},
-		{"staged inputs with no record (a partial load)",
-			"SELECT count() AS v FROM (SELECT DISTINCT input FROM " + t.Stage + ") WHERE input NOT IN (SELECT input FROM " + t.Inputs + ")"},
-	}
+	checks := stagingChecks(t)
 	for _, c := range checks {
 		n, err := one(c.q)
 		if err != nil {

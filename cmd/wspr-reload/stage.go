@@ -209,6 +209,12 @@ func stageInput(ctx context.Context, conn *ch.Client, t tables, in input, b *bat
 	if err == nil {
 		err = b.flush(ctx, conn, t.Stage)
 	}
+	// Every input the reload takes is a day or a month of WSPR: one with no spots is a broken
+	// file (an empty gzip, say), not a quiet day, and recording it would let it stand in for
+	// the copies it replaces.
+	if err == nil && tl.Kept == 0 {
+		err = fmt.Errorf("holds no spots (%d lines, all rejected or none)", tl.Lines)
+	}
 	if err != nil {
 		return tl, fmt.Errorf("%s: %w", in.Path, err)
 	}
@@ -275,4 +281,14 @@ var targetColumns = []column{
 	{"callsign", "FixedString(16)"}, {"grid", "FixedString(8)"}, {"power", "Int8"}, {"drift", "Int8"},
 	{"distance", "UInt32"}, {"azimuth", "UInt16"}, {"band", "Int32"}, {"mode", "FixedString(8)"},
 	{"version", "String"}, {"code", "Int8"}, {"column_count", "UInt8"}, {"source", "LowCardinality(String)"},
+}
+
+// stageColumns is the staging table's required shape, as the DDL above creates it: a narrower
+// id or a different code type would alter rows before the merge, and check, which recomputes
+// from staging, could not see it.
+var stageColumns = []column{
+	{"id", "UInt64"}, {"timestamp", "DateTime"}, {"reporter", "FixedString(16)"}, {"reporter_grid", "FixedString(8)"},
+	{"snr", "Int8"}, {"frequency", "UInt64"}, {"callsign", "FixedString(16)"}, {"grid", "FixedString(8)"},
+	{"power", "Int8"}, {"drift", "Int8"}, {"distance", "UInt32"}, {"azimuth", "UInt16"}, {"band", "Int32"},
+	{"version", "String"}, {"code", "Int8"}, {"rank", "UInt8"}, {"input", "UInt64"},
 }

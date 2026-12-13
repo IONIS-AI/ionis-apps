@@ -389,14 +389,16 @@ func TestTheSourceIsPartOfAnInputsIdentity(t *testing.T) {
 }
 
 func TestTheRequiredShapeIsTheOneTheDDLCreates(t *testing.T) {
-	ddl := names("db", "x").ddl()[0]
-	at := 0
-	for _, c := range targetColumns {
-		i := strings.Index(ddl[at:], c.name+" "+c.typ)
-		if i < 0 {
-			t.Fatalf("%s %s is not next in the target DDL", c.name, c.typ)
+	for i, want := range [][]column{targetColumns, stageColumns} {
+		ddl := names("db", "x").ddl()[i]
+		at := 0
+		for _, c := range want {
+			j := strings.Index(ddl[at:], c.name+" "+c.typ)
+			if j < 0 {
+				t.Fatalf("table %d: %s %s is not next in the DDL", i, c.name, c.typ)
+			}
+			at += j + len(c.name)
 		}
-		at += i + len(c.name)
 	}
 }
 
