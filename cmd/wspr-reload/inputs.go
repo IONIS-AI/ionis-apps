@@ -220,6 +220,20 @@ func checkManifest(dir string) error {
 
 func dayFiles(root, month string) ([]input, error) {
 	dir := filepath.Join(root, month[:4], month[5:])
+	// The year and month must be plain folders, as monthDirs and the manifest check require:
+	// a symlinked one is not followed here either, so nothing the manifest never saw is read.
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		fi, err := os.Lstat(d)
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !fi.IsDir() {
+			return nil, fmt.Errorf("%s is not a plain folder (a symlink is not followed)", d)
+		}
+	}
 	ents, err := os.ReadDir(dir)
 	if os.IsNotExist(err) {
 		return nil, nil
