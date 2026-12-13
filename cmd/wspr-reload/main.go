@@ -50,7 +50,10 @@ type config struct {
 }
 
 func (c config) dial(ctx context.Context) (*ch.Client, error) {
-	return ch.Dial(ctx, ch.Options{Address: c.host, Database: c.db, Compression: ch.CompressionLZ4})
+	// ch-go waits 3 s between server packets by default. A merge of an id range or the delete
+	// of a large partial input can be silent far longer while ClickHouse works; the context
+	// (Ctrl-C) still ends a run.
+	return ch.Dial(ctx, ch.Options{Address: c.host, Database: c.db, Compression: ch.CompressionLZ4, ReadTimeout: time.Hour})
 }
 
 func main() {
@@ -122,15 +125,30 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	if err := l.validate(); err != nil {
 		return err
 	}
-	var ms []string
-	if monthList == "all" {
-		var err error
-		if ms, err = l.months(); err != nil {
+	// ONE SCAN OF THE LAYOUT. Every month any source holds is planned once, and this run's
+	// inputs, the stale-input rule and any replacements all come from the same scan, so a file
+	// that lands or changes during planning is seen the same way by all of them.
+	all, err := l.months()
+	if err != nil {
+		return err
+	}
+	byMonth := map[string][]input{}
+	for _, m := range all {
+		if byMonth[m], err = l.plan(m); err != nil {
 			return err
 		}
+	}
+	var ms []string
+	if monthList == "all" {
+		ms = all
 	} else {
 		for m := range parseList(monthList) {
 			ms = append(ms, m)
+			if _, ok := byMonth[m]; !ok {
+				if byMonth[m], err = l.plan(m); err != nil {
+					return err
+				}
+			}
 		}
 		sort.Strings(ms)
 	}
@@ -139,10 +157,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	}
 	var ins []input
 	for _, m := range ms {
-		p, err := l.plan(m)
-		if err != nil {
-			return err
-		}
+		p := byMonth[m]
 		if len(p) == 0 {
 			// -months all finds months by their folders, and the downloader makes a month's
 			// folder before its first day lands: an empty one is not a month yet. A month asked
@@ -195,27 +210,10 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	// day added to -skip-daily, or a file gone from disk leaves the old copy's rows staged,
 	// and the merge would read them beside their replacement. The whole plan is compared, not
 	// only this run's months, so staging a few months at a time still sees every one.
-	all, err := l.months()
-	if err != nil {
-		return err
-	}
 	want := map[uint64]bool{}
-	byPath := map[string][]input{}
-	for _, m := range all {
-		p, err := l.plan(m)
-		if err != nil {
-			return err
-		}
+	for _, p := range byMonth {
 		for _, in := range p {
 			want[in.Key()] = true
-			byPath[in.Path] = append(byPath[in.Path], in)
-		}
-	}
-	// The files were read twice, for this run and for the whole plan: one replaced in between
-	// is refused here, before its stale key is written to _plan.
-	for _, in := range ins {
-		if !want[in.Key()] {
-			return fmt.Errorf("%s changed while planning; stage again", in.Path)
 		}
 	}
 	planned, err := keys(ctx, conn, "SELECT DISTINCT input FROM "+t.Plan)
@@ -240,11 +238,12 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			}
 		}
 	}
-	// The replacement of a retired input joins this run before the old entry goes, whatever
-	// months were asked for: _plan then never lacks a file the layout lists, even if this run
-	// stops between the two steps. A retired key with no plan entry (or no file at its path any
-	// more, a skipped day, say) has nothing to stand in for it, and is dropped as the layout says.
-	paths, err := planPaths(ctx, conn, t)
+	// A retired input's whole month, as the layout holds it now, joins this run and is written
+	// to _plan before the old entry goes, whatever months were asked for. Its replacement may
+	// be at the same path (a day grown) or another (a newer refetch folder): the month holds it
+	// either way, and _plan never lacks a file the layout lists, even if this run stops between
+	// the two steps. Inputs of the month already done are skipped as usual.
+	planMonths, err := planMonths(ctx, conn, t)
 	if err != nil {
 		return err
 	}
@@ -253,13 +252,13 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		inRun[in.Key()] = true
 	}
 	for k := range retire {
-		p, ok := paths[k]
-		if !ok && (staged[k] || rejected[k]) {
+		m, ok := planMonths[k]
+		if !ok {
 			return fmt.Errorf("%s holds rows of input %d, which is unfinished, unplanned and no longer listed; stage into a new target", t.Target, k)
 		}
-		for _, in := range byPath[p] {
+		for _, in := range byMonth[m] {
 			if !inRun[in.Key()] && !done[in.Key()] {
-				log.Printf("%s changed; its new copy is staged in this run", p)
+				log.Printf("%s: %s replaces an unfinished input, staged in this run", m, in.Path)
 				ins = append(ins, in)
 				inRun[in.Key()] = true
 			}
@@ -356,12 +355,12 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	return ctx.Err()
 }
 
-// planPaths maps each planned input to its file's path.
-func planPaths(ctx context.Context, conn *ch.Client, t tables) (map[uint64]string, error) {
+// planMonths maps each planned input to the month it was planned for.
+func planMonths(ctx context.Context, conn *ch.Client, t tables) (map[uint64]string, error) {
 	var in proto.ColUInt64
 	var path proto.ColStr
 	out := map[uint64]string{}
-	err := conn.Do(ctx, ch.Query{Body: "SELECT input, any(path) AS path FROM " + t.Plan + " GROUP BY input",
+	err := conn.Do(ctx, ch.Query{Body: "SELECT input, any(month) AS path FROM " + t.Plan + " GROUP BY input",
 		Result: proto.Results{{Name: "input", Data: &in}, {Name: "path", Data: &path}},
 		OnResult: func(context.Context, proto.Block) error {
 			for i := 0; i < in.Rows(); i++ {
@@ -410,14 +409,15 @@ func writePlan(ctx context.Context, conn *ch.Client, t tables, ins []input) erro
 		return nil
 	}
 	var cIn proto.ColUInt64
-	var cPath, cSrc, cDay proto.ColStr
+	var cPath, cSrc, cMonth, cDay proto.ColStr
 	for _, in := range ins {
 		cIn.Append(in.Key())
 		cPath.Append(in.Path)
 		cSrc.Append(in.Source)
+		cMonth.Append(in.Month)
 		cDay.Append(in.Day)
 	}
-	cols := proto.Input{{Name: "input", Data: &cIn}, {Name: "path", Data: &cPath}, {Name: "source", Data: &cSrc}, {Name: "day", Data: &cDay}}
+	cols := proto.Input{{Name: "input", Data: &cIn}, {Name: "path", Data: &cPath}, {Name: "source", Data: &cSrc}, {Name: "month", Data: &cMonth}, {Name: "day", Data: &cDay}}
 	return conn.Do(ctx, ch.Query{Body: insertInto(t.Plan, cols), Input: cols})
 }
 
@@ -443,6 +443,13 @@ func ready(ctx context.Context, conn *ch.Client, t tables) error {
 	}
 	if n[0] == 0 {
 		return fmt.Errorf("%s is empty: nothing was staged", t.Plan)
+	}
+	st, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Stage)
+	if err != nil {
+		return fmt.Errorf("%s: %w", t.Stage, err)
+	}
+	if st[0] == 0 {
+		return fmt.Errorf("%s is empty", t.Stage)
 	}
 	open, err := uint64s(ctx, conn, "SELECT count() AS v FROM (SELECT DISTINCT input FROM "+t.Plan+") WHERE input NOT IN (SELECT input FROM "+t.Inputs+")")
 	if err != nil {
