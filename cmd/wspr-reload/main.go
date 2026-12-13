@@ -243,7 +243,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	// be at the same path (a day grown) or another (a newer refetch folder): the month holds it
 	// either way, and _plan never lacks a file the layout lists, even if this run stops between
 	// the two steps. Inputs of the month already done are skipped as usual.
-	planMonths, err := planMonths(ctx, conn, t)
+	entries, err := planEntries(ctx, conn, t)
 	if err != nil {
 		return err
 	}
@@ -252,10 +252,17 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		inRun[in.Key()] = true
 	}
 	for k := range retire {
-		m, ok := planMonths[k]
+		e, ok := entries[k]
 		if !ok {
 			return fmt.Errorf("%s holds rows of input %d, which is unfinished, unplanned and no longer listed; stage into a new target", t.Target, k)
 		}
+		// Retired only if the layout still holds what it stood for: a file at its path, the
+		// same day from a wspr.live folder, or the same archive or export. An input simply left
+		// off (-export forgotten on a retry, say) is refused, never dropped.
+		if !replaced(e, byMonth[e.month]) {
+			return fmt.Errorf("unfinished input %s (%s) is not in the current layout and nothing replaces it; give it again, or stage into a new target", e.path, e.source)
+		}
+		m := e.month
 		for _, in := range byMonth[m] {
 			if !inRun[in.Key()] && !done[in.Key()] {
 				log.Printf("%s: %s replaces an unfinished input, staged in this run", m, in.Path)
@@ -355,19 +362,37 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	return ctx.Err()
 }
 
-// planMonths maps each planned input to the month it was planned for.
-func planMonths(ctx context.Context, conn *ch.Client, t tables) (map[uint64]string, error) {
+type planEntry struct{ path, source, month, day string }
+
+// replaced reports whether the month's current inputs hold a stand-in for e: a file at its
+// path, the same day from wspr.live, or the same source for a whole-month input.
+func replaced(e planEntry, month []input) bool {
+	live := func(src string) bool { return src == srcRefetch || src == srcDaily }
+	for _, in := range month {
+		switch {
+		case in.Path == e.path,
+			e.day != "" && in.Day == e.day && live(in.Source) && live(e.source),
+			e.day == "" && in.Day == "" && in.Source == e.source:
+			return true
+		}
+	}
+	return false
+}
+
+// planEntries reads _plan: each planned input's path, source, month and day.
+func planEntries(ctx context.Context, conn *ch.Client, t tables) (map[uint64]planEntry, error) {
 	var in proto.ColUInt64
-	var path proto.ColStr
-	out := map[uint64]string{}
-	err := conn.Do(ctx, ch.Query{Body: "SELECT input, any(month) AS path FROM " + t.Plan + " GROUP BY input",
-		Result: proto.Results{{Name: "input", Data: &in}, {Name: "path", Data: &path}},
+	var path, src, month, day proto.ColStr
+	out := map[uint64]planEntry{}
+	err := conn.Do(ctx, ch.Query{Body: "SELECT input, any(path) AS path, any(toString(source)) AS source, any(month) AS month, any(day) AS day FROM " + t.Plan + " GROUP BY input",
+		Result: proto.Results{{Name: "input", Data: &in}, {Name: "path", Data: &path}, {Name: "source", Data: &src}, {Name: "month", Data: &month}, {Name: "day", Data: &day}},
 		OnResult: func(context.Context, proto.Block) error {
 			for i := 0; i < in.Rows(); i++ {
-				out[in.Row(i)] = path.Row(i)
+				out[in.Row(i)] = planEntry{path.Row(i), src.Row(i), month.Row(i), day.Row(i)}
 			}
-			in.Reset()
-			path.Reset()
+			for _, c := range []proto.Resettable{&in, &path, &src, &month, &day} {
+				c.Reset()
+			}
 			return nil
 		}})
 	return out, err
@@ -544,6 +569,12 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 	if err != nil {
 		return err
 	}
+	// The id ranges are read before anything is emptied: this reads every staged id, so an
+	// unreadable staging table fails here with the target still whole.
+	parts, err := uint64s(ctx, conn, "SELECT DISTINCT toUInt64(intDiv(id, 100000000)) AS v FROM "+t.Stage+" ORDER BY v")
+	if err != nil {
+		return err
+	}
 	if n[0] > 0 {
 		if !replace {
 			return fmt.Errorf("%s already holds %d rows; -replace empties it first", t.Target, n[0])
@@ -551,10 +582,6 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 		if err := conn.Do(ctx, ch.Query{Body: "TRUNCATE TABLE " + t.Target}); err != nil {
 			return err
 		}
-	}
-	parts, err := uint64s(ctx, conn, "SELECT DISTINCT toUInt64(intDiv(id, 100000000)) AS v FROM "+t.Stage+" ORDER BY v")
-	if err != nil {
-		return err
 	}
 	for _, p := range parts {
 		start := time.Now()

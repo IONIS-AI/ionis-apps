@@ -432,7 +432,7 @@ func TestAnExportCodeOfZeroAfter2020IsALostMinusOne(t *testing.T) {
 func TestAnExportMissingAColumnIsRefused(t *testing.T) {
 	type short struct {
 		ID        uint64 `parquet:"id"`
-		Timestamp int64  `parquet:"timestamp"`
+		Timestamp int64  `parquet:"timestamp,timestamp(millisecond)"`
 	}
 	p := filepath.Join(t.TempDir(), "e.parquet")
 	f, err := os.Create(p)
@@ -492,5 +492,49 @@ func TestAMalformedExportMonthIsRefused(t *testing.T) {
 	touch(t, p)
 	if err := (layout{Export: p, ExportMonth: "2026-5"}).validate(); err == nil {
 		t.Error("-export-month 2026-5 passed")
+	}
+}
+
+func TestAnExportInMicrosecondsIsRefused(t *testing.T) {
+	type micro struct {
+		ID        uint64 `parquet:"id"`
+		Timestamp int64  `parquet:"timestamp,timestamp(microsecond)"`
+	}
+	p := filepath.Join(t.TempDir(), "e.parquet")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[micro](f)
+	if _, err := w.Write([]micro{{ID: 1, Timestamp: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := readExport(p, func(item) error { return nil }); err == nil || !strings.Contains(err.Error(), "column timestamp") {
+		t.Errorf("a microsecond export: %v", err)
+	}
+}
+
+func TestARetiredInputNeedsAStandIn(t *testing.T) {
+	month := []input{
+		{Path: "/r2/2026/08/26.jsonl.gz", Source: srcRefetch, Day: "2026-08-26"},
+		{Path: "/a/wsprspots-2026-08.csv.gz", Source: srcArchive},
+	}
+	for _, c := range []struct {
+		e    planEntry
+		want bool
+	}{
+		{planEntry{path: "/r1/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}, true}, // newer folder
+		{planEntry{path: "/d/2026/08/26.jsonl.gz", source: srcDaily, day: "2026-08-26"}, true},    // skipped for the refetch
+		{planEntry{path: "/a/wsprspots-2026-08.csv.gz", source: srcArchive}, true},                // grown at its path
+		{planEntry{path: "/e.parquet", source: srcExport}, false},                                 // left off
+		{planEntry{path: "/d/2026/08/27.jsonl.gz", source: srcDaily, day: "2026-08-27"}, false},   // gone
+	} {
+		if got := replaced(c.e, month); got != c.want {
+			t.Errorf("%+v: replaced %v, want %v", c.e, got, c.want)
+		}
 	}
 }
