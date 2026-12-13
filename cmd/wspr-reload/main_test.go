@@ -218,7 +218,7 @@ func TestArchiveLinesAreHz(t *testing.T) {
 		"short,line\n"
 	var reasons []string
 	var hz uint64
-	err := readArchive(strings.NewReader(in), func(it item) error {
+	err := readArchive(strings.NewReader(in), "", func(it item) error {
 		r, reason := convertItem(it)
 		if reason == "" {
 			hz = r.FrequencyHz
@@ -592,5 +592,24 @@ func TestAnOlderRefetchDoesNotStandInForANewerOne(t *testing.T) {
 	}
 	if !replaced(newer, month, nil, []string{"/r1", "/r2"}) {
 		t.Error("-refetch-dir lists /r1 first, so its copy is the newer and stands in")
+	}
+}
+
+func TestAnArchiveUnderTheWrongMonthIsRefused(t *testing.T) {
+	line := "9151197148,1735689600,K1ABC,FN42,-10,14.097100,K2XYZ,FN31,23,0,5,10,14,2.6.1,0\n" // 2025-01-01
+	if err := readArchive(strings.NewReader(line), "2025-02", func(item) error { return nil }); err == nil || !strings.Contains(err.Error(), "wrong name") {
+		t.Errorf("a January spot in the February archive: %v", err)
+	}
+	if err := readArchive(strings.NewReader(line), "2025-01", func(item) error { return nil }); err != nil {
+		t.Errorf("a January spot in its own archive: %v", err)
+	}
+}
+
+func TestASkippedDayNeedsItsRefetchEvenWithTheDailyFileGone(t *testing.T) {
+	root := t.TempDir()
+	l := layout{DailyDir: filepath.Join(root, "d"), SkipDaily: parseList("2026-08-25")}
+	touch(t, filepath.Join(l.DailyDir, "2026/08/26.jsonl.gz")) // the 25th has been moved aside
+	if _, err := l.plan("2026-08"); err == nil || !strings.Contains(err.Error(), "no refetch folder has that day") {
+		t.Errorf("a skipped day with neither file: %v", err)
 	}
 }

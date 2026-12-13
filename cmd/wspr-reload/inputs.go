@@ -92,6 +92,13 @@ func (l layout) plan(month string) ([]input, error) {
 			ins = append(ins, in)
 		}
 	}
+	// Every day -skip-daily names in this month needs its refetch, whether or not the daily
+	// file is still there: a cut file already moved aside would otherwise leave the day empty.
+	for d := range l.SkipDaily {
+		if strings.HasPrefix(d, month+"-") && !have[d] {
+			return nil, fmt.Errorf("daily %s is skipped (-skip-daily) but no refetch folder has that day", d)
+		}
+	}
 	if l.DailyDir != "" {
 		days, err := dayFiles(l.DailyDir, month)
 		if err != nil {
