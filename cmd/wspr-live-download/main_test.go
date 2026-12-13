@@ -366,8 +366,8 @@ func TestCleanCutIsRefusedByTheCount(t *testing.T) {
 	defer ts.Close()
 	root := t.TempDir()
 	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
-	if err == nil || !strings.Contains(err.Error(), "cut short") {
-		t.Fatalf("want a cut-short failure, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not the whole window") {
+		t.Fatalf("want a not-the-whole-window failure, got %v", err)
 	}
 	if _, statErr := os.Stat(dayPath(root, day)); statErr == nil {
 		t.Fatal("a short day was published")
@@ -377,14 +377,20 @@ func TestCleanCutIsRefusedByTheCount(t *testing.T) {
 	}
 }
 
-// A window still filling can gain rows between the count and the rows: more is accepted.
-func TestRowsArrivingAfterTheCountAreAccepted(t *testing.T) {
+// A window still filling can gain rows between the count and the rows: more is accepted
+// there, and only there. A closed window must match exactly.
+func TestRowsBeyondTheCount(t *testing.T) {
 	s := &fakeServer{count: func(string) string { return "2" }}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	rows, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	rows, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), today)
 	if err != nil || rows != 3 {
-		t.Fatalf("rows %d, err %v", rows, err)
+		t.Fatalf("filling window: rows %d, err %v", rows, err)
+	}
+	_, _, err = newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	if err == nil || !strings.Contains(err.Error(), "not the whole window") {
+		t.Fatalf("closed window with rows beyond its count: got %v", err)
 	}
 }
 
