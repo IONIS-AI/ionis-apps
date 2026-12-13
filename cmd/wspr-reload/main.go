@@ -136,9 +136,19 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			return err
 		}
 		if len(p) == 0 {
+			// -months all finds months by their folders, and the downloader makes a month's
+			// folder before its first day lands: an empty one is not a month yet. A month asked
+			// for by name must have inputs.
+			if monthList == "all" {
+				log.Printf("month %s has no inputs yet; not staged", m)
+				continue
+			}
 			return fmt.Errorf("month %s has no inputs in any source folder", m)
 		}
 		ins = append(ins, p...)
+	}
+	if len(ins) == 0 {
+		return errors.New("no inputs in any source folder")
 	}
 	for d := range l.SkipDaily {
 		log.Printf("daily %s is not an input (-skip-daily)", d)
@@ -189,6 +199,13 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		}
 		for _, in := range p {
 			want[in.Key()] = true
+		}
+	}
+	// The files were read twice, for this run and for the whole plan: one replaced in between
+	// is refused here, before its stale key is written to _plan.
+	for _, in := range ins {
+		if !want[in.Key()] {
+			return fmt.Errorf("%s changed while planning; stage again", in.Path)
 		}
 	}
 	planned, err := keys(ctx, conn, "SELECT DISTINCT input FROM "+t.Plan)
