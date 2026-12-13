@@ -35,14 +35,15 @@ type input struct {
 func (in input) Rank() uint8 { return ranks[in.Source] }
 
 // Key identifies the input in the staging and meta tables: its source, path, size and
-// modification time. The source is in it because it decides the row's rank: the same file staged
-// as a daily file and later listed as a refetch is a different input.
+// modification time, and the month it was planned for. The source is in it because it decides
+// the row's rank: the same file staged as a daily file and later listed as a refetch is a
+// different input. The month is, because the export is read against its -export-month.
 // A file replaced at the same path (wspr-live-download writes a grown day to the same name) is a
 // different input, so a staged copy of the old one is never taken for it: the old key is no
 // longer in the plan, and staging refuses the target (runStage).
 func (in input) Key() uint64 {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%d", in.Source, in.Path, in.Size, in.MTime)
+	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%d\x00%s", in.Source, in.Path, in.Size, in.MTime, in.Month)
 	return h.Sum64()
 }
 

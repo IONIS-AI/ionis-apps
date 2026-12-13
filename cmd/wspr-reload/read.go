@@ -105,7 +105,10 @@ type liveRow struct {
 }
 
 // readLive reads one wspr.live day file (JSON lines, frequency in Hz).
-func readLive(r io.Reader, out emit) error {
+// readLive reads a wspr.live day file. day, when given, is the UTC day its name says it holds:
+// a spot of another day means the file is under the wrong name, and it is refused, since a
+// day file stands in for that day's other copies.
+func readLive(r io.Reader, day string, out emit) error {
 	return lines(r, func(n int, line string) error {
 		var v liveRow
 		where := "line " + strconv.Itoa(n)
@@ -123,6 +126,9 @@ func readLive(r io.Reader, out emit) error {
 		ts, ok := wspr.LiveTime(v.T)
 		if !ok {
 			return out(item{reason: "timestamp invalid", where: where})
+		}
+		if day != "" && ts.UTC().Format("2006-01-02") != day {
+			return fmt.Errorf("line %d is a spot of %s, in the file of %s; the file is under the wrong name", n, ts.UTC().Format("2006-01-02"), day)
 		}
 		return out(item{where: where, src: wspr.Source{
 			ID: v.ID.String(), Time: ts, Reporter: v.RxSign, ReporterGrid: v.RxLoc, SNR: v.SNR.String(),
@@ -273,7 +279,7 @@ func read(in input, out emit) error {
 		if in.Source == srcArchive {
 			err = readArchive(z, out)
 		} else {
-			err = readLive(z, out)
+			err = readLive(z, in.Day, out)
 		}
 		if err != nil {
 			return err
