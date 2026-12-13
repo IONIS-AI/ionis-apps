@@ -51,7 +51,7 @@ func (t tables) ddl() []string {
 		// input that stopped before its first batch is still known: merge and check require a
 		// completion record for each one.
 		`CREATE TABLE IF NOT EXISTS ` + t.Plan + ` (
-    input UInt64, path String, source LowCardinality(String), day String
+    input UInt64, path String, source LowCardinality(String), month String, day String
 ) ENGINE = ReplacingMergeTree ORDER BY input`,
 		`CREATE TABLE IF NOT EXISTS ` + t.Rejects + ` (
     input UInt64, reason LowCardinality(String), n UInt64, example String

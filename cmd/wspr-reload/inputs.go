@@ -28,7 +28,8 @@ type input struct {
 	Source string
 	Day    string // YYYY-MM-DD for a wspr.live day file, "" otherwise
 	Size   int64
-	MTime  int64 // modification time, ns
+	MTime  int64  // modification time, ns
+	Month  string // YYYY-MM: the month it was planned for
 }
 
 func (in input) Rank() uint8 { return ranks[in.Source] }
@@ -115,6 +116,9 @@ func (l layout) plan(month string) ([]input, error) {
 			return nil, err
 		}
 		ins = append(ins, input{Path: l.Export, Source: srcExport, Size: fi.Size(), MTime: fi.ModTime().UnixNano()})
+	}
+	for i := range ins {
+		ins[i].Month = month
 	}
 	return ins, nil
 }
