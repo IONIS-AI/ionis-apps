@@ -22,12 +22,12 @@ Group=ionis-data
 # -delay 60s between requests, including between the 6-hour pieces each day is asked
 # for in (-chunk-hours, default 6). What matters is DUTY CYCLE, not the gap: a piece
 # holds wspr.live for a few seconds, so at 60s apart we are idle most of the time. The
-# nightly job asks for the settle window (~3 days, 12 pieces), about a quarter of an
-# hour. There is no deadline on our side; there is a volunteer on theirs.
+# nightly job asks for the settle window (~3 days, 12 pieces, each a count and then the
+# rows: 24 requests), under half an hour. There is no deadline on our side; there is a volunteer on theirs.
 ExecStart=/usr/bin/wspr-live-download -dest ${IONIS_WSPR_LIVE_DIR} -delay 60s
 StandardOutput=journal
 StandardError=journal
 # Room for the pace and for wspr.live's longest allowed Retry-After (1 h, waited out, not
-# cut short) on more than one piece; a normal night takes about a quarter of an hour.
+# cut short) on more than one piece; a normal night takes under half an hour.
 TimeoutStartSec=6h
 Restart=no

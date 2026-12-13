@@ -77,9 +77,11 @@ func dayPath(root string, d time.Time) string {
 // knows whether the query will finish. When the limit hits mid-stream it cannot take the
 // 200 back, so it writes "__exception__ ... Code: 159 TIMEOUT_EXCEEDED" into the body and
 // stops. Checking the status and the gzip passes that. Until this check, five truncated
-// days were saved as complete, and every later run skipped them as final. So every line of
-// every piece is read as a JSON row and checked to be timed inside the piece; anything
-// else fails the piece, and only a day whose every piece passed is published.
+// days were saved as complete, and every later run skipped them as final. So:
+//   - each piece's rows are counted on the server first (countPiece), and fewer rows than
+//     that count fails the piece, whatever form the cut took;
+//   - every line is read as a JSON row and checked to be timed inside the piece;
+//   - only a day whose every piece passed is published.
 
 const (
 	// The fleet's Retry-After clamp: never sooner than a minute, never longer than an hour.
@@ -149,31 +151,11 @@ func fetchPiece(ctx context.Context, client *http.Client, endpoint string, from,
 	                  FORMAT JSONEachRow`,
 		from.Format(time.DateTime), to.Format(time.DateTime))
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/?query="+url.QueryEscape(q), nil)
+	resp, err := query(ctx, client, endpoint, q)
 	if err != nil {
 		return 0, err
 	}
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("request: %w", err)
-	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		// A wait is returned from the headers alone, before any body is read, so it is
-		// kept even if the body never arrives.
-		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
-			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
-				return 0, &restError{err: fmt.Errorf("HTTP %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After")), rest: d}
-			}
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
-		return 0, fmt.Errorf("ClickHouse exception %s", code)
-	}
 
 	lo, hi := from.Format(time.DateTime), to.Format(time.DateTime)
 	r := bufio.NewReaderSize(resp.Body, 64<<10)
@@ -210,6 +192,64 @@ func fetchPiece(ctx context.Context, client *http.Client, endpoint string, from,
 			return rows, fmt.Errorf("reading the answer: %w", readErr)
 		}
 	}
+}
+
+// query sends one request and returns the response for a 200 without an exception header;
+// the caller closes its body. Anything else is an error, a 429/503 with Retry-After a
+// *restError carrying the wait.
+func query(ctx context.Context, client *http.Client, endpoint, q string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/?query="+url.QueryEscape(q), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("request: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		// A wait is returned from the headers alone, before any body is read, so it is
+		// kept even if the body never arrives.
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				resp.Body.Close()
+				return nil, &restError{err: fmt.Errorf("HTTP %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After")), rest: d}
+			}
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
+		resp.Body.Close()
+		return nil, fmt.Errorf("ClickHouse exception %s", code)
+	}
+
+	return resp, nil
+}
+
+// countPiece asks how many rows [from, to) holds. It is asked BEFORE the rows, so a
+// window still filling (today, late uploads) can only have grown by the time the rows
+// come: fewer rows than this count means the answer was cut short, whatever form the cut
+// took. It is one small request, paced like the others.
+func countPiece(ctx context.Context, client *http.Client, endpoint string, from, to time.Time) (int64, error) {
+	q := fmt.Sprintf(`SELECT count() FROM wspr.rx WHERE time >= '%s' AND time < '%s' FORMAT TSV`,
+		from.Format(time.DateTime), to.Format(time.DateTime))
+	resp, err := query(ctx, client, endpoint, q)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return 0, fmt.Errorf("reading the count: %w", err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("the count is not a number: %.60q", body)
+	}
+	return n, nil
 }
 
 // localError is a failure on this machine (disk, permissions), which no retry of the
@@ -411,9 +451,21 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			if err := f.wait(ctx); err != nil {
 				return 0, 0, err
 			}
-			started := time.Now()
 			f.requested = true
-			piece, n, err = f.onePiece(ctx, from, to, dir, base)
+			var count int64
+			count, err = countPiece(ctx, f.client, f.endpoint, from, to)
+			var started time.Time
+			if err == nil {
+				if err = f.wait(ctx); err != nil {
+					return 0, 0, err
+				}
+				started = time.Now()
+				piece, n, err = f.onePiece(ctx, from, to, dir, base)
+			}
+			if err == nil && n < count {
+				os.Remove(piece)
+				err = fmt.Errorf("got %d rows; the server counted %d just before: the answer was cut short", n, count)
+			}
 			var re *restError
 			if errors.As(err, &re) {
 				// Kept on the fetcher, so it holds after the last attempt too, for the next day,
@@ -424,8 +476,8 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 				}
 			}
 			if err == nil {
-				log.Printf("[%s] %s–%s: %d rows in %.1fs", d.Format(time.DateOnly),
-					from.Format("15:04"), to.Format("15:04"), n, time.Since(started).Seconds())
+				log.Printf("[%s] %s–%s: %d rows in %.1fs (counted %d first; %d arrived since)", d.Format(time.DateOnly),
+					from.Format("15:04"), to.Format("15:04"), n, time.Since(started).Seconds(), count, n-count)
 				break
 			}
 			var le localError
