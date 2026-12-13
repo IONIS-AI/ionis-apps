@@ -183,7 +183,7 @@ func exportSource(e exportRow) item {
 	}}
 }
 
-func readExport(path string, out emit) error {
+func readExport(path, month string, out emit) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
@@ -216,6 +216,13 @@ func readExport(path string, out emit) error {
 	for {
 		n, err := rd.Read(buf)
 		for i := 0; i < n; i++ {
+			// Every row must be in the month the export was given for: an export of another
+			// month has the same shape and would load without a word.
+			if month != "" {
+				if got := time.UnixMilli(buf[i].Timestamp).UTC().Format("2006-01"); got != month {
+					return fmt.Errorf("%s holds a row of %s; it was given as the export of %s", path, got, month)
+				}
+			}
 			if e := out(exportSource(buf[i])); e != nil {
 				return e
 			}
@@ -249,7 +256,7 @@ func read(in input, out emit) error {
 		if err := same(in, fi); err != nil {
 			return err
 		}
-		if err := readExport(in.Path, out); err != nil {
+		if err := readExport(in.Path, in.Month, out); err != nil {
 			return err
 		}
 		if fi, err = os.Stat(in.Path); err != nil {
