@@ -1,0 +1,368 @@
+// wspr-reload — rebuild wspr.bronze from its kept inputs, by the IONIS Data Spec's merge rule.
+//
+// The inputs (wspr.bronze derived_from.sources) are WSPRnet's monthly archive, the wspr.live refetch,
+// the wspr.live daily files and the export of bronze's own 2026-05 rows. Every line of every input
+// goes through the one shared converter (internal/wspr), so frequency is in Hz on every path and a
+// value the column cannot hold is rejected and counted, never wrapped (OURS-1, OURS-4).
+//
+// Three steps, run in order:
+//
+//	-step stage   read each input into <table>_stage, and record in <table>_inputs and
+//	              <table>_rejects what it held. A recorded input is skipped on a rerun; an
+//	              unrecorded one's partial rows are deleted first.
+//	-step merge   build <table> from staging: one row per id, taken from the first input in the
+//	              rule's order (archive, refetch, daily, export); inside an input, the copy with the
+//	              earliest timestamp, then a non-zero distance, then the lowest row hash.
+//	-step check   prove the load: every input's staged rows equal what it recorded, the target holds
+//	              each staged id exactly once.
+//
+// It never writes wspr.bronze: the target is a new table, and replacing bronze with it is a
+// separate, deliberate step.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ClickHouse/ch-go"
+	"github.com/ClickHouse/ch-go/proto"
+)
+
+var Version = "dev"
+
+var ident = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+type config struct {
+	host, db, table string
+	workers, batch  int
+}
+
+func (c config) dial(ctx context.Context) (*ch.Client, error) {
+	return ch.Dial(ctx, ch.Options{Address: c.host, Database: c.db, Compression: ch.CompressionLZ4})
+}
+
+func main() {
+	var (
+		step      = flag.String("step", "", "stage, merge or check")
+		months    = flag.String("months", "", "Comma-separated YYYY-MM, or \"all\" for every month an input holds")
+		archive   = flag.String("archive-dir", "", "Folder of WSPRnet's wsprspots-YYYY-MM.csv.gz")
+		refetch   = flag.String("refetch-dir", "", "wspr.live refetch roots, YYYY/MM/DD.jsonl.gz, comma-separated, newest first: a day comes from the first that has it")
+		daily     = flag.String("daily-dir", "", "wspr.live daily root, YYYY/MM/DD.jsonl.gz")
+		skipDaily = flag.String("skip-daily", "", "Comma-separated YYYY-MM-DD: daily files that are not inputs (their refetched copies replace them)")
+		export    = flag.String("export", "", "Parquet export of bronze's own rows for -export-month")
+		exportMo  = flag.String("export-month", "2026-05", "The month -export holds")
+		host      = flag.String("host", "localhost:9000", "ClickHouse host:port")
+		db        = flag.String("db", "", "ClickHouse database (required)")
+		table     = flag.String("table", "", "Target table (required); staging and meta tables take its name as a prefix")
+		workers   = flag.Int("workers", 8, "Inputs read at once")
+		batchRows = flag.Int("batch", 1_000_000, "Rows per insert")
+		dryRun    = flag.Bool("dry-run", false, "stage: list the inputs and stop")
+		replace   = flag.Bool("replace", false, "merge: empty a target that already holds rows")
+	)
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "wspr-reload v%s — rebuild wspr.bronze from its kept inputs\n\n", Version)
+		flag.PrintDefaults()
+	}
+	flag.Parse()
+	if !ident.MatchString(*db) || !ident.MatchString(*table) {
+		log.Fatal("-db and -table are required, as plain identifiers")
+	}
+	if *db == "wspr" && *table == "bronze" {
+		log.Fatal("the target must be a new table, never wspr.bronze itself")
+	}
+	cfg := config{host: *host, db: *db, table: *table, workers: max(*workers, 1), batch: max(*batchRows, 1)}
+	t := names(*db, *table)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var err error
+	switch *step {
+	case "stage":
+		l := layout{ArchiveDir: *archive, RefetchDirs: splitList(*refetch), DailyDir: *daily,
+			SkipDaily: parseList(*skipDaily), Export: *export, ExportMonth: *exportMo}
+		err = runStage(ctx, cfg, t, l, *months, *dryRun)
+	case "merge":
+		err = runMerge(ctx, cfg, t, *replace)
+	case "check":
+		err = runCheck(ctx, cfg, t)
+	default:
+		flag.Usage()
+		os.Exit(2)
+	}
+	if err != nil {
+		log.Printf("FAILED: %v", err)
+		os.Exit(1)
+	}
+}
+
+func runStage(ctx context.Context, cfg config, t tables, l layout, monthList string, dryRun bool) error {
+	var ms []string
+	if monthList == "all" {
+		var err error
+		if ms, err = l.months(); err != nil {
+			return err
+		}
+	} else {
+		for m := range parseList(monthList) {
+			ms = append(ms, m)
+		}
+		sort.Strings(ms)
+	}
+	if len(ms) == 0 {
+		return errors.New("-months is required")
+	}
+	var ins []input
+	for _, m := range ms {
+		p, err := l.plan(m)
+		if err != nil {
+			return err
+		}
+		ins = append(ins, p...)
+	}
+	for d := range l.SkipDaily {
+		log.Printf("daily %s is not an input (-skip-daily)", d)
+	}
+	log.Printf("%d months, %d inputs", len(ms), len(ins))
+	if dryRun {
+		for _, in := range ins {
+			fmt.Printf("%-22s %12d  %s\n", in.Source, in.Size, in.Path)
+		}
+		return nil
+	}
+
+	conn, err := cfg.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	for _, q := range t.ddl() {
+		if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
+			return err
+		}
+	}
+	done, err := keys(ctx, conn, "SELECT input FROM "+t.Inputs)
+	if err != nil {
+		return err
+	}
+	staged, err := keys(ctx, conn, "SELECT DISTINCT input FROM "+t.Stage)
+	if err != nil {
+		return err
+	}
+	var todo []input
+	for _, in := range ins {
+		k := in.Key()
+		if done[k] {
+			continue
+		}
+		if staged[k] { // an earlier run stopped inside this input
+			log.Printf("removing the partial rows of %s", in.Path)
+			q := fmt.Sprintf("DELETE FROM %s WHERE input = %d", t.Stage, k)
+			if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
+				return err
+			}
+		}
+		todo = append(todo, in)
+	}
+	log.Printf("%d inputs already staged, %d to read", len(ins)-len(todo), len(todo))
+	sort.SliceStable(todo, func(i, j int) bool { return todo[i].Size > todo[j].Size })
+
+	jobs := make(chan input)
+	var (
+		mu    sync.Mutex
+		first error
+		wg    sync.WaitGroup
+	)
+	fail := func(err error) {
+		log.Printf("ERROR: %v", err)
+		mu.Lock()
+		if first == nil {
+			first = err
+		}
+		mu.Unlock()
+	}
+	for w := 0; w < cfg.workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := cfg.dial(ctx)
+			if err != nil {
+				fail(err)
+				for range jobs {
+				}
+				return
+			}
+			defer c.Close()
+			for in := range jobs {
+				tl, err := stageInput(ctx, c, t, in, cfg.batch)
+				if err != nil {
+					fail(err)
+					continue
+				}
+				log.Printf("%s %s: %d lines, %d kept, %d rejected%s", in.Source, in.Path, tl.Lines, tl.Kept, tl.Rejected(), summary(tl))
+			}
+		}()
+	}
+	for _, in := range todo {
+		mu.Lock()
+		stopNow := first != nil
+		mu.Unlock()
+		if stopNow || ctx.Err() != nil {
+			break
+		}
+		jobs <- in
+	}
+	close(jobs)
+	wg.Wait()
+	if first != nil {
+		return first
+	}
+	return ctx.Err()
+}
+
+func keys(ctx context.Context, conn *ch.Client, q string) (map[uint64]bool, error) {
+	var c proto.ColUInt64
+	set := map[uint64]bool{}
+	err := conn.Do(ctx, ch.Query{Body: q, Result: proto.Results{{Name: "input", Data: &c}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < c.Rows(); i++ {
+				set[c.Row(i)] = true
+			}
+			c.Reset()
+			return nil
+		}})
+	return set, err
+}
+
+func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
+	var c proto.ColUInt64
+	var out []uint64
+	err := conn.Do(ctx, ch.Query{Body: q, Result: proto.Results{{Name: "v", Data: &c}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < c.Rows(); i++ {
+				out = append(out, c.Row(i))
+			}
+			c.Reset()
+			return nil
+		}})
+	return out, err
+}
+
+// rowHash is the last tie-break inside one input: the lowest hash of the row's values.
+const rowHash = "cityHash64(timestamp, reporter, reporter_grid, snr, frequency, callsign, grid, power, drift, distance, azimuth, band, version, code)"
+
+// mergeSQL builds one id range of the target. Staging is ordered by (id, rank, timestamp), so each
+// id's copies arrive together and LIMIT 1 BY keeps the first by the rule.
+func mergeSQL(t tables, part uint64) string {
+	return fmt.Sprintf(`INSERT INTO %s
+SELECT id, timestamp, reporter, reporter_grid, snr, frequency,
+       if(rank = %d, 'MHz', 'Hz') AS frequency_precision,
+       callsign, grid, power, drift, distance, azimuth, band, 'WSPR' AS mode, version, code, 15 AS column_count,
+       multiIf(rank = %d, '%s', rank = %d, '%s', rank = %d, '%s', '%s') AS source
+FROM %s
+WHERE intDiv(id, 100000000) = %d
+ORDER BY id, rank, timestamp, distance = 0, %s
+LIMIT 1 BY id`,
+		t.Target, ranks[srcExport],
+		ranks[srcArchive], srcArchive, ranks[srcRefetch], srcRefetch, ranks[srcDaily], srcDaily, srcExport,
+		t.Stage, part, rowHash)
+}
+
+func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
+	conn, err := cfg.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	n, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Target)
+	if err != nil {
+		return err
+	}
+	if n[0] > 0 {
+		if !replace {
+			return fmt.Errorf("%s already holds %d rows; -replace empties it first", t.Target, n[0])
+		}
+		if err := conn.Do(ctx, ch.Query{Body: "TRUNCATE TABLE " + t.Target}); err != nil {
+			return err
+		}
+	}
+	parts, err := uint64s(ctx, conn, "SELECT DISTINCT toUInt64(intDiv(id, 100000000)) AS v FROM "+t.Stage+" ORDER BY v")
+	if err != nil {
+		return err
+	}
+	for _, p := range parts {
+		start := time.Now()
+		if err := conn.Do(ctx, ch.Query{Body: mergeSQL(t, p)}); err != nil {
+			return fmt.Errorf("merge ids %d00000000..: %w", p, err)
+		}
+		log.Printf("merged ids %d00000000.. in %s", p, time.Since(start).Round(time.Second))
+	}
+	return nil
+}
+
+// runCheck proves what the load did, with counts read from the tables.
+func runCheck(ctx context.Context, cfg config, t tables) error {
+	conn, err := cfg.dial(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	one := func(q string) (uint64, error) {
+		v, err := uint64s(ctx, conn, q)
+		if err != nil {
+			return 0, err
+		}
+		return v[0], nil
+	}
+	var bad []string
+	checks := []struct{ what, q string }{
+		{"inputs whose lines are not kept + rejected",
+			"SELECT count() AS v FROM " + t.Inputs + " WHERE lines != kept + rejected"},
+		{"inputs whose rejects table disagrees",
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, sum(n) AS r FROM " + t.Rejects + " GROUP BY input) j USING input WHERE i.rejected != j.r"},
+		{"inputs whose staged rows are not what they kept",
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s"},
+		{"staged inputs with no record (a partial load)",
+			"SELECT count() AS v FROM (SELECT DISTINCT input FROM " + t.Stage + ") WHERE input NOT IN (SELECT input FROM " + t.Inputs + ")"},
+		{"target ids held more than once",
+			"SELECT toUInt64(count() - uniqExact(id)) AS v FROM " + t.Target},
+	}
+	for _, c := range checks {
+		n, err := one(c.q)
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.what, err)
+		}
+		log.Printf("%-48s %d", c.what, n)
+		if n != 0 {
+			bad = append(bad, c.what)
+		}
+	}
+	staged, err := one("SELECT toUInt64(uniqExact(id)) AS v FROM " + t.Stage)
+	if err != nil {
+		return err
+	}
+	target, err := one("SELECT count() AS v FROM " + t.Target)
+	if err != nil {
+		return err
+	}
+	log.Printf("distinct ids staged %d, target rows %d", staged, target)
+	if staged != target {
+		bad = append(bad, "target rows are not the distinct staged ids")
+	}
+	if len(bad) > 0 {
+		return errors.New(strings.Join(bad, "; "))
+	}
+	log.Printf("check passed")
+	return nil
+}
