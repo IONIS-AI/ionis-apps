@@ -179,8 +179,14 @@ func checkManifest(dir string) error {
 	}
 	var missing []string
 	for rel := range listed {
-		// Lstat, as dayFiles reads directory entries: a symlink is not a day file there either.
+		// Lstat at every level, as planning reads directory entries: a symlinked day, month or
+		// year is not followed there, so it is not a file here either.
+		yd, err1 := os.Lstat(filepath.Join(dir, filepath.Dir(filepath.Dir(rel))))
+		md, err2 := os.Lstat(filepath.Join(dir, filepath.Dir(rel)))
 		fi, err := os.Lstat(filepath.Join(dir, rel))
+		if err == nil && (err1 != nil || err2 != nil || !yd.IsDir() || !md.IsDir()) {
+			err = fmt.Errorf("not a plain folder")
+		}
 		if err != nil || !fi.Mode().IsRegular() {
 			missing = append(missing, rel)
 		}

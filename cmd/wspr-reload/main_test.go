@@ -387,3 +387,34 @@ func TestTheSourceIsPartOfAnInputsIdentity(t *testing.T) {
 		t.Error("the same file as daily and as refetch has one key")
 	}
 }
+
+func TestTheRequiredShapeIsTheOneTheDDLCreates(t *testing.T) {
+	ddl := names("db", "x").ddl()[0]
+	at := 0
+	for _, c := range targetColumns {
+		i := strings.Index(ddl[at:], c.name+" "+c.typ)
+		if i < 0 {
+			t.Fatalf("%s %s is not next in the target DDL", c.name, c.typ)
+		}
+		at += i + len(c.name)
+	}
+}
+
+func TestAManifestDayUnderASymlinkedFolderIsNotAFile(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "refetch")
+	real := filepath.Join(root, "elsewhere")
+	touch(t, filepath.Join(real, "13.jsonl.gz"))
+	if err := os.MkdirAll(filepath.Join(dir, "2025"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "2025", "01")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+".days", []byte("2025-01-13\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := (layout{RefetchDirs: []string{dir}}).validate(); err == nil {
+		t.Error("a day under a symlinked month passed the manifest")
+	}
+}
