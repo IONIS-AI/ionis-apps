@@ -15,11 +15,11 @@ import (
 
 // tables names the reload's tables: the target, the staging table every input is read into, and the
 // meta tables that record what each input held and why any line was rejected.
-type tables struct{ Target, Stage, Inputs, Rejects string }
+type tables struct{ Target, Stage, Inputs, Rejects, Plan string }
 
 func names(db, table string) tables {
 	t := db + "." + table
-	return tables{Target: t, Stage: t + "_stage", Inputs: t + "_inputs", Rejects: t + "_rejects"}
+	return tables{Target: t, Stage: t + "_stage", Inputs: t + "_inputs", Rejects: t + "_rejects", Plan: t + "_plan"}
 }
 
 // The target is wspr.bronze's shape with the spec's planned changes (IONIS Data Spec 4.3.0,
@@ -47,6 +47,12 @@ func (t tables) ddl() []string {
     input UInt64, path String, source LowCardinality(String), day String,
     lines UInt64, kept UInt64, rejected UInt64, seconds Float64, loaded_at DateTime DEFAULT now()
 ) ENGINE = MergeTree ORDER BY input`,
+		// _plan holds every input a stage run planned, written before any row is read, so an
+		// input that stopped before its first batch is still known: merge and check require a
+		// completion record for each one.
+		`CREATE TABLE IF NOT EXISTS ` + t.Plan + ` (
+    input UInt64, path String, source LowCardinality(String), day String
+) ENGINE = ReplacingMergeTree ORDER BY input`,
 		`CREATE TABLE IF NOT EXISTS ` + t.Rejects + ` (
     input UInt64, reason LowCardinality(String), n UInt64, example String
 ) ENGINE = MergeTree ORDER BY (input, reason)`,
@@ -258,4 +264,15 @@ func summary(tl tally) string {
 	}
 	sort.Strings(parts)
 	return " (" + strings.Join(parts, ", ") + ")"
+}
+
+// targetColumns is the target's required shape, in order, as the DDL above creates it. merge and
+// check refuse a target that differs: a code column of UInt8, say, would store -1 as 255 and the
+// check, casting to the same type, would not see it.
+var targetColumns = []column{
+	{"id", "UInt64"}, {"timestamp", "DateTime"}, {"reporter", "FixedString(16)"}, {"reporter_grid", "FixedString(8)"},
+	{"snr", "Int8"}, {"frequency", "UInt64"}, {"frequency_precision", "LowCardinality(String)"},
+	{"callsign", "FixedString(16)"}, {"grid", "FixedString(8)"}, {"power", "Int8"}, {"drift", "Int8"},
+	{"distance", "UInt32"}, {"azimuth", "UInt16"}, {"band", "Int32"}, {"mode", "FixedString(8)"},
+	{"version", "String"}, {"code", "Int8"}, {"column_count", "UInt8"}, {"source", "LowCardinality(String)"},
 }

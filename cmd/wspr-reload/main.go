@@ -192,6 +192,9 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 			}
 		}
 	}
+	if err := writePlan(ctx, conn, t, ins); err != nil {
+		return err
+	}
 	var todo []input
 	for _, in := range ins {
 		k := in.Key()
@@ -301,6 +304,56 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 
 type column struct{ name, typ string }
 
+// writePlan records every planned input before any row is read (stage.go, _plan).
+func writePlan(ctx context.Context, conn *ch.Client, t tables, ins []input) error {
+	if len(ins) == 0 {
+		return nil
+	}
+	var cIn proto.ColUInt64
+	var cPath, cSrc, cDay proto.ColStr
+	for _, in := range ins {
+		cIn.Append(in.Key())
+		cPath.Append(in.Path)
+		cSrc.Append(in.Source)
+		cDay.Append(in.Day)
+	}
+	cols := proto.Input{{Name: "input", Data: &cIn}, {Name: "path", Data: &cPath}, {Name: "source", Data: &cSrc}, {Name: "day", Data: &cDay}}
+	return conn.Do(ctx, ch.Query{Body: insertInto(t.Plan, cols), Input: cols})
+}
+
+// ready is what merge and check require before they touch the target: the target has the
+// reload's shape, something was planned, and every planned input finished staging. It runs
+// before merge -replace empties the target, so a wrong or unfinished setup costs nothing.
+func ready(ctx context.Context, conn *ch.Client, t tables) error {
+	cols, err := columnTypes(ctx, conn, t.Target)
+	if err != nil {
+		return err
+	}
+	if len(cols) != len(targetColumns) {
+		return fmt.Errorf("%s has %d columns, the reload's shape has %d", t.Target, len(cols), len(targetColumns))
+	}
+	for i, c := range cols {
+		if c != targetColumns[i] {
+			return fmt.Errorf("%s column %d is %s %s; the reload's shape has %s %s", t.Target, i+1, c.name, c.typ, targetColumns[i].name, targetColumns[i].typ)
+		}
+	}
+	n, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Plan)
+	if err != nil {
+		return fmt.Errorf("%s: %w (stage first)", t.Plan, err)
+	}
+	if n[0] == 0 {
+		return fmt.Errorf("%s is empty: nothing was staged", t.Plan)
+	}
+	open, err := uint64s(ctx, conn, "SELECT count() AS v FROM (SELECT DISTINCT input FROM "+t.Plan+") WHERE input NOT IN (SELECT input FROM "+t.Inputs+")")
+	if err != nil {
+		return err
+	}
+	if open[0] > 0 {
+		return fmt.Errorf("%d planned inputs have not finished staging; run stage again", open[0])
+	}
+	return nil
+}
+
 // columnTypes lists a table's columns in order. db.table is split for system.columns.
 func columnTypes(ctx context.Context, conn *ch.Client, table string) ([]column, error) {
 	db, tb, ok := strings.Cut(table, ".")
@@ -377,6 +430,9 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 		return err
 	}
 	defer conn.Close()
+	if err := ready(ctx, conn, t); err != nil {
+		return err
+	}
 	n, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Target)
 	if err != nil {
 		return err
@@ -417,14 +473,19 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 		}
 		return v[0], nil
 	}
+	if err := ready(ctx, conn, t); err != nil {
+		return err
+	}
 	var bad []string
+	// join_use_nulls off for these: an input with no staged or rejected rows must compare as
+	// 0, not as NULL, which != would drop and so pass.
 	checks := []struct{ what, q string }{
 		{"inputs whose lines are not kept + rejected",
 			"SELECT count() AS v FROM " + t.Inputs + " WHERE lines != kept + rejected"},
 		{"inputs whose rejects table disagrees",
-			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, sum(n) AS r FROM " + t.Rejects + " GROUP BY input) j USING input WHERE i.rejected != j.r"},
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, sum(n) AS r FROM " + t.Rejects + " GROUP BY input) j USING input WHERE i.rejected != j.r SETTINGS join_use_nulls = 0"},
 		{"inputs whose staged rows are not what they kept",
-			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s"},
+			"SELECT count() AS v FROM " + t.Inputs + " i LEFT JOIN (SELECT input, count() AS s FROM " + t.Stage + " GROUP BY input) j USING input WHERE i.kept != j.s SETTINGS join_use_nulls = 0"},
 		{"staged inputs with no record (a partial load)",
 			"SELECT count() AS v FROM (SELECT DISTINCT input FROM " + t.Stage + ") WHERE input NOT IN (SELECT input FROM " + t.Inputs + ")"},
 	}
