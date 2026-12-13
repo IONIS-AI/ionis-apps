@@ -22,14 +22,27 @@ var window = regexp.MustCompile(`time >= '([^']+)' AND time < '([^']+)'`)
 // answer function may replace a given request's body.
 type fakeServer struct {
 	mu       sync.Mutex
-	requests []string // "from|to" of each request, in order
+	requests []string // "from|to" of each rows request, in order
+	counts   int      // count requests answered
 	answer   func(n int, from, to string) (status int, header http.Header, body string)
+	count    func(from string) string // the count answer; default "3", the rows rowsFor makes
 }
 
 func (s *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	m := window.FindStringSubmatch(r.URL.Query().Get("query"))
 	if m == nil {
 		http.Error(w, "no window", 400)
+		return
+	}
+	if strings.Contains(r.URL.Query().Get("query"), "count()") {
+		s.mu.Lock()
+		s.counts++
+		s.mu.Unlock()
+		c := "3"
+		if s.count != nil {
+			c = s.count(m[1])
+		}
+		io.WriteString(w, c+"\n")
 		return
 	}
 	s.mu.Lock()
@@ -337,5 +350,54 @@ func TestEndpointHostOneSpelling(t *testing.T) {
 	}
 	if h := endpointHost("https://db1.wspr.live:8443"); h != "db1.wspr.live:8443" {
 		t.Errorf("non-default port dropped: %s", h)
+	}
+}
+
+// A piece cut short with no exception text at all (a clean end at a line boundary) is
+// refused by the count asked for first.
+func TestCleanCutIsRefusedByTheCount(t *testing.T) {
+	s := &fakeServer{answer: func(n int, from, to string) (int, http.Header, string) {
+		if strings.HasPrefix(from, "2025-09-26 06") {
+			return 200, nil, rowsFor(from, 2) // the count says 3
+		}
+		return 200, nil, rowsFor(from, 3)
+	}}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	root := t.TempDir()
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day)
+	if err == nil || !strings.Contains(err.Error(), "cut short") {
+		t.Fatalf("want a cut-short failure, got %v", err)
+	}
+	if _, statErr := os.Stat(dayPath(root, day)); statErr == nil {
+		t.Fatal("a short day was published")
+	}
+	if l := leftovers(t, root); len(l) != 0 {
+		t.Fatalf("left behind: %v", l)
+	}
+}
+
+// A window still filling can gain rows between the count and the rows: more is accepted.
+func TestRowsArrivingAfterTheCountAreAccepted(t *testing.T) {
+	s := &fakeServer{count: func(string) string { return "2" }}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	rows, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	if err != nil || rows != 3 {
+		t.Fatalf("rows %d, err %v", rows, err)
+	}
+}
+
+// A count that is not a number (an exception in its place) fails the piece.
+func TestCountNotANumberFails(t *testing.T) {
+	s := &fakeServer{count: func(string) string { return "Code: 159. DB::Exception" }}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 24).fetchDay(context.Background(), t.TempDir(), day)
+	if err == nil || !strings.Contains(err.Error(), "not a number") {
+		t.Fatalf("got %v", err)
+	}
+	if len(s.sent()) != 0 {
+		t.Fatal("rows asked for after a bad count")
 	}
 }
