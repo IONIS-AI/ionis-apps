@@ -28,14 +28,18 @@ type input struct {
 	Source string
 	Day    string // YYYY-MM-DD for a wspr.live day file, "" otherwise
 	Size   int64
+	MTime  int64 // modification time, ns
 }
 
 func (in input) Rank() uint8 { return ranks[in.Source] }
 
-// Key identifies the file in the staging and meta tables.
+// Key identifies the file in the staging and meta tables: its path, size and modification time.
+// A file replaced at the same path (wspr-live-download writes a grown day to the same name) is a
+// different input, so a staged copy of the old one is never taken for it: the old key is no
+// longer in the plan, and staging refuses the target (runStage).
 func (in input) Key() uint64 {
 	h := fnv.New64a()
-	h.Write([]byte(in.Path))
+	fmt.Fprintf(h, "%s\x00%d\x00%d", in.Path, in.Size, in.MTime)
 	return h.Sum64()
 }
 
@@ -64,7 +68,7 @@ func (l layout) plan(month string) ([]input, error) {
 	if l.ArchiveDir != "" {
 		p := filepath.Join(l.ArchiveDir, "wsprspots-"+month+".csv.gz")
 		if fi, err := os.Stat(p); err == nil {
-			ins = append(ins, input{Path: p, Source: srcArchive, Size: fi.Size()})
+			ins = append(ins, input{Path: p, Source: srcArchive, Size: fi.Size(), MTime: fi.ModTime().UnixNano()})
 		} else if !os.IsNotExist(err) {
 			return nil, err
 		}
@@ -91,6 +95,12 @@ func (l layout) plan(month string) ([]input, error) {
 		}
 		for _, in := range days {
 			if l.SkipDaily[in.Day] {
+				// A daily file is skipped only because a refetch replaces it. With no refetch of
+				// the day selected (a refetch folder left off, say), skipping it would drop every
+				// spot only it holds.
+				if !have[in.Day] {
+					return nil, fmt.Errorf("daily %s is skipped (-skip-daily) but no refetch folder has that day", in.Day)
+				}
 				continue
 			}
 			in.Source = srcDaily
@@ -102,7 +112,7 @@ func (l layout) plan(month string) ([]input, error) {
 		if err != nil {
 			return nil, err
 		}
-		ins = append(ins, input{Path: l.Export, Source: srcExport, Size: fi.Size()})
+		ins = append(ins, input{Path: l.Export, Source: srcExport, Size: fi.Size(), MTime: fi.ModTime().UnixNano()})
 	}
 	return ins, nil
 }
@@ -167,7 +177,8 @@ func checkManifest(dir string) error {
 	}
 	var missing []string
 	for rel := range listed {
-		fi, err := os.Stat(filepath.Join(dir, rel))
+		// Lstat, as dayFiles reads directory entries: a symlink is not a day file there either.
+		fi, err := os.Lstat(filepath.Join(dir, rel))
 		if err != nil || !fi.Mode().IsRegular() {
 			missing = append(missing, rel)
 		}
@@ -209,7 +220,7 @@ func dayFiles(root, month string) ([]input, error) {
 		if err != nil {
 			return nil, err
 		}
-		ins = append(ins, input{Path: filepath.Join(dir, e.Name()), Day: month + "-" + m[1], Size: fi.Size()})
+		ins = append(ins, input{Path: filepath.Join(dir, e.Name()), Day: month + "-" + m[1], Size: fi.Size(), MTime: fi.ModTime().UnixNano()})
 	}
 	return ins, nil
 }

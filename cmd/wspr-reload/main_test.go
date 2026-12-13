@@ -38,6 +38,7 @@ func TestPlanTakesExactlyTheListedInputs(t *testing.T) {
 	touch(t, filepath.Join(l.DailyDir, "2026/05/22.jsonl.gz"))
 	touch(t, filepath.Join(l.DailyDir, "2026/08/25.jsonl.gz")) // cut: the refetched copy replaces it
 	touch(t, filepath.Join(l.DailyDir, "2026/08/26.jsonl.gz"))
+	touch(t, filepath.Join(root, "r/2026/08/25.jsonl.gz")) // the refetched 25th
 	touch(t, l.Export)
 
 	may, err := l.plan("2026-05")
@@ -62,8 +63,15 @@ func TestPlanTakesExactlyTheListedInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(aug) != 1 || aug[0].Day != "2026-08-26" {
-		t.Errorf("2026-08 inputs %+v, want only the 26th: the 25th is skipped and there is no export", aug)
+	if len(aug) != 2 || aug[0].Source != srcRefetch || aug[0].Day != "2026-08-25" || aug[1].Source != srcDaily || aug[1].Day != "2026-08-26" {
+		t.Errorf("2026-08 inputs %+v, want the refetched 25th and the daily 26th", aug)
+	}
+	// Skipping a daily file with no refetch of its day would drop its spots: refused.
+	if err := os.Remove(filepath.Join(root, "r/2026/08/25.jsonl.gz")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.plan("2026-08"); err == nil || !strings.Contains(err.Error(), "no refetch folder has that day") {
+		t.Errorf("a skipped day with no refetch: %v", err)
 	}
 	ms, err := l.months()
 	if err != nil {
@@ -297,5 +305,40 @@ func TestARefetchFolderMustMatchItsManifest(t *testing.T) {
 	write("2025-1-13\n")
 	if err := l.validate(); err == nil || !strings.Contains(err.Error(), "not YYYY-MM-DD") {
 		t.Errorf("a bad line: %v", err)
+	}
+}
+
+func TestAFileReplacedAtItsPathIsANewInput(t *testing.T) {
+	a := input{Path: "/d/2026/12/10.jsonl.gz", Size: 100, MTime: 1}
+	for _, b := range []input{
+		{Path: a.Path, Size: 101, MTime: 1},
+		{Path: a.Path, Size: 100, MTime: 2},
+		{Path: "/d/2026/12/11.jsonl.gz", Size: 100, MTime: 1},
+	} {
+		if a.Key() == b.Key() {
+			t.Errorf("%+v has the key of %+v", b, a)
+		}
+	}
+	if a.Key() != (input{Path: a.Path, Size: 100, MTime: 1}).Key() {
+		t.Error("the same file gave two keys")
+	}
+}
+
+func TestAManifestDayThatIsASymlinkIsNotAFile(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "refetch")
+	real := filepath.Join(root, "elsewhere.jsonl.gz")
+	touch(t, real)
+	if err := os.MkdirAll(filepath.Join(dir, "2025", "01"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, filepath.Join(dir, "2025", "01", "13.jsonl.gz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+".days", []byte("2025-01-13\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := (layout{RefetchDirs: []string{dir}}).validate(); err == nil {
+		t.Error("a symlinked day passed the manifest")
 	}
 }
