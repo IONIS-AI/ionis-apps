@@ -132,6 +132,19 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	if err != nil {
 		return err
 	}
+	// The months -skip-daily names are planned too, so each skipped day's refetch is checked
+	// even when nothing else on disk holds that month.
+	seen := map[string]bool{}
+	for _, m := range all {
+		seen[m] = true
+	}
+	for d := range l.SkipDaily {
+		if m := d[:min(7, len(d))]; !seen[m] {
+			seen[m] = true
+			all = append(all, m)
+		}
+	}
+	sort.Strings(all)
 	byMonth := map[string][]input{}
 	for _, m := range all {
 		if byMonth[m], err = l.plan(m); err != nil {
@@ -391,7 +404,7 @@ func replaced(e planEntry, month []input, skip map[string]bool, refetchDirs []st
 	}
 	for _, in := range month {
 		switch {
-		case in.Path == e.path,
+		case in.Path == e.path && in.Source == e.source,
 			// a newer refetch for a refetch (a daily file may be short of it); for a daily file,
 			// a refetch only when -skip-daily names the day, as the daily file is otherwise
 			// kept beside the refetch

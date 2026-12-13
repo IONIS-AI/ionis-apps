@@ -613,3 +613,17 @@ func TestASkippedDayNeedsItsRefetchEvenWithTheDailyFileGone(t *testing.T) {
 		t.Errorf("a skipped day with neither file: %v", err)
 	}
 }
+
+func TestAnUnstorableTimestampIsARejectNotAWrongFile(t *testing.T) {
+	line := "1,-1,K1ABC,FN42,-10,14.097100,K2XYZ,FN31,23,0,5,10,14,2.6.1,0\n" // 1969
+	if err := readArchive(strings.NewReader(line), "2025-01", func(item) error { return nil }); err != nil {
+		t.Errorf("a 1969 timestamp stopped the file: %v", err)
+	}
+}
+
+func TestASamePathUnderAnotherSourceIsNotAStandIn(t *testing.T) {
+	month := []input{{Path: "/r/2026/08/26.jsonl.gz", Source: srcDaily, Day: "2026-08-26"}}
+	if replaced(planEntry{path: "/r/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}, month, nil, nil) {
+		t.Error("the refetch folder given as -daily-dir stood in for the refetch")
+	}
+}

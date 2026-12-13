@@ -84,7 +84,7 @@ func readArchive(r io.Reader, month string, out emit) error {
 		if where == "" {
 			where = "line " + strconv.Itoa(n)
 		}
-		if month != "" && reason == "" {
+		if month != "" && reason == "" && storable(s.Time) {
 			if got := s.Time.UTC().Format("2006-01"); got != month {
 				return fmt.Errorf("line %d is a spot of %s, in the archive of %s; the file is under the wrong name", n, got, month)
 			}
@@ -135,7 +135,7 @@ func readLive(r io.Reader, day string, out emit) error {
 		if !ok {
 			return out(item{reason: "timestamp invalid", where: where})
 		}
-		if day != "" && ts.UTC().Format("2006-01-02") != day {
+		if day != "" && storable(ts) && ts.UTC().Format("2006-01-02") != day {
 			return fmt.Errorf("line %d is a spot of %s, in the file of %s; the file is under the wrong name", n, ts.UTC().Format("2006-01-02"), day)
 		}
 		return out(item{where: where, src: wspr.Source{
@@ -318,4 +318,11 @@ var exportColumns = []struct {
 	{"callsign", "FIXED_LEN_BYTE_ARRAY", 16}, {"grid", "FIXED_LEN_BYTE_ARRAY", 8}, {"power", "INT32", 0},
 	{"drift", "INT32", 0}, {"distance", "INT32", 0}, {"azimuth", "INT32", 0}, {"band", "INT32", 0},
 	{"version", "FIXED_LEN_BYTE_ARRAY", 8}, {"code", "INT32", 0},
+}
+
+// storable reports whether a timestamp fits the target's DateTime. One that doesn't is a bad row,
+// which the converter rejects and counts; the wrong-name checks look only at the rest.
+func storable(t time.Time) bool {
+	u := t.Unix()
+	return u >= 0 && u <= math.MaxUint32
 }
