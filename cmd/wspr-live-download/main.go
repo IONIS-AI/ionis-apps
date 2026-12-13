@@ -303,10 +303,19 @@ func (f *fetcher) loadNotBefore() error {
 	if f.statePath == "" {
 		return nil
 	}
-	data, err := os.ReadFile(f.statePath)
+	// Never follows a link, never blocks on a FIFO, and reads only a regular file, a line long.
+	sf, err := os.OpenFile(f.statePath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	if st, err := sf.Stat(); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", f.statePath)
+	}
+	data, err := io.ReadAll(io.LimitReader(sf, 256))
 	if err != nil {
 		return err
 	}
@@ -455,6 +464,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			}
 			f.requested = true
 			var count int64
+			counted := time.Now()
 			count, err = countPiece(ctx, f.client, f.endpoint, from, to)
 			var started time.Time
 			if err == nil {
@@ -468,7 +478,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 			// count exactly. One still filling may have grown since the count, so there fewer
 			// rows than counted is the failure; that day is in the settle window and is asked
 			// for again on later nights, when the exact rule applies.
-			closed := started.Sub(to) > settledAfter
+			closed := counted.Sub(to) > settledAfter // settled before the count was asked
 			if err == nil && (n < count || (closed && n != count)) {
 				os.Remove(piece)
 				err = fmt.Errorf("got %d rows; the server counted %d just before: the answer is not the whole window", n, count)
