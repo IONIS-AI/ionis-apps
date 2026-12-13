@@ -33,13 +33,15 @@ type input struct {
 
 func (in input) Rank() uint8 { return ranks[in.Source] }
 
-// Key identifies the file in the staging and meta tables: its path, size and modification time.
+// Key identifies the input in the staging and meta tables: its source, path, size and
+// modification time. The source is in it because it decides the row's rank: the same file staged
+// as a daily file and later listed as a refetch is a different input.
 // A file replaced at the same path (wspr-live-download writes a grown day to the same name) is a
 // different input, so a staged copy of the old one is never taken for it: the old key is no
 // longer in the plan, and staging refuses the target (runStage).
 func (in input) Key() uint64 {
 	h := fnv.New64a()
-	fmt.Fprintf(h, "%s\x00%d\x00%d", in.Path, in.Size, in.MTime)
+	fmt.Fprintf(h, "%s\x00%s\x00%d\x00%d", in.Source, in.Path, in.Size, in.MTime)
 	return h.Sum64()
 }
 
@@ -188,14 +190,23 @@ func checkManifest(dir string) error {
 		return fmt.Errorf("refetch folder %s: %d of the %d days in %s have no file yet (first: %s); wait for the fetch to finish",
 			dir, len(missing), len(listed), filepath.Base(man), missing[0])
 	}
-	files, err := filepath.Glob(filepath.Join(dir, "[0-9][0-9][0-9][0-9]", "[0-1][0-9]", "[0-3][0-9].jsonl.gz"))
+	months, err := monthDirs(dir)
 	if err != nil {
 		return err
 	}
-	for _, f := range files {
-		rel, _ := filepath.Rel(dir, f)
-		if !listed[rel] {
-			return fmt.Errorf("refetch folder %s holds %s, which %s does not list", dir, rel, filepath.Base(man))
+	for _, m := range months {
+		ents, err := os.ReadDir(filepath.Join(dir, m[:4], m[5:]))
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if !dayRe.MatchString(e.Name()) {
+				continue
+			}
+			rel := filepath.Join(m[:4], m[5:], e.Name())
+			if !listed[rel] {
+				return fmt.Errorf("refetch folder %s holds %s, which %s does not list", dir, rel, filepath.Base(man))
+			}
 		}
 	}
 	return nil
@@ -243,12 +254,12 @@ func (l layout) months() ([]string, error) {
 		if root == "" {
 			continue
 		}
-		years, _ := filepath.Glob(filepath.Join(root, "[0-9][0-9][0-9][0-9]", "[0-1][0-9]"))
-		for _, y := range years {
-			m := filepath.Base(filepath.Dir(y)) + "-" + filepath.Base(y)
-			if monthRe.MatchString(m) {
-				set[m] = true
-			}
+		ms, err := monthDirs(root)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range ms {
+			set[m] = true
 		}
 	}
 	if l.Export != "" {
@@ -280,4 +291,33 @@ func parseList(s string) map[string]bool {
 		}
 	}
 	return set
+}
+
+var yearRe = regexp.MustCompile(`^[0-9]{4}$`)
+
+// monthDirs lists the YYYY/MM folders under a root as YYYY-MM, reading the folders themselves:
+// a root is a path, never a pattern (a folder named refetch[2] is that folder). Read errors are
+// returned, never taken as "no months".
+func monthDirs(root string) ([]string, error) {
+	years, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, y := range years {
+		if !y.IsDir() || !yearRe.MatchString(y.Name()) {
+			continue
+		}
+		mons, err := os.ReadDir(filepath.Join(root, y.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range mons {
+			if ym := y.Name() + "-" + m.Name(); m.IsDir() && monthRe.MatchString(ym) {
+				out = append(out, ym)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }

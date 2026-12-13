@@ -32,9 +32,20 @@ type item struct {
 
 type emit func(item) error
 
-func openGzip(path string) (io.ReadCloser, *os.File, error) {
-	f, err := os.Open(path)
+// openGzip opens a planned input. The open file is checked against the plan before a byte is
+// read: a file renamed over the path later is a different file, and this one stays what was
+// planned while it is read.
+func openGzip(in input) (io.ReadCloser, *os.File, error) {
+	f, err := os.Open(in.Path)
 	if err != nil {
+		return nil, nil, err
+	}
+	fi, err := f.Stat()
+	if err == nil {
+		err = same(in, fi)
+	}
+	if err != nil {
+		f.Close()
 		return nil, nil, err
 	}
 	z, err := gzip.NewReader(bufio.NewReaderSize(f, 1<<20))
@@ -200,13 +211,35 @@ func readExport(path string, out emit) error {
 	}
 }
 
-// read sends every line or row of the input to out.
+// same reports whether fi is the file the plan listed. A file replaced between planning and
+// reading would otherwise be read and recorded under the old file's key.
+func same(in input, fi os.FileInfo) error {
+	if fi.Size() != in.Size || fi.ModTime().UnixNano() != in.MTime {
+		return fmt.Errorf("%s changed after it was planned (size %d, was %d); stage again", in.Path, fi.Size(), in.Size)
+	}
+	return nil
+}
+
+// read sends every line or row of the input to out, after checking the file is the one planned.
 func read(in input, out emit) error {
 	switch in.Source {
 	case srcExport:
-		return readExport(in.Path, out)
+		fi, err := os.Stat(in.Path)
+		if err != nil {
+			return err
+		}
+		if err := same(in, fi); err != nil {
+			return err
+		}
+		if err := readExport(in.Path, out); err != nil {
+			return err
+		}
+		if fi, err = os.Stat(in.Path); err != nil {
+			return err
+		}
+		return same(in, fi)
 	case srcArchive, srcRefetch, srcDaily:
-		z, f, err := openGzip(in.Path)
+		z, f, err := openGzip(in)
 		if err != nil {
 			return err
 		}
