@@ -535,7 +535,7 @@ func TestARetiredInputNeedsAStandIn(t *testing.T) {
 		{planEntry{path: "/e.parquet", source: srcExport}, false},                                 // left off
 		{planEntry{path: "/d/2026/08/27.jsonl.gz", source: srcDaily, day: "2026-08-27"}, false},   // gone
 	} {
-		if got := replaced(c.e, month, map[string]bool{"2026-08-26": true}); got != c.want {
+		if got := replaced(c.e, month, map[string]bool{"2026-08-26": true}, []string{"/r2", "/r1"}); got != c.want {
 			t.Errorf("%+v: replaced %v, want %v", c.e, got, c.want)
 		}
 	}
@@ -543,11 +543,11 @@ func TestARetiredInputNeedsAStandIn(t *testing.T) {
 
 func TestADailyFileDoesNotStandInForARefetch(t *testing.T) {
 	month := []input{{Path: "/d/2026/08/26.jsonl.gz", Source: srcDaily, Day: "2026-08-26"}}
-	if replaced(planEntry{path: "/r/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}, month, nil) {
+	if replaced(planEntry{path: "/r/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}, month, nil, nil) {
 		t.Error("a daily file stood in for a refetch")
 	}
 	refetch := []input{{Path: "/r/2026/08/26.jsonl.gz", Source: srcRefetch, Day: "2026-08-26"}}
-	if replaced(planEntry{path: "/d/2026/08/26.jsonl.gz", source: srcDaily, day: "2026-08-26"}, refetch, nil) {
+	if replaced(planEntry{path: "/d/2026/08/26.jsonl.gz", source: srcDaily, day: "2026-08-26"}, refetch, nil, []string{"/r"}) {
 		t.Error("a refetch stood in for a daily file whose day is not skipped")
 	}
 }
@@ -581,5 +581,16 @@ func TestALiveFileUnderTheWrongDayIsRefused(t *testing.T) {
 	}
 	if err := readLive(strings.NewReader(line+"\n"), "2026-09-03", func(item) error { return nil }); err != nil {
 		t.Errorf("a 09-03 spot in its own file: %v", err)
+	}
+}
+
+func TestAnOlderRefetchDoesNotStandInForANewerOne(t *testing.T) {
+	month := []input{{Path: "/r1/2026/08/26.jsonl.gz", Source: srcRefetch, Day: "2026-08-26"}}
+	newer := planEntry{path: "/r2/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}
+	if replaced(newer, month, nil, []string{"/r1"}) {
+		t.Error("with the newer folder left off, the older copy stood in for it")
+	}
+	if !replaced(newer, month, nil, []string{"/r1", "/r2"}) {
+		t.Error("-refetch-dir lists /r1 first, so its copy is the newer and stands in")
 	}
 }

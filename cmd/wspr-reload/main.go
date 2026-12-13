@@ -271,7 +271,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		// Retired only if the layout still holds what it stood for: a file at its path, the
 		// same day from a wspr.live folder, or the same archive or export. An input simply left
 		// off (-export forgotten on a retry, say) is refused, never dropped.
-		if !replaced(e, byMonth[e.month], l.SkipDaily) {
+		if !replaced(e, byMonth[e.month], l.SkipDaily, l.RefetchDirs) {
 			return fmt.Errorf("unfinished input %s (%s) is not in the current layout and nothing replaces it; give it again, or stage into a new target", e.path, e.source)
 		}
 		m := e.month
@@ -378,15 +378,28 @@ type planEntry struct{ path, source, month, day string }
 
 // replaced reports whether the month's current inputs hold a stand-in for e: a file at its
 // path, the same day from wspr.live, or the same source for a whole-month input.
-func replaced(e planEntry, month []input, skip map[string]bool) bool {
+func replaced(e planEntry, month []input, skip map[string]bool, refetchDirs []string) bool {
+	// A refetch folder's place in -refetch-dir, newest first; -1 if it is not listed.
+	rank := func(path string) int {
+		dir := filepath.Dir(filepath.Dir(filepath.Dir(path)))
+		for i, d := range refetchDirs {
+			if filepath.Clean(d) == dir {
+				return i
+			}
+		}
+		return -1
+	}
 	for _, in := range month {
 		switch {
 		case in.Path == e.path,
 			// a newer refetch for a refetch (a daily file may be short of it); for a daily file,
 			// a refetch only when -skip-daily names the day, as the daily file is otherwise
 			// kept beside the refetch
+			// For a refetch, only a copy from a folder listed ahead of the old copy's: with the
+			// old folder left off, nothing says the remaining copy is the newer one.
 			e.day != "" && in.Day == e.day && in.Source == srcRefetch &&
-				(e.source == srcRefetch || e.source == srcDaily && skip[e.day]),
+				(e.source == srcRefetch && rank(e.path) >= 0 && rank(in.Path) < rank(e.path) ||
+					e.source == srcDaily && skip[e.day]),
 			e.day == "" && in.Day == "" && in.Source == e.source:
 			return true
 		}
@@ -614,6 +627,9 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 	if err != nil {
 		return err
 	}
+	if n[0] > 0 && !replace {
+		return fmt.Errorf("%s already holds %d rows; -replace empties it first", t.Target, n[0])
+	}
 	// The id ranges are read before anything is emptied: this reads every staged id, so an
 	// unreadable staging table fails here with the target still whole.
 	parts, err := uint64s(ctx, conn, "SELECT DISTINCT toUInt64(intDiv(id, 100000000)) AS v FROM "+t.Stage+" ORDER BY v")
@@ -628,13 +644,10 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 			return fmt.Errorf("%s: %w", c.what, err)
 		}
 		if v[0] != 0 {
-			return fmt.Errorf("staging is not whole (%s: %d); stage again before merging", c.what, v[0])
+			return fmt.Errorf("staging is not whole (%s: %d); stage into a new target", c.what, v[0])
 		}
 	}
 	if n[0] > 0 {
-		if !replace {
-			return fmt.Errorf("%s already holds %d rows; -replace empties it first", t.Target, n[0])
-		}
 		if err := conn.Do(ctx, ch.Query{Body: "TRUNCATE TABLE " + t.Target}); err != nil {
 			return err
 		}
