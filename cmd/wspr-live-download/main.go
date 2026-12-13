@@ -53,7 +53,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -269,9 +268,13 @@ func countDays(ctx context.Context, client *http.Client, endpoint string, from, 
 		return nil, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	const most = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, most+1))
 	if err != nil {
 		return nil, fmt.Errorf("reading the day counts: %w", err)
+	}
+	if len(body) > most {
+		return nil, fmt.Errorf("the day counts are longer than %d bytes: not read as a part", most)
 	}
 	counts := map[string]int64{}
 	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
@@ -318,10 +321,13 @@ func fileRows(path string) (int64, error) {
 // grown returns the days in [from, to) that the server now holds more rows of than their
 // file on disk: spots that arrived after the day was fetched. One request, paced like the
 // others. A day the server holds fewer rows of is reported and left alone; a day not on
-// disk is not this check's business. At most limit days are returned (0 = all), those
-// furthest behind first, so late spots trickling into many days cannot turn one night
-// into a month's re-fetch: the rest wait for the next nights.
-func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]time.Time, error) {
+// disk is not this check's business, and one that cannot be read is reported and skipped,
+// so it never stops the night's download. Each day comes with the rows its file holds,
+// which a re-fetch must not fall below. At most limit days are returned (0 = all), the
+// oldest first, so late spots trickling into many days cannot turn one night into a
+// month's re-fetch, and the days left for later nights are the newest, which stay in
+// the window longest.
+func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]grownDay, error) {
 	if !from.Before(to) {
 		return nil, nil
 	}
@@ -340,11 +346,7 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		}
 		return nil, err
 	}
-	type behind struct {
-		day time.Time
-		gap int64
-	}
-	var all []behind
+	var all []grownDay
 	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
 		path := dayPath(root, d)
 		if _, err := os.Stat(path); err != nil {
@@ -352,29 +354,30 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		}
 		have, err := fileRows(path)
 		if err != nil {
-			return nil, localError{fmt.Errorf("%s: %w", path, err)}
+			log.Printf("[%s] cannot count the rows of %s (%v): not verified", d.Format(time.DateOnly), path, err)
+			continue
 		}
 		server := counts[d.Format(time.DateOnly)]
 		switch {
 		case server > have:
 			log.Printf("[%s] the server holds %d rows, the file %d: %d arrived since it was fetched — re-fetching",
 				d.Format(time.DateOnly), server, have, server-have)
-			all = append(all, behind{d, server - have})
+			all = append(all, grownDay{Day: d, Have: have})
 		case server < have:
 			log.Printf("[%s] the server holds %d rows, fewer than the file's %d: kept as it is", d.Format(time.DateOnly), server, have)
 		}
 	}
-	sort.SliceStable(all, func(i, j int) bool { return all[i].gap > all[j].gap })
 	if limit > 0 && len(all) > limit {
-		log.Printf("%d days have grown; re-fetching the %d furthest behind tonight, the rest on later nights", len(all), limit)
+		log.Printf("%d days have grown; re-fetching the %d oldest tonight, the rest on later nights", len(all), limit)
 		all = all[:limit]
 	}
-	out := make([]time.Time, 0, len(all))
-	for _, b := range all {
-		out = append(out, b.day)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
-	return out, nil
+	return all, nil
+}
+
+// grownDay is a day the server holds more rows of than its file, and the rows the file holds.
+type grownDay struct {
+	Day  time.Time
+	Have int64
 }
 
 // localError is a failure on this machine (disk, permissions), which no retry of the
@@ -561,7 +564,11 @@ func (f *fetcher) wait(ctx context.Context) error {
 // touching the others; the day is compressed into a .partial and renamed into place only
 // once every piece has passed — so neither a killed process nor a server that stopped
 // mid-answer can leave a file that ingest would read as complete.
-func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64, int64, error) {
+//
+// atLeast is the rows the day's file on disk already holds when it is re-fetched because
+// the server's count grew: an answer with fewer is refused before it can replace the file
+// (the server can drop rows between the count and the fetch). 0 for a new or settling day.
+func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeast int64) (int64, int64, error) {
 	out := dayPath(root, d)
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return 0, 0, localError{err}
@@ -642,6 +649,9 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64
 		rows += n
 	}
 
+	if rows < atLeast {
+		return 0, 0, fmt.Errorf("got %d rows, fewer than the %d the file on disk holds: the file is kept", rows, atLeast)
+	}
 	size, err := assemble(dir, base, out, pieces)
 	if err != nil {
 		return 0, 0, err
@@ -822,8 +832,12 @@ func main() {
 	}
 
 	var fetched, skipped, failed, total int64
+	// The regular window first, so -max-days is spent on current data before re-fetches.
 	days := []time.Time{}
-	grown := map[time.Time]bool{}
+	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
+		days = append(days, d)
+	}
+	grown := map[time.Time]int64{}
 	switch {
 	case *verify <= 0:
 	case *startStr != "" || *endStr != "":
@@ -843,15 +857,12 @@ func main() {
 				os.Exit(1)
 			}
 		}
-		for _, d := range g {
-			if d.Before(start) {
-				days = append(days, d)
+		for _, g := range g {
+			if g.Day.Before(start) {
+				days = append(days, g.Day)
 			}
-			grown[d] = true
+			grown[g.Day] = g.Have
 		}
-	}
-	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
-		days = append(days, d)
 	}
 	for _, d := range days {
 		if ctx.Err() != nil {
@@ -870,7 +881,8 @@ func main() {
 
 		// The politeness rule: a complete day already on disk is final. Only the settle
 		// window is worth asking about again.
-		if onDisk && !settling && !*force && !grown[d] {
+		_, isGrown := grown[d]
+		if onDisk && !settling && !*force && !isGrown {
 			skipped++
 			continue
 		}
@@ -884,7 +896,7 @@ func main() {
 			continue
 		}
 
-		rows, n, err := f.fetchDay(ctx, *root, d)
+		rows, n, err := f.fetchDay(ctx, *root, d, grown[d])
 		if err != nil {
 			if ctx.Err() != nil {
 				log.Printf("interrupted — re-run to continue; completed days are already on disk")
