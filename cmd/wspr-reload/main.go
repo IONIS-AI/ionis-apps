@@ -71,7 +71,7 @@ func main() {
 		table     = flag.String("table", "", "Target table (required); staging and meta tables take its name as a prefix")
 		workers   = flag.Int("workers", 8, "Inputs read at once")
 		batchRows = flag.Int("batch", 1_000_000, "Rows per insert")
-		dryRun    = flag.Bool("dry-run", false, "stage: list the inputs and stop")
+		dryRun    = flag.Bool("dry-run", false, "stage: list the inputs (source, size, modification time, path) and stop")
 		replace   = flag.Bool("replace", false, "merge: empty a target that already holds rows")
 	)
 	flag.Usage = func() {
@@ -200,7 +200,7 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	log.Printf("%d months, %d inputs", len(ms), len(ins))
 	if dryRun {
 		for _, in := range ins {
-			fmt.Printf("%-22s %12d  %s\n", in.Source, in.Size, in.Path)
+			fmt.Printf("%-22s %12d  %s  %s\n", in.Source, in.Size, time.Unix(0, in.MTime).UTC().Format(time.RFC3339Nano), in.Path)
 		}
 		return nil
 	}
