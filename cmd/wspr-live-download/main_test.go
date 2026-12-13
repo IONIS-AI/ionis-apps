@@ -543,3 +543,33 @@ func TestOversizedDayCountsAreRefused(t *testing.T) {
 		t.Error("an answer over the limit was read as a part")
 	}
 }
+
+// More rows is not every row: a spot the server has dropped since the file was written
+// must not leave the archive with the re-fetch.
+func TestARefetchKeepsEverySpotTheFileHolds(t *testing.T) {
+	root := t.TempDir()
+	p := dayPath(root, day)
+	writeDay(t, root, day, 3) // ids 0, 1, 2: each piece of the answer holds them
+	s := &fakeServer{}
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3); err != nil {
+		t.Fatalf("an answer holding every id was refused: %v", err)
+	}
+
+	f, err := os.Create(p) // now a file holding id 77, which the server no longer has
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	io.WriteString(gz, strings.Replace(rowsFor(day.Format(time.DateTime), 1), `"id":0`, `"id":77`, 1))
+	gz.Close()
+	f.Close()
+	_, _, err = newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 1)
+	if err == nil || !strings.Contains(err.Error(), "lacks 1 spots") {
+		t.Fatalf("the file's spot 77 was dropped: %v", err)
+	}
+	if got := readDay(t, p); len(got) != 1 || !strings.Contains(got[0], `"id":77`) {
+		t.Errorf("the file changed: %v", got)
+	}
+}
