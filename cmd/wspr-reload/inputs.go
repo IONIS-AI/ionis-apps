@@ -140,6 +140,11 @@ func (l layout) plan(month string) ([]input, error) {
 // the days that fetch was asked for. Every listed day must have its file and every file must be
 // listed, so a reload never runs on a batch still being fetched, nor reads a day nobody asked for.
 func (l layout) validate() error {
+	for d := range l.SkipDaily {
+		if !manifestDayRe.MatchString(d) {
+			return fmt.Errorf("-skip-daily %q is not YYYY-MM-DD", d)
+		}
+	}
 	// The export is the one the spec names, bronze's own 2026-05 rows: the merge labels its
 	// rows "bronze 2026-05 export", so any other month would carry a false source.
 	if l.Export != "" && l.ExportMonth != "2026-05" {

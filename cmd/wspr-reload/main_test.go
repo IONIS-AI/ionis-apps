@@ -627,3 +627,9 @@ func TestASamePathUnderAnotherSourceIsNotAStandIn(t *testing.T) {
 		t.Error("the refetch folder given as -daily-dir stood in for the refetch")
 	}
 }
+
+func TestAMalformedSkipDayIsRefused(t *testing.T) {
+	if err := (layout{SkipDaily: parseList("2026-12")}).validate(); err == nil {
+		t.Error("-skip-daily 2026-12 passed")
+	}
+}

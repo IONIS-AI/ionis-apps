@@ -225,6 +225,9 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		if err := sameShape(tb.name, cols, tb.want); err != nil {
 			return err
 		}
+		if err := plainMergeTree(ctx, conn, tb.name); err != nil {
+			return err
+		}
 	}
 	done, err := keys(ctx, conn, "SELECT input FROM "+t.Inputs)
 	if err != nil {
@@ -488,6 +491,23 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 
 type column struct{ name, typ string }
 
+// plainMergeTree refuses a table whose engine is not MergeTree: a Replacing or Collapsing engine
+// would drop rows that share a sort key, distinct spots among them, after check has passed.
+func plainMergeTree(ctx context.Context, conn *ch.Client, table string) error {
+	db, tb, _ := strings.Cut(table, ".")
+	var eng proto.ColStr
+	err := conn.Do(ctx, ch.Query{
+		Body:   fmt.Sprintf("SELECT engine FROM system.tables WHERE database = '%s' AND name = '%s'", db, tb),
+		Result: proto.Results{{Name: "engine", Data: &eng}}})
+	if err != nil {
+		return err
+	}
+	if eng.Rows() != 1 || eng.Row(0) != "MergeTree" {
+		return fmt.Errorf("%s is not a plain MergeTree table", table)
+	}
+	return nil
+}
+
 // sameShape compares a table's columns with the shape the reload creates it in.
 func sameShape(table string, cols, want []column) error {
 	if len(cols) != len(want) {
@@ -545,6 +565,11 @@ func ready(ctx context.Context, conn *ch.Client, t tables) error {
 	}
 	if err := sameShape(t.Target, cols, targetColumns); err != nil {
 		return err
+	}
+	for _, tb := range []string{t.Target, t.Stage} {
+		if err := plainMergeTree(ctx, conn, tb); err != nil {
+			return err
+		}
 	}
 	if cols, err = columnTypes(ctx, conn, t.Stage); err != nil {
 		return err

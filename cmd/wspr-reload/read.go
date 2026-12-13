@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/IONIS-AI/ionis-apps/internal/units"
 	"github.com/klauspost/compress/gzip"
 	"io"
 	"math"
@@ -320,9 +321,7 @@ var exportColumns = []struct {
 	{"version", "FIXED_LEN_BYTE_ARRAY", 8}, {"code", "INT32", 0},
 }
 
-// storable reports whether a timestamp fits the target's DateTime. One that doesn't is a bad row,
-// which the converter rejects and counts; the wrong-name checks look only at the rest.
-func storable(t time.Time) bool {
-	u := t.Unix()
-	return u >= 0 && u <= math.MaxUint32
-}
+// storable reports whether a timestamp fits the target's DateTime, by the converter's own test.
+// One that doesn't is a bad row, which the converter rejects and counts; the wrong-name checks
+// look only at the rest.
+func storable(t time.Time) bool { return units.DateTimeFits(t) }
