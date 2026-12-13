@@ -272,7 +272,7 @@ func (f *fetcher) loadNotBefore() error {
 	if !ok || ep != endpointHost(f.endpoint) {
 		return nil
 	}
-	t, err := time.Parse(time.RFC3339, when)
+	t, err := time.Parse(time.RFC3339Nano, when)
 	if err != nil || time.Until(t) > maxRetryAfter {
 		return nil
 	}
@@ -319,7 +319,7 @@ func (f *fetcher) saveNotBefore() error {
 		return err
 	}
 	tmp := tf.Name()
-	_, werr := fmt.Fprintf(tf, "%s %s\n", endpointHost(f.endpoint), f.notBefore.UTC().Format(time.RFC3339))
+	_, werr := fmt.Fprintf(tf, "%s %s\n", endpointHost(f.endpoint), f.notBefore.UTC().Format(time.RFC3339Nano))
 	cerr := tf.Close()
 	if werr != nil || cerr != nil {
 		os.Remove(tmp)
