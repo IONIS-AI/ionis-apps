@@ -133,8 +133,10 @@ func (l layout) plan(month string) ([]input, error) {
 // the days that fetch was asked for. Every listed day must have its file and every file must be
 // listed, so a reload never runs on a batch still being fetched, nor reads a day nobody asked for.
 func (l layout) validate() error {
-	if l.Export != "" && !monthRe.MatchString(l.ExportMonth) {
-		return fmt.Errorf("-export-month %q is not YYYY-MM", l.ExportMonth)
+	// The export is the one the spec names, bronze's own 2026-05 rows: the merge labels its
+	// rows "bronze 2026-05 export", so any other month would carry a false source.
+	if l.Export != "" && l.ExportMonth != "2026-05" {
+		return fmt.Errorf("-export-month %q: the only export the reload takes is bronze's 2026-05", l.ExportMonth)
 	}
 	roots := append([]string{l.ArchiveDir, l.DailyDir}, l.RefetchDirs...)
 	for _, r := range roots {
