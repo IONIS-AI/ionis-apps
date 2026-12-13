@@ -81,6 +81,7 @@ func TestFrequencyToHz(t *testing.T) {
 		{"abc", true, 0, "frequency invalid"},
 		{"1838000", false, 1_838_000, ""},
 		{"1838000.5", false, 0, "frequency finer than the unit"},
+		{"-1838000", false, 0, "frequency negative"}, // wspr.live sends Hz: the same reject, never a wrap
 	} {
 		got, reason := hz(c.v, c.mhz)
 		if got != c.want || reason != c.reason {
