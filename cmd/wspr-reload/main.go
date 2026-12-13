@@ -299,6 +299,33 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 	return out, err
 }
 
+type column struct{ name, typ string }
+
+// columnTypes lists a table's columns in order. db.table is split for system.columns.
+func columnTypes(ctx context.Context, conn *ch.Client, table string) ([]column, error) {
+	db, tb, ok := strings.Cut(table, ".")
+	if !ok {
+		return nil, fmt.Errorf("%q is not db.table", table)
+	}
+	var name, typ proto.ColStr
+	var out []column
+	err := conn.Do(ctx, ch.Query{
+		Body:   fmt.Sprintf("SELECT name, type FROM system.columns WHERE database = '%s' AND table = '%s' ORDER BY position", db, tb),
+		Result: proto.Results{{Name: "name", Data: &name}, {Name: "type", Data: &typ}},
+		OnResult: func(context.Context, proto.Block) error {
+			for i := 0; i < name.Rows(); i++ {
+				out = append(out, column{name.Row(i), typ.Row(i)})
+			}
+			name.Reset()
+			typ.Reset()
+			return nil
+		}})
+	if err == nil && len(out) == 0 {
+		err = fmt.Errorf("%s has no columns", table)
+	}
+	return out, err
+}
+
 // fingerprint is one id range's count and hash sums (sums wrap, the same on both sides).
 type fingerprint struct{ n, a, b uint64 }
 
@@ -326,8 +353,12 @@ const rowHash = "cityHash64(timestamp, reporter, reporter_grid, snr, frequency, 
 // mergeSQL builds one id range of the target. Staging is ordered by (id, rank, timestamp), so each
 // id's copies arrive together and LIMIT 1 BY keeps the first by the rule.
 func mergeSQL(t tables, part uint64) string {
-	return fmt.Sprintf(`INSERT INTO %s
-SELECT id, timestamp, reporter, reporter_grid, snr, frequency,
+	return "INSERT INTO " + t.Target + "\n" + mergeSelect(t, part)
+}
+
+// mergeSelect is the merge rule for one id range: the rows the target must hold.
+func mergeSelect(t tables, part uint64) string {
+	return fmt.Sprintf(`SELECT id, timestamp, reporter, reporter_grid, snr, frequency,
        if(rank = %d, 'MHz', 'Hz') AS frequency_precision,
        callsign, grid, power, drift, distance, azimuth, band, 'WSPR' AS mode, version, code, 15 AS column_count,
        multiIf(rank = %d, '%s', rank = %d, '%s', rank = %d, '%s', '%s') AS source
@@ -335,7 +366,7 @@ FROM %s
 WHERE intDiv(id, 100000000) = %d
 ORDER BY id, rank, timestamp, distance = 0, %s
 LIMIT 1 BY id`,
-		t.Target, ranks[srcExport],
+		ranks[srcExport],
 		ranks[srcArchive], srcArchive, ranks[srcRefetch], srcRefetch, ranks[srcDaily], srcDaily, srcExport,
 		t.Stage, part, rowHash)
 }
@@ -407,14 +438,28 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 			bad = append(bad, c.what)
 		}
 	}
-	// THE TARGET HOLDS EXACTLY THE STAGED IDS, ONCE EACH. Checked per id range of 10^8, on a
-	// fingerprint: the number of ids and two independent 64-bit hash sums. A missing id, an
-	// extra one or a duplicate changes the count or both sums; a missing id and an extra one
-	// together still change the sums. Each range's distinct staged ids are read from its own
-	// staging partition, and the target is read once, grouped, so neither side ever holds
-	// billions of ids at once (uniqExact over the whole table would).
-	tgt, err := fingerprints(ctx, conn, "SELECT toUInt64(intDiv(id, 100000000)) AS p, count() AS n, "+
-		"sum(cityHash64(id)) AS a, sum(sipHash64(id)) AS b FROM "+t.Target+" GROUP BY p")
+	// THE TARGET HOLDS EXACTLY THE ROWS THE MERGE RULE PICKS FROM WHAT IS STAGED NOW. Per id
+	// range of 10^8, the merge is computed again from staging and compared with the target on
+	// a fingerprint of whole rows: the row count and two independent 64-bit hash sums over every
+	// column. A missing, extra or repeated id changes it, and so does a row from the wrong input
+	// (a target merged before a better input was staged). Each column is cast to the target's
+	// own type before hashing, so the merge's literals hash as the stored values do. Neither
+	// side holds more than one id range at a time.
+	cols, err := columnTypes(ctx, conn, t.Target)
+	if err != nil {
+		return err
+	}
+	var stored, recomputed []string
+	for _, c := range cols {
+		stored = append(stored, "toString("+c.name+")")
+		recomputed = append(recomputed, "toString(CAST("+c.name+" AS "+c.typ+"))")
+	}
+	sums := func(exprs []string) string {
+		e := strings.Join(exprs, ", ")
+		return "count() AS n, sum(cityHash64(" + e + ")) AS a, sum(sipHash64(" + e + ")) AS b"
+	}
+	tgt, err := fingerprints(ctx, conn, "SELECT toUInt64(intDiv(id, 100000000)) AS p, "+sums(stored)+
+		" FROM "+t.Target+" GROUP BY p")
 	if err != nil {
 		return err
 	}
@@ -425,26 +470,24 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 	var wrong []string
 	var ids uint64
 	for _, p := range parts {
-		st, err := fingerprints(ctx, conn, fmt.Sprintf("SELECT toUInt64(%d) AS p, count() AS n, "+
-			"sum(cityHash64(id)) AS a, sum(sipHash64(id)) AS b FROM (SELECT DISTINCT id FROM %s WHERE intDiv(id, 100000000) = %d)",
-			p, t.Stage, p))
+		st, err := fingerprints(ctx, conn, fmt.Sprintf("SELECT toUInt64(%d) AS p, %s FROM (%s)", p, sums(recomputed), mergeSelect(t, p)))
 		if err != nil {
 			return err
 		}
 		ids += st[p].n
 		if st[p] != tgt[p] {
-			wrong = append(wrong, fmt.Sprintf("%d00000000.. (staged %d ids, target %d rows)", p, st[p].n, tgt[p].n))
+			wrong = append(wrong, fmt.Sprintf("%d00000000.. (merge gives %d rows, target holds %d)", p, st[p].n, tgt[p].n))
 		}
 		delete(tgt, p)
 	}
 	for p, f := range tgt {
-		wrong = append(wrong, fmt.Sprintf("%d00000000.. (target %d rows, nothing staged)", p, f.n))
+		wrong = append(wrong, fmt.Sprintf("%d00000000.. (target holds %d rows, nothing staged)", p, f.n))
 	}
-	log.Printf("%-48s %d of %d", "id ranges whose ids differ from the staged ids", len(wrong), len(parts))
-	log.Printf("distinct ids staged %d", ids)
+	log.Printf("%-48s %d of %d", "id ranges whose rows differ from the merge", len(wrong), len(parts))
+	log.Printf("rows the merge gives %d", ids)
 	if len(wrong) > 0 {
 		sort.Strings(wrong)
-		bad = append(bad, "the target's ids are not the staged ids in "+strings.Join(wrong, ", "))
+		bad = append(bad, "the target is not what the merge gives in "+strings.Join(wrong, ", "))
 	}
 	if len(bad) > 0 {
 		return errors.New(strings.Join(bad, "; "))
