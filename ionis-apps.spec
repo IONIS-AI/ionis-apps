@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.17.0
+Version:        4.18.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -374,6 +374,15 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Sun Dec 13 2026 KI7MT <ki7mt@yahoo.com> - 4.18.0-1
+- wspr-live-download: a day the server stopped mid-answer is never saved. wspr.live stops a query
+  at 15 s and, having already sent 200, writes its exception into the body; 4.17.0 saved such days
+  as complete. Each day is now asked for in -chunk-hours pieces (default 6), each counted on the
+  server first: a settled window must match its count exactly, one still filling may only have
+  grown. Every line must be a JSON row timed inside its piece. A day is renamed into place only
+  when every piece has passed. Retries never come sooner than -delay; a Retry-After is honoured,
+  clamped to [1 min, 1 h], and kept on disk for the next run. One run per archive (lock).
+- wspr-live-download.service: TimeoutStartSec 1 h -> 6 h, so a 1 h Retry-After is waited out.
 * Fri Dec 11 2026 KI7MT <ki7mt@yahoo.com> - 4.17.0-1
 - wsprdaemon-download (ionis-apps-wspr, new): WsprDaemon's spots and noise, one settled UTC day per
   file (8 days old), from its three public servers in rotation, at most one request every 15 s in
