@@ -23,26 +23,38 @@
 //     for minutes after a decode and a day is not final when it ends.
 //   - -delay between requests, -max-days to bound any single run.
 //   - Identifying User-Agent, so the operators can see who we are and contact us.
-//   - Exponential backoff on failure rather than immediate retry.
+//   - A day is asked for in -chunk-hours pieces, so no single query runs into the
+//     server's 15 s execution limit (see fetchPiece).
+//   - Backoff on failure, never sooner than -delay; a 429 or 503 with Retry-After waits
+//     as long as asked, clamped to [1 min, 1 h].
 //
 // Build: CGO_ENABLED=0 go build -o build/bin/wspr-live-download ./cmd/wspr-live-download
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
-	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
 
 var Version = "dev"
@@ -57,66 +69,542 @@ func dayPath(root string, d time.Time) string {
 	return filepath.Join(root, d.Format("2006"), d.Format("01"), d.Format("02")+".jsonl.gz")
 }
 
-// fetchDay writes one UTC day to a .jsonl.gz. It streams straight from the HTTP body
-// through gzip to a temp file, then renames — so a killed process can never leave a
-// truncated file that ingest would happily read as complete.
-func fetchDay(ctx context.Context, client *http.Client, endpoint, root string, d time.Time) (int64, error) {
-	next := d.AddDate(0, 0, 1)
+// A day is asked for in pieces of -chunk-hours. wspr.live stops any query at 15 s of
+// execution, and by late 2026 a whole day is ~7.5M rows and growing, which is enough to
+// reach it. Four 6-hour pieces keep each answer well inside the limit for years.
+//
+// WHY A 200 IS NOT ENOUGH. ClickHouse sends the status and starts streaming rows before it
+// knows whether the query will finish. When the limit hits mid-stream it cannot take the
+// 200 back, so it writes "__exception__ ... Code: 159 TIMEOUT_EXCEEDED" into the body and
+// stops. Checking the status and the gzip passes that. Until this check, five truncated
+// days were saved as complete, and every later run skipped them as final. So:
+//   - each piece's rows are counted on the server first (countPiece), and fewer rows than
+//     that count fails the piece, whatever form the cut took;
+//   - every line is read as a JSON row and checked to be timed inside the piece;
+//   - only a day whose every piece passed is published.
+
+const (
+	// The fleet's Retry-After clamp: never sooner than a minute, never longer than an hour.
+	minRetryAfter = time.Minute
+	maxRetryAfter = time.Hour
+	attempts      = 3
+	// A window that ended this long ago no longer gains rows: its count must match exactly.
+	settledAfter = time.Hour
+	// A retry waits at least this, times the attempt squared, even with -delay 0.
+	minBackoff = 10 * time.Second
+)
+
+// restError is a failed piece together with how long to wait before asking again.
+type restError struct {
+	err  error
+	rest time.Duration
+}
+
+func (e *restError) Error() string { return e.err.Error() }
+func (e *restError) Unwrap() error { return e.err }
+
+// retryAfter reads a Retry-After value, seconds or an HTTP date, clamped to [1 min, 1 h].
+func retryAfter(raw string, now time.Time) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, false
+	}
+	var wait time.Duration
+	if allDigits(raw) {
+		// Capped before the multiply: a huge value would overflow time.Duration and read as
+		// a short wait. Too many digits to parse at all is the longest wait, not none.
+		secs, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || secs > int64(maxRetryAfter/time.Second) {
+			return maxRetryAfter, true
+		}
+		wait = time.Duration(secs) * time.Second
+	} else if when, err := http.ParseTime(raw); err == nil {
+		wait = when.Sub(now)
+	} else {
+		return 0, false
+	}
+	return min(max(wait, minRetryAfter), maxRetryAfter), true
+}
+
+func allDigits(s string) bool {
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// rowTime is the one field read back from each row: enough to prove the line is a whole
+// JSON object and that the row belongs to the piece that was asked for.
+type rowTime struct {
+	T string `json:"t"`
+}
+
+// fetchPiece asks for [from, to) and writes the answer's rows to w. It returns the rows
+// written. Every line must be a JSON object timed inside [from, to); the first that is not
+// fails the piece. The caller discards whatever was written on failure.
+func fetchPiece(ctx context.Context, client *http.Client, endpoint string, from, to time.Time, w io.Writer) (int64, error) {
 	q := fmt.Sprintf(`SELECT id, toString(time) AS t, rx_sign, rx_loc, snr, frequency,
 	                         tx_sign, tx_loc, power, drift, distance, azimuth, version, code
 	                  FROM wspr.rx
 	                  WHERE time >= '%s' AND time < '%s'
 	                  ORDER BY id
 	                  FORMAT JSONEachRow`,
-		d.Format("2006-01-02"), next.Format("2006-01-02"))
+		from.Format(time.DateTime), to.Format(time.DateTime))
 
-	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/?query="+url.QueryEscape(q), nil)
+	resp, err := query(ctx, client, endpoint, q)
 	if err != nil {
 		return 0, err
+	}
+	defer resp.Body.Close()
+
+	lo, hi := from.Format(time.DateTime), to.Format(time.DateTime)
+	r := bufio.NewReaderSize(resp.Body, 64<<10)
+	var rows int64
+	for {
+		line, readErr := r.ReadSlice('\n')
+		if readErr == bufio.ErrBufferFull {
+			return rows, fmt.Errorf("row %d: a line over %d KiB is not a row", rows+1, 64)
+		}
+		if len(line) > 0 {
+			body := bytes.TrimRight(line, "\r\n")
+			if len(body) > 0 {
+				var rt rowTime
+				if body[0] != '{' || json.Unmarshal(body, &rt) != nil {
+					return rows, fmt.Errorf("row %d is not a JSON row (the server stopped mid-answer?): %.120q", rows+1, body)
+				}
+				// The same text form the query produced; DateTime strings order as times do.
+				if rt.T < lo || rt.T >= hi {
+					return rows, fmt.Errorf("row %d is timed %q, outside [%s, %s)", rows+1, rt.T, lo, hi)
+				}
+				if _, err := w.Write(body); err != nil {
+					return rows, localError{err}
+				}
+				if _, err := w.Write([]byte{'\n'}); err != nil {
+					return rows, localError{err}
+				}
+				rows++
+			}
+		}
+		if readErr == io.EOF {
+			return rows, nil
+		}
+		if readErr != nil {
+			return rows, fmt.Errorf("reading the answer: %w", readErr)
+		}
+	}
+}
+
+// query sends one request and returns the response for a 200 without an exception header;
+// the caller closes its body. Anything else is an error, a 429/503 with Retry-After a
+// *restError carrying the wait.
+func query(ctx context.Context, client *http.Client, endpoint, q string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", endpoint+"/?query="+url.QueryEscape(q), nil)
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("request: %w", err)
+		return nil, fmt.Errorf("request: %w", err)
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		// A wait is returned from the headers alone, before any body is read, so it is
+		// kept even if the body never arrives.
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
+			if d, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now()); ok {
+				resp.Body.Close()
+				return nil, &restError{err: fmt.Errorf("HTTP %d, Retry-After %q", resp.StatusCode, resp.Header.Get("Retry-After")), rest: d}
+			}
+		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+		resp.Body.Close()
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
+		resp.Body.Close()
+		return nil, fmt.Errorf("ClickHouse exception %s", code)
 	}
 
-	out := dayPath(root, d)
-	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
-		return 0, err
-	}
-	tmp := out + ".partial"
-	f, err := os.Create(tmp)
+	return resp, nil
+}
+
+// countPiece asks how many rows [from, to) holds. It is asked BEFORE the rows, so a
+// window still filling (today, late uploads) can only have grown by the time the rows
+// come: fewer rows than this count means the answer was cut short, whatever form the cut
+// took. It is one small request, paced like the others.
+func countPiece(ctx context.Context, client *http.Client, endpoint string, from, to time.Time) (int64, error) {
+	q := fmt.Sprintf(`SELECT count() FROM wspr.rx WHERE time >= '%s' AND time < '%s' FORMAT TSV`,
+		from.Format(time.DateTime), to.Format(time.DateTime))
+	resp, err := query(ctx, client, endpoint, q)
 	if err != nil {
 		return 0, err
 	}
-	gz := gzip.NewWriter(f)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64))
+	if err != nil {
+		return 0, fmt.Errorf("reading the count: %w", err)
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(body)), 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("the count is not a number: %.60q", body)
+	}
+	return n, nil
+}
 
-	n, copyErr := io.Copy(gz, resp.Body)
+// localError is a failure on this machine (disk, permissions), which no retry of the
+// request can fix.
+type localError struct{ err error }
+
+func (e localError) Error() string { return "on this machine: " + e.err.Error() }
+func (e localError) Unwrap() error { return e.err }
+
+// sleepCtx waits d, or until ctx ends.
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// fetcher holds what every request shares: the endpoint, the pace and the piece size.
+type fetcher struct {
+	client     *http.Client
+	endpoint   string
+	delay      time.Duration
+	chunkHours int
+	minBackoff time.Duration // retry floor, independent of delay (minBackoff in production)
+	requested  bool          // a request has been sent this run, so the next one waits -delay
+	notBefore  time.Time     // a Retry-After the server sent: no request of any day before it
+	statePath  string        // where notBefore is kept between runs ("" = not kept)
+}
+
+const (
+	lockName      = ".wspr-live-download.lock"
+	notBeforeName = ".wspr-live-download.not-before"
+)
+
+// The not-before file holds "<endpoint host> <RFC 3339 time>" (the host only: never a
+// path, and never credentials a URL might carry), so a rerun straight after a
+// Retry-After still waits it out. A time for another endpoint, in the past, or further off
+// than the clamp allows is ignored.
+// A missing file is no wait; one that exists but cannot be read is an error, because
+// ignoring it could mean asking during a wait the server set.
+func (f *fetcher) loadNotBefore() error {
+	if f.statePath == "" {
+		return nil
+	}
+	// Never follows a link, never blocks on a FIFO, and reads only a regular file, a line long.
+	sf, err := os.OpenFile(f.statePath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer sf.Close()
+	if st, err := sf.Stat(); err != nil || !st.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", f.statePath)
+	}
+	data, err := io.ReadAll(io.LimitReader(sf, 256))
+	if err != nil {
+		return err
+	}
+	ep, when, ok := strings.Cut(strings.TrimSpace(string(data)), " ")
+	if !ok || ep != endpointHost(f.endpoint) {
+		return nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, when)
+	if err != nil || time.Until(t) > maxRetryAfter {
+		return nil
+	}
+	if t.After(f.notBefore) {
+		f.notBefore = t
+	}
+	return nil
+}
+
+// endpointHost is the key a wait is kept under: the endpoint's host, the same for lookup
+// and storage.
+func endpointHost(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Hostname() == "" {
+		return "endpoint"
+	}
+	// One spelling per server: case-folded, and the scheme's default port dropped.
+	host, port := strings.ToLower(u.Hostname()), u.Port()
+	if port == "" || (port == "443" && u.Scheme == "https") || (port == "80" && u.Scheme == "http") {
+		return host
+	}
+	return host + ":" + port
+}
+
+// notBeforePath is one file per endpoint host, so one endpoint's wait never replaces
+// another's.
+func notBeforePath(root, endpoint string) string {
+	safe := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
+			return r
+		}
+		return '_'
+	}, endpointHost(endpoint))
+	return filepath.Join(root, notBeforeName+"."+safe)
+}
+
+// saveNotBefore keeps notBefore on disk (temporary file, then rename).
+func (f *fetcher) saveNotBefore() error {
+	if f.statePath == "" {
+		return nil
+	}
+	tf, err := createStaging(filepath.Dir(f.statePath), filepath.Base(f.statePath)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmp := tf.Name()
+	_, werr := fmt.Fprintf(tf, "%s %s\n", endpointHost(f.endpoint), f.notBefore.UTC().Format(time.RFC3339Nano))
+	cerr := tf.Close()
+	if werr != nil || cerr != nil {
+		os.Remove(tmp)
+		return errors.Join(werr, cerr)
+	}
+	if err := os.Rename(tmp, f.statePath); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// staging matches what a run stages beside a day (DD.jsonl.gz.partial-N, .piece-N), and
+// the bare .partial earlier versions used.
+var staging = regexp.MustCompile(`^[0-9]{2}\.jsonl\.gz\.(partial|piece)(-[0-9]+)?$`)
+
+// reclaim removes staging files a killed run left behind, at this archive's own
+// YYYY/MM/ depth only, so a nested archive with its own lock is never touched. Called
+// under the lock, so no other run on this archive is using them.
+func reclaim(root string) {
+	digits := regexp.MustCompile(`^[0-9]+$`)
+	// Real directories only, named from the literal root (no pattern matching on it), so
+	// clean-up never follows a link or reaches a neighbouring archive.
+	subdirs := func(dir string, n int) []string {
+		ents, _ := os.ReadDir(dir)
+		var out []string
+		for _, e := range ents {
+			if e.Type().IsDir() && len(e.Name()) == n && digits.MatchString(e.Name()) {
+				out = append(out, filepath.Join(dir, e.Name()))
+			}
+		}
+		return out
+	}
+	for _, y := range subdirs(root, 4) {
+		for _, m := range subdirs(y, 2) {
+			ents, _ := os.ReadDir(m)
+			for _, e := range ents {
+				if !e.Type().IsRegular() || !staging.MatchString(e.Name()) {
+					continue
+				}
+				p := filepath.Join(m, e.Name())
+				if os.Remove(p) == nil {
+					log.Printf("  removed %s, left by an interrupted run", p)
+				}
+			}
+		}
+	}
+}
+
+// wait spaces requests: -delay after the previous one, and never before a Retry-After has
+// passed, whichever piece or day the request is for.
+func (f *fetcher) wait(ctx context.Context) error {
+	var d time.Duration
+	if f.requested {
+		d = f.delay
+	}
+	if until := time.Until(f.notBefore); until > d {
+		d = until
+	}
+	return sleepCtx(ctx, d)
+}
+
+// fetchDay writes one UTC day to a .jsonl.gz, asked for in pieces of chunkHours. Each
+// piece goes to a plain temporary file first, so a failed piece is retried without
+// touching the others; the day is compressed into a .partial and renamed into place only
+// once every piece has passed — so neither a killed process nor a server that stopped
+// mid-answer can leave a file that ingest would read as complete.
+func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time) (int64, int64, error) {
+	out := dayPath(root, d)
+	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+		return 0, 0, localError{err}
+	}
+	dir, base := filepath.Dir(out), filepath.Base(out)
+	var pieces []string
+	defer func() {
+		for _, p := range pieces {
+			os.Remove(p)
+		}
+	}()
+
+	var rows int64
+	for h := 0; h < 24; h += f.chunkHours {
+		from := d.Add(time.Duration(h) * time.Hour)
+		to := from.Add(time.Duration(f.chunkHours) * time.Hour)
+		var piece string
+		var n int64
+		var err error
+		for attempt := 1; attempt <= attempts; attempt++ {
+			if err := f.wait(ctx); err != nil {
+				return 0, 0, err
+			}
+			f.requested = true
+			var count int64
+			counted := time.Now()
+			count, err = countPiece(ctx, f.client, f.endpoint, from, to)
+			var started time.Time
+			if err == nil {
+				if err = f.wait(ctx); err != nil {
+					return 0, 0, err
+				}
+				started = time.Now()
+				piece, n, err = f.onePiece(ctx, from, to, dir, base)
+			}
+			// A closed window (ended over an hour ago, after the late uploads) must match its
+			// count exactly. One still filling may have grown since the count, so there fewer
+			// rows than counted is the failure; that day is in the settle window and is asked
+			// for again on later nights, when the exact rule applies.
+			closed := counted.Sub(to) > settledAfter // settled before the count was asked
+			if err == nil && (n < count || (closed && n != count)) {
+				os.Remove(piece)
+				err = fmt.Errorf("got %d rows; the server counted %d just before: the answer is not the whole window", n, count)
+			}
+			var re *restError
+			if errors.As(err, &re) {
+				// Kept on the fetcher, so it holds after the last attempt too, for the next day,
+				// and on disk, so it holds for the next run.
+				f.notBefore = time.Now().Add(re.rest)
+				if serr := f.saveNotBefore(); serr != nil {
+					return 0, 0, localError{fmt.Errorf("keeping the Retry-After: %w", serr)}
+				}
+			}
+			if err == nil {
+				log.Printf("[%s] %s–%s: %d rows in %.1fs (counted %d first; %d arrived since)", d.Format(time.DateOnly),
+					from.Format("15:04"), to.Format("15:04"), n, time.Since(started).Seconds(), count, n-count)
+				break
+			}
+			var le localError
+			if errors.As(err, &le) || ctx.Err() != nil || attempt == attempts {
+				break
+			}
+			// Back off, never sooner than the pace; a Retry-After is waited out by f.wait.
+			rest := time.Duration(attempt*attempt) * max(f.delay, f.minBackoff)
+			if re != nil {
+				rest = 0
+			}
+			log.Printf("[%s] %s–%s attempt %d failed: %v — backing off", d.Format(time.DateOnly),
+				from.Format("15:04"), to.Format("15:04"), attempt, err)
+			if err := sleepCtx(ctx, rest); err != nil {
+				return 0, 0, err
+			}
+		}
+		if err != nil {
+			return 0, 0, fmt.Errorf("%s–%s: %w", from.Format("15:04"), to.Format("15:04"), err)
+		}
+		pieces = append(pieces, piece)
+		rows += n
+	}
+
+	size, err := assemble(dir, base, out, pieces)
+	if err != nil {
+		return 0, 0, err
+	}
+	return rows, size, nil
+}
+
+// createStaging makes a new file beside the day, exclusively (it never opens an existing
+// path or follows a link), readable by the other loader accounts whatever the umask.
+func createStaging(dir, pattern string) (*os.File, error) {
+	f, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return f, nil
+}
+
+// onePiece runs one request into a new staging file and returns its path. On failure the
+// file is removed.
+func (f *fetcher) onePiece(ctx context.Context, from, to time.Time, dir, base string) (string, int64, error) {
+	pf, err := createStaging(dir, base+".piece-*")
+	if err != nil {
+		return "", 0, localError{err}
+	}
+	path := pf.Name()
+	bw := bufio.NewWriterSize(pf, 1<<20)
+	n, err := fetchPiece(ctx, f.client, f.endpoint, from, to, bw)
+	flushErr := bw.Flush()
+	closeErr := pf.Close()
+	if err == nil && flushErr != nil {
+		err = localError{flushErr}
+	}
+	if err == nil && closeErr != nil {
+		err = localError{closeErr}
+	}
+	if err != nil {
+		os.Remove(path)
+		return "", 0, err
+	}
+	return path, n, nil
+}
+
+// assemble compresses the pieces, in order, into a new staging file and renames it to out.
+// It returns the on-disk size: what `ls` shows, not the bytes that went into the compressor.
+func assemble(dir, base, out string, pieces []string) (int64, error) {
+	f, err := createStaging(dir, base+".partial-*")
+	if err != nil {
+		return 0, localError{err}
+	}
+	tmp := f.Name()
+	gz := gzip.NewWriter(f)
+	var copyErr error
+	for _, p := range pieces {
+		pf, err := os.Open(p)
+		if err != nil {
+			copyErr = err
+			break
+		}
+		_, err = io.Copy(gz, pf)
+		pf.Close()
+		if err != nil {
+			copyErr = err
+			break
+		}
+	}
 	gzErr := gz.Close()
 	closeErr := f.Close()
-
 	if copyErr != nil || gzErr != nil || closeErr != nil {
 		os.Remove(tmp) // never leave a partial where ingest could find it
-		return 0, fmt.Errorf("write %s: copy=%v gzip=%v close=%v", tmp, copyErr, gzErr, closeErr)
+		return 0, localError{fmt.Errorf("write %s: copy=%v gzip=%v close=%v", tmp, copyErr, gzErr, closeErr)}
 	}
 	// Atomic publish: the file appears complete or not at all.
 	if err := os.Rename(tmp, out); err != nil {
 		os.Remove(tmp)
-		return 0, err
+		return 0, localError{err}
 	}
-	// Report the ON-DISK size, not the bytes copied. io.Copy counts what went INTO the
-	// gzip writer, so logging n would report ~1.3 GB for a 140 MB file — a log that
-	// disagrees with `ls` is a log nobody trusts.
-	if fi, statErr := os.Stat(out); statErr == nil {
-		return fi.Size(), nil
+	fi, err := os.Stat(out)
+	if err != nil {
+		return 0, localError{err}
 	}
-	return n, nil
+	return fi.Size(), nil
 }
 
 func main() {
@@ -126,9 +614,10 @@ func main() {
 		startStr = flag.String("start", "", "Start date YYYY-MM-DD (default: settle window)")
 		endStr   = flag.String("end", "", "End date YYYY-MM-DD exclusive (default: today)")
 		settle   = flag.Int("settle-days", 3, "Re-fetch days newer than this; older days on disk are never re-requested")
-		delay    = flag.Duration("delay", 60*time.Second, "Pause between requests. Default keeps duty cycle ~24%: a day is ~156 MB and holds the connection ~19s, so a short gap means near-continuous pull.")
+		delay    = flag.Duration("delay", 60*time.Second, "Pause between requests, including between the pieces of one day. Keeps us off wspr.live most of the time; there is no deadline on our side.")
+		chunk    = flag.Int("chunk-hours", 6, "Ask for each day in pieces of this many hours (1, 2, 3, 4, 6, 8, 12 or 24); smaller pieces stay inside wspr.live's 15 s query limit")
 		maxDays  = flag.Int("max-days", 0, "Stop after N days this run (0 = no limit)")
-		timeout  = flag.Duration("timeout", 300*time.Second, "HTTP timeout per day")
+		timeout  = flag.Duration("timeout", 300*time.Second, "HTTP timeout per request")
 		dryRun   = flag.Bool("dry-run", false, "Report what would be fetched, request nothing")
 		force    = flag.Bool("force", false, "Re-fetch even days already on disk outside the settle window")
 	)
@@ -147,9 +636,14 @@ func main() {
 		*root = v
 	}
 
+	if *chunk < 1 || *chunk > 24 || 24%*chunk != 0 {
+		log.Fatalf("bad -chunk-hours %d: must divide 24 (1, 2, 3, 4, 6, 8, 12 or 24)", *chunk)
+	}
+
 	log.Printf("wspr-live-download v%s", Version)
 	log.Printf("  endpoint: %s", *endpoint)
 	log.Printf("  dest:     %s", *root)
+	log.Printf("  pieces:   %d h, %s apart", *chunk, *delay)
 
 	end := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1) // include today
 	if *endStr != "" {
@@ -175,9 +669,34 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	client := &http.Client{Timeout: *timeout}
+	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk, minBackoff: minBackoff}
+	if !*dryRun {
+		// One run per destination. Two runs on the same root would share the staging files
+		// of a day (and double the requests to wspr.live); the second refuses instead. The
+		// lock is opened read-only (common.OpenLock), so one made by an operator's run does
+		// not lock the service account out.
+		if err := os.MkdirAll(*root, 0o755); err != nil {
+			log.Fatal(err)
+		}
+		lockFile, err := common.OpenLock(filepath.Join(*root, lockName))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer lockFile.Close()
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			log.Fatalf("another wspr-live-download is running on %s: %v", *root, err)
+		}
+		reclaim(*root)
+		f.statePath = notBeforePath(*root, *endpoint)
+		if err := f.loadNotBefore(); err != nil {
+			log.Fatalf("cannot read the wait %s asked for (%v): not sending", *endpoint, err)
+		}
+		if until := time.Until(f.notBefore); until > 0 {
+			log.Printf("  %s asked us to wait: first request in %s", *endpoint, until.Round(time.Second))
+		}
+	}
 
-	var fetched, skipped, failed, bytes int64
+	var fetched, skipped, failed, total int64
 	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
 		if ctx.Err() != nil {
 			log.Printf("interrupted — re-run to continue; completed days are already on disk")
@@ -209,45 +728,36 @@ func main() {
 			continue
 		}
 
-		var n int64
-		var err error
-		// Backoff rather than hammer: a struggling service should see us back off, not
-		// retry immediately.
-		for attempt := 1; attempt <= 3; attempt++ {
-			n, err = fetchDay(ctx, client, *endpoint, *root, d)
-			if err == nil || ctx.Err() != nil {
+		rows, n, err := f.fetchDay(ctx, *root, d)
+		if err != nil {
+			if ctx.Err() != nil {
+				log.Printf("interrupted — re-run to continue; completed days are already on disk")
 				break
 			}
-			wait := time.Duration(attempt*attempt) * 10 * time.Second
-			log.Printf("[%s] attempt %d failed: %v — backing off %s", d.Format("2006-01-02"), attempt, err, wait)
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
-		}
-		if err != nil {
-			log.Printf("[%s] FAILED after retries: %v", d.Format("2006-01-02"), err)
+			log.Printf("[%s] FAILED: %v", d.Format("2006-01-02"), err)
 			failed++
+			var le localError
+			if errors.As(err, &le) {
+				log.Printf("stopping: a failure on this machine will not clear by asking again")
+				break
+			}
 			continue
 		}
 
 		fetched++
-		bytes += n
-		log.Printf("[%s] %s (%.1f MB)", d.Format("2006-01-02"), filepath.Base(path), float64(n)/1024/1024)
-
-		select {
-		case <-ctx.Done():
-		case <-time.After(*delay):
-		}
+		total += n
+		log.Printf("[%s] %s: %d rows (%.1f MB)", d.Format("2006-01-02"), filepath.Base(path), rows, float64(n)/1024/1024)
 	}
 
 	log.Printf("---------------------------------------------------------")
 	log.Printf("Fetched: %d   Skipped (already final): %d   Failed: %d   %.1f MB",
-		fetched, skipped, failed, float64(bytes)/1024/1024)
+		fetched, skipped, failed, float64(total)/1024/1024)
 	if *dryRun {
 		log.Printf("DRY RUN — no requests were made to %s", *endpoint)
 	}
-	if failed > 0 {
+	// Stopped by a signal: whatever day was in progress was not published, and later days
+	// were not asked for, so this is not a success.
+	if failed > 0 || ctx.Err() != nil {
 		os.Exit(1)
 	}
 }
