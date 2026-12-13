@@ -251,6 +251,18 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 	for _, in := range ins {
 		inRun[in.Key()] = true
 	}
+	// A month already in _plan is held to the layout as it is now: an input that has appeared
+	// in it since (a new refetch folder, say) is staged in this run, whatever months were asked
+	// for, or merge would go ahead without it.
+	for _, e := range entries {
+		for _, in := range byMonth[e.month] {
+			if !inRun[in.Key()] && !done[in.Key()] {
+				log.Printf("%s: %s is new to a planned month, staged in this run", e.month, in.Path)
+				ins = append(ins, in)
+				inRun[in.Key()] = true
+			}
+		}
+	}
 	for k := range retire {
 		e, ok := entries[k]
 		if !ok {
@@ -371,7 +383,8 @@ func replaced(e planEntry, month []input) bool {
 	for _, in := range month {
 		switch {
 		case in.Path == e.path,
-			e.day != "" && in.Day == e.day && live(in.Source) && live(e.source),
+			// a newer refetch for a refetch (a daily file may be short of it), or either for a daily
+			e.day != "" && in.Day == e.day && live(in.Source) && live(e.source) && (in.Source == srcRefetch || e.source == srcDaily),
 			e.day == "" && in.Day == "" && in.Source == e.source:
 			return true
 		}

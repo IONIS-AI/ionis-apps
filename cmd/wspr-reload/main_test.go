@@ -132,7 +132,7 @@ func TestExportFileReadsFixedStringsAsText(t *testing.T) {
 	}
 	f.Close()
 	var got []item
-	if err := readExport(p, func(it item) error { got = append(got, it); return nil }); err != nil {
+	if err := readExport(p, "", func(it item) error { got = append(got, it); return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if len(got) != 1 || got[0].src.Reporter != "K1ABC" || got[0].src.ReporterGrid != "FN42" ||
@@ -447,7 +447,7 @@ func TestAnExportMissingAColumnIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	err = readExport(p, func(item) error { return nil })
+	err = readExport(p, "", func(item) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "has no column") {
 		t.Errorf("an export without its columns: %v", err)
 	}
@@ -513,7 +513,7 @@ func TestAnExportInMicrosecondsIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if err := readExport(p, func(item) error { return nil }); err == nil || !strings.Contains(err.Error(), "column timestamp") {
+	if err := readExport(p, "", func(item) error { return nil }); err == nil || !strings.Contains(err.Error(), "column timestamp") {
 		t.Errorf("a microsecond export: %v", err)
 	}
 }
@@ -536,5 +536,34 @@ func TestARetiredInputNeedsAStandIn(t *testing.T) {
 		if got := replaced(c.e, month); got != c.want {
 			t.Errorf("%+v: replaced %v, want %v", c.e, got, c.want)
 		}
+	}
+}
+
+func TestADailyFileDoesNotStandInForARefetch(t *testing.T) {
+	month := []input{{Path: "/d/2026/08/26.jsonl.gz", Source: srcDaily, Day: "2026-08-26"}}
+	if replaced(planEntry{path: "/r/2026/08/26.jsonl.gz", source: srcRefetch, day: "2026-08-26"}, month) {
+		t.Error("a daily file stood in for a refetch")
+	}
+}
+
+func TestAnExportRowOutsideItsMonthIsRefused(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "e.parquet")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := parquet.NewGenericWriter[exportRow](f)
+	if _, err := w.Write([]exportRow{sampleExport()}); err != nil { // 2026-05-13
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := readExport(p, "2026-04", func(item) error { return nil }); err == nil || !strings.Contains(err.Error(), "holds a row of 2026-05") {
+		t.Errorf("a May row in an April export: %v", err)
+	}
+	if err := readExport(p, "2026-05", func(item) error { return nil }); err != nil {
+		t.Errorf("a May row in the May export: %v", err)
 	}
 }
