@@ -310,3 +310,21 @@ func TestReclaimRemovesOnlyStaging(t *testing.T) {
 		}
 	}
 }
+
+// The wait file keeps the host, never a path or credentials in the URL.
+func TestWaitFileHoldsHostOnly(t *testing.T) {
+	root := t.TempDir()
+	ep := "https://user:secret@db1.example.org/some/path"
+	f := &fetcher{endpoint: ep, statePath: notBeforePath(root, ep), notBefore: time.Now().Add(time.Minute)}
+	if err := f.saveNotBefore(); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(f.statePath)
+	if strings.Contains(string(data), "secret") || strings.Contains(string(data), "/some") || !strings.HasPrefix(string(data), "db1.example.org ") {
+		t.Fatalf("wait file holds %q", data)
+	}
+	g := &fetcher{endpoint: "https://db1.example.org", statePath: notBeforePath(root, "https://db1.example.org")}
+	if err := g.loadNotBefore(); err != nil || g.notBefore.IsZero() {
+		t.Fatalf("same host did not see the wait: %v", err)
+	}
+}
