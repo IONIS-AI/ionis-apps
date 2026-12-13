@@ -21,6 +21,10 @@
 //     in their lifetime.
 //   - Only days inside -settle-days are re-fetched, because WSPR spots keep arriving
 //     for minutes after a decode and a day is not final when it ends.
+//   - Some arrive days later (about 0.2% of a day's spots after 3 days, measured
+//     2026-12-13), so each scheduled run also asks for the count of every day in the
+//     -verify-days before the settle window, in one grouped query, and re-fetches only a
+//     day the server now holds more of than its file.
 //   - -delay between requests, -max-days to bound any single run.
 //   - Identifying User-Agent, so the operators can see who we are and contact us.
 //   - A day is asked for in -chunk-hours pieces, so no single query runs into the
@@ -49,6 +53,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -252,6 +257,124 @@ func countPiece(ctx context.Context, client *http.Client, endpoint string, from,
 		return 0, fmt.Errorf("the count is not a number: %.60q", body)
 	}
 	return n, nil
+}
+
+// countDays asks how many rows each UTC day in [from, to) holds, in one grouped query.
+// A day with no rows is absent from the answer.
+func countDays(ctx context.Context, client *http.Client, endpoint string, from, to time.Time) (map[string]int64, error) {
+	q := fmt.Sprintf(`SELECT toDate(time) AS d, count() FROM wspr.rx WHERE time >= '%s' AND time < '%s' GROUP BY d ORDER BY d FORMAT TSV`,
+		from.Format(time.DateTime), to.Format(time.DateTime))
+	resp, err := query(ctx, client, endpoint, q)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return nil, fmt.Errorf("reading the day counts: %w", err)
+	}
+	counts := map[string]int64{}
+	for _, line := range strings.Split(strings.TrimSpace(string(body)), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		if len(f) != 2 {
+			return nil, fmt.Errorf("a day count is not a date and a number: %.60q", line)
+		}
+		d, derr := time.Parse(time.DateOnly, f[0])
+		n, nerr := strconv.ParseInt(f[1], 10, 64)
+		if derr != nil || nerr != nil || n < 0 || d.Before(from) || !d.Before(to) {
+			return nil, fmt.Errorf("a day count is not a date in the window and a number: %.60q", line)
+		}
+		counts[f[0]] = n
+	}
+	return counts, nil
+}
+
+// fileRows counts the rows (non-empty lines) of a day file.
+func fileRows(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(bufio.NewReaderSize(f, 1<<20))
+	if err != nil {
+		return 0, err
+	}
+	defer gz.Close()
+	sc := bufio.NewScanner(gz)
+	sc.Buffer(make([]byte, 0, 1<<16), 1<<22)
+	var n int64
+	for sc.Scan() {
+		if len(sc.Bytes()) > 0 {
+			n++
+		}
+	}
+	return n, sc.Err()
+}
+
+// grown returns the days in [from, to) that the server now holds more rows of than their
+// file on disk: spots that arrived after the day was fetched. One request, paced like the
+// others. A day the server holds fewer rows of is reported and left alone; a day not on
+// disk is not this check's business. At most limit days are returned (0 = all), those
+// furthest behind first, so late spots trickling into many days cannot turn one night
+// into a month's re-fetch: the rest wait for the next nights.
+func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]time.Time, error) {
+	if !from.Before(to) {
+		return nil, nil
+	}
+	if err := f.wait(ctx); err != nil {
+		return nil, err
+	}
+	f.requested = true
+	counts, err := countDays(ctx, f.client, f.endpoint, from, to)
+	if err != nil {
+		var re *restError
+		if errors.As(err, &re) {
+			f.notBefore = time.Now().Add(re.rest)
+			if serr := f.saveNotBefore(); serr != nil {
+				return nil, localError{fmt.Errorf("keeping the Retry-After: %w", serr)}
+			}
+		}
+		return nil, err
+	}
+	type behind struct {
+		day time.Time
+		gap int64
+	}
+	var all []behind
+	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
+		path := dayPath(root, d)
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		have, err := fileRows(path)
+		if err != nil {
+			return nil, localError{fmt.Errorf("%s: %w", path, err)}
+		}
+		server := counts[d.Format(time.DateOnly)]
+		switch {
+		case server > have:
+			log.Printf("[%s] the server holds %d rows, the file %d: %d arrived since it was fetched — re-fetching",
+				d.Format(time.DateOnly), server, have, server-have)
+			all = append(all, behind{d, server - have})
+		case server < have:
+			log.Printf("[%s] the server holds %d rows, fewer than the file's %d: kept as it is", d.Format(time.DateOnly), server, have)
+		}
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].gap > all[j].gap })
+	if limit > 0 && len(all) > limit {
+		log.Printf("%d days have grown; re-fetching the %d furthest behind tonight, the rest on later nights", len(all), limit)
+		all = all[:limit]
+	}
+	out := make([]time.Time, 0, len(all))
+	for _, b := range all {
+		out = append(out, b.day)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Before(out[j]) })
+	return out, nil
 }
 
 // localError is a failure on this machine (disk, permissions), which no retry of the
@@ -620,6 +743,8 @@ func main() {
 		timeout  = flag.Duration("timeout", 300*time.Second, "HTTP timeout per request")
 		dryRun   = flag.Bool("dry-run", false, "Report what would be fetched, request nothing")
 		force    = flag.Bool("force", false, "Re-fetch even days already on disk outside the settle window")
+		verifyMx = flag.Int("verify-max", 7, "Re-fetch at most this many grown days a night, furthest behind first (0 = no limit)")
+		verify   = flag.Int("verify-days", 30, "Each scheduled run, count the server's rows for this many days before the settle window, in one request, and re-fetch any day that has grown since its file was written (0 = off; not done when -start or -end is given)")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "wspr-live-download v%s — fetch WSPR spots from wspr.live to disk\n\n", Version)
@@ -697,7 +822,38 @@ func main() {
 	}
 
 	var fetched, skipped, failed, total int64
+	days := []time.Time{}
+	grown := map[time.Time]bool{}
+	switch {
+	case *verify <= 0:
+	case *startStr != "" || *endStr != "":
+		log.Printf("  verify:   not done (a -start/-end range run)")
+	case *dryRun:
+		log.Printf("  verify:   not done (dry run: no requests)")
+	default:
+		from := settleFrom.AddDate(0, 0, -*verify)
+		g, err := f.grown(ctx, *root, from, settleFrom, *verifyMx)
+		if err != nil {
+			log.Printf("checking %s..%s against the server's day counts FAILED: %v", from.Format(time.DateOnly),
+				settleFrom.AddDate(0, 0, -1).Format(time.DateOnly), err)
+			failed++
+			var le localError
+			if errors.As(err, &le) {
+				log.Printf("stopping: a failure on this machine will not clear by asking again")
+				os.Exit(1)
+			}
+		}
+		for _, d := range g {
+			if d.Before(start) {
+				days = append(days, d)
+			}
+			grown[d] = true
+		}
+	}
 	for d := start; d.Before(end); d = d.AddDate(0, 0, 1) {
+		days = append(days, d)
+	}
+	for _, d := range days {
 		if ctx.Err() != nil {
 			log.Printf("interrupted — re-run to continue; completed days are already on disk")
 			break
@@ -714,7 +870,7 @@ func main() {
 
 		// The politeness rule: a complete day already on disk is final. Only the settle
 		// window is worth asking about again.
-		if onDisk && !settling && !*force {
+		if onDisk && !settling && !*force && !grown[d] {
 			skipped++
 			continue
 		}
