@@ -97,3 +97,18 @@ func TestAFileWithNoValidSpotHasNoRows(t *testing.T) {
 		t.Errorf("rows %d rejected %d err %v", len(p.rows), p.rejected(), err)
 	}
 }
+
+func TestTheLoadRecordAddsUp(t *testing.T) {
+	neg := strings.Replace(goodLine, `"frequency":7040050`, `"frequency":-4`, 1)
+	second := strings.Replace(goodLine, `"distance":2278`, `"distance":0`, 1)
+	other := strings.Replace(goodLine, `13800000000`, `13800000001`, 1)
+	p, err := parse(strings.NewReader(strings.Join([]string{goodLine, second, other, neg, "not json"}, "\n")), "2026-12-05")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// other is held already; goodLine and second are two copies of one new id.
+	l := loadRecord("2026/12/05.jsonl.gz", 99, p, 1, 2, 1, 7)
+	if !l.Balanced() || l.RowsRead != 5 || l.RowsLoaded != 1 || l.Rejects[reasonHeld] != 1 || l.Rejects[reasonCopy] != 1 || l.Rejects["frequency negative"] != 1 || l.Rejects["json invalid"] != 1 {
+		t.Errorf("%+v", l)
+	}
+}
