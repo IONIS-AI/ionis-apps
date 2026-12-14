@@ -334,6 +334,26 @@ func checkTarget(ctx context.Context, conn *ch.Client, target string) error {
 	return wspr.PlainMergeTree(ctx, conn, target)
 }
 
+// checkLog refuses a load log without rows_read and rejects (ionis-core 51-ingest_log_reconcile.sql),
+// before any spot is inserted: otherwise a file's rows would go in, its log line fail, and every
+// later run load the file again only to fail the same way.
+func checkLog(ctx context.Context, conn *ch.Client, table string) error {
+	cols, err := wspr.ColumnTypes(ctx, conn, table)
+	if err != nil {
+		return err
+	}
+	have := map[string]string{}
+	for _, c := range cols {
+		have[c.Name] = c.Type
+	}
+	for name, typ := range map[string]string{"rows_read": "Nullable(UInt64)", "rejects": "Map(String, UInt64)"} {
+		if have[name] != typ {
+			return fmt.Errorf("%s has no %s %s; apply ionis-core's 51-ingest_log_reconcile.sql", table, name, typ)
+		}
+	}
+	return nil
+}
+
 func discoverFiles(root string) ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -438,6 +458,9 @@ func main() {
 	// socket does, so Ctrl-C and SIGTERM stop a query the server has gone quiet on.
 	go func() { <-ctx.Done(); conn.Close() }()
 	if err := checkTarget(ctx, conn, fq); err != nil {
+		log.Fatalf("refusing to load: %v", err)
+	}
+	if err := checkLog(ctx, conn, *db+".ingest_log"); err != nil {
 		log.Fatalf("refusing to load: %v", err)
 	}
 
