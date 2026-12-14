@@ -72,7 +72,7 @@ func main() {
 		workers   = flag.Int("workers", 8, "Inputs read at once")
 		batchRows = flag.Int("batch", 1_000_000, "Rows per insert")
 		dryRun    = flag.Bool("dry-run", false, "stage: list the inputs (source, size, modification time, path) and stop")
-		replace   = flag.Bool("replace", false, "merge: empty a target that already holds rows")
+		replace   = flag.Bool("replace", false, "merge: empty a target that already holds rows. A merge that stops partway leaves the target half built; run -step merge -replace again with the same flags")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "wspr-reload v%s — rebuild wspr.bronze from its kept inputs\n\n", Version)
@@ -653,6 +653,29 @@ func fingerprints(ctx context.Context, conn *ch.Client, q string) (map[uint64]fi
 // rowHash is the last tie-break inside one input: the lowest hash of the row's values.
 const rowHash = "cityHash64(timestamp, reporter, reporter_grid, snr, frequency, callsign, grid, power, drift, distance, azimuth, band, version, code)"
 
+// truncateSQL empties the target for -replace. ClickHouse refuses to drop more than
+// max_table_size_to_drop (50 GB by default) unless the query lifts it, and every target this
+// tool is for is larger: a full bronze reload is about 170 GiB. lift adds that override.
+func truncateSQL(t tables, lift bool) string {
+	q := "TRUNCATE TABLE " + t.Target
+	if lift {
+		q += " SETTINGS max_table_size_to_drop = 0"
+	}
+	return q
+}
+
+// truncate tries the plain statement first, so a profile that forbids changing the setting
+// still empties a target small enough to need no override, and lifts the limit only when
+// ClickHouse refuses for size.
+func truncate(ctx context.Context, conn *ch.Client, t tables) error {
+	err := conn.Do(ctx, ch.Query{Body: truncateSQL(t, false)})
+	if ch.IsErr(err, proto.ErrTableSizeExceedsMaxDropSizeLimit) {
+		log.Printf("%s is over the drop size limit; truncating with the limit lifted", t.Target)
+		err = conn.Do(ctx, ch.Query{Body: truncateSQL(t, true)})
+	}
+	return err
+}
+
 // mergeSQL builds one id range of the target. Staging is ordered by (id, rank, timestamp), so each
 // id's copies arrive together and LIMIT 1 BY keeps the first by the rule.
 func mergeSQL(t tables, part uint64) string {
@@ -708,7 +731,7 @@ func runMerge(ctx context.Context, cfg config, t tables, replace bool) error {
 		}
 	}
 	if n[0] > 0 {
-		if err := conn.Do(ctx, ch.Query{Body: "TRUNCATE TABLE " + t.Target}); err != nil {
+		if err := truncate(ctx, conn, t); err != nil {
 			return err
 		}
 	}

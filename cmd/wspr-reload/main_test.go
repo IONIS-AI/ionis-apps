@@ -247,6 +247,17 @@ func TestMergeSQLOrdersByTheRule(t *testing.T) {
 	}
 }
 
+func TestReplaceLiftsTheDropSizeLimit(t *testing.T) {
+	// Without the setting ClickHouse refuses any target over 50 GB (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT),
+	// which is every real one.
+	if q := truncateSQL(names("scratch", "reload"), true); q != "TRUNCATE TABLE scratch.reload SETTINGS max_table_size_to_drop = 0" {
+		t.Errorf("truncate SQL %q", q)
+	}
+	if q := truncateSQL(names("scratch", "reload"), false); q != "TRUNCATE TABLE scratch.reload" {
+		t.Errorf("plain truncate SQL %q", q)
+	}
+}
+
 func TestALiveFileHoldingAServerErrorIsRefused(t *testing.T) {
 	for _, bad := range []string{
 		`__exception__`,
