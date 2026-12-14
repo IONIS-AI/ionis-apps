@@ -38,11 +38,7 @@ High-performance Go applications for IONIS WSPR (Weak Signal
 Propagation Reporter) and Solar flux data processing. Optimized for
 10+ billion row datasets with ClickHouse backend.
 
-Ingestion tools use ch-go native protocol with LZ4 compression for
-maximum throughput. Benchmarks on Threadripper 9975WX:
-- wspr-shredder: 14.4 Mrps (uncompressed CSV)
-- wspr-turbo: 8.8 Mrps (streaming from .gz archives)
-- wspr-parquet-native: 8.4 Mrps (Parquet files)
+Ingestion tools use ch-go native protocol with LZ4 compression.
 
 %package wspr
 Summary:        WSPR data processing tools
@@ -55,20 +51,19 @@ Provides:       ki7mt-ai-lab-apps-wspr = %{version}-%{release}
 %description wspr
 WSPR (Weak Signal Propagation Reporter) data processing applications:
 
-- wspr-shredder:       High-performance uncompressed CSV ingester (14.4 Mrps)
-- wspr-turbo:          Zero-copy streaming ingester for .gz archives (8.8 Mrps)
-                       Supports --full, --prime, --dry-run with watermark tracking.
-- wspr-parquet-native: Native Parquet file ingester (8.4 Mrps)
-- wspr-download:       Parallel archive downloader from wsprnet.org (LEGACY)
+- wspr-download:       Parallel archive downloader from wsprnet.org; the archives are wspr-reload inputs
 - wspr-live-download: Fetch spots from wspr.live/wsprdaemon to dated .jsonl.gz files
-- wspr-live-ingest:   Load those files into wspr.bronze with ingest_log watermark
+- wspr-live-ingest:   Load those files into wspr.bronze with ingest_log watermark, by the
+                       reload's rules (frequency in Hz, source 'wspr.live daily')
 - wsprdaemon-download: Fetch WsprDaemon's spots and noise, one settled day per request
 - wsprdaemon-ingest:  Load WsprDaemon's daily Parquet files (spots, noise) as served
 - wspr-reload:        Rebuild wspr.bronze from the archive, refetched and daily wspr.live
                        files and the 2026-05 export, by the spec merge rule, into a new table
 
-wspr-live-download and wspr-live-ingest are the PRIMARY WSPR ingest path (wspr-backfill,
-which fetched and inserted in one step with no file kept, was removed). wsprnet's monthly CSV
+wspr-reload builds wspr.bronze's history and wspr-live-ingest adds each day: they are its only
+writers. wspr-backfill, which fetched and inserted in one step with no file kept, was removed;
+wspr-turbo, wspr-shredder and wspr-parquet-native, which wrote the old shape (whole MHz), were
+retired with the reload. wsprnet's monthly CSV
 export has dropped most spots in the first ~10 minutes of every hour since
 2023-10-16, and stopped publishing entirely on 2026-05-25. wspr-download is
 retained for the day the archives return, but the export defect is a separate,
@@ -187,8 +182,6 @@ install -p -m 0644 systemd/wspr-live-download.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-download.timer   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-ingest.service   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-ingest.timer     %{buildroot}%{_unitdir}/
-install -p -m 0644 systemd/wspr-turbo.service             %{buildroot}%{_unitdir}/
-install -p -m 0644 systemd/wspr-turbo.timer               %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-ingest.service          %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.timer   %{buildroot}%{_unitdir}/
@@ -247,9 +240,6 @@ if [ -r %{_datadir}/%{name}/units.list ]; then
 fi
 
 %files wspr
-%{_bindir}/wspr-shredder
-%{_bindir}/wspr-turbo
-%{_bindir}/wspr-parquet-native
 %{_bindir}/wspr-download
 %{_bindir}/wspr-live-download
 %{_bindir}/wspr-live-ingest
@@ -262,17 +252,23 @@ fi
 %{_unitdir}/wspr-live-download.timer
 %{_unitdir}/wspr-live-ingest.service
 %{_unitdir}/wspr-live-ingest.timer
-%{_unitdir}/wspr-turbo.service
-%{_unitdir}/wspr-turbo.timer
+
+# wspr-turbo wrote wspr.bronze in the old shape (whole MHz) and dropped a month's partition when
+# its archive grew, which would delete the reload's rows. Its files leave with this package; stop
+# and disable its timer first, while the unit file still exists, or the enable link is left dangling.
+%pre wspr
+if [ $1 -gt 1 ]; then
+    systemctl --no-reload disable --now wspr-turbo.timer wspr-turbo.service >/dev/null 2>&1 || :
+fi
 
 %post wspr
-%systemd_post wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wspr-turbo.timer
+%systemd_post wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
 
 %preun wspr
-%systemd_preun wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wspr-turbo.timer
+%systemd_preun wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
 
 %postun wspr
-%systemd_postun_with_restart wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wspr-turbo.timer
+%systemd_postun_with_restart wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
 
 %files solar
 %{_bindir}/solar-kp-download
