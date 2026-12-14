@@ -180,6 +180,29 @@ func parseSkips(s string) (map[string]uint64, error) {
 	return out, nil
 }
 
+// Reasons a converted row is not loaded, beside Convert's own rejects, in the load log.
+const (
+	reasonHeld = "id already held"
+	reasonCopy = "second copy of an id"
+)
+
+// loadRecord is one file's line in the load log: every line read is loaded, or not loaded for a
+// counted reason (Convert's rejects, an id the table already holds, a second copy of an id in the
+// file), so rows_read = row_count + the rejects and watermark.InsertLoads can check it adds up.
+func loadRecord(rel string, size uint64, p parsed, held, fresh, loaded int, elapsed uint32) watermark.Load {
+	rejects := map[string]uint64{}
+	for r, n := range p.rejects {
+		rejects[r] = uint64(n)
+	}
+	if held > 0 {
+		rejects[reasonHeld] = uint64(held)
+	}
+	if fresh > loaded {
+		rejects[reasonCopy] = uint64(fresh - loaded)
+	}
+	return watermark.Load{FilePath: rel, FileSize: size, RowsRead: uint64(p.lines), RowsLoaded: uint64(loaded), Rejects: rejects, ElapsedMs: elapsed}
+}
+
 // dayFromPath recovers the UTC day a file covers from YYYY/MM/DD.jsonl.gz.
 func dayFromPath(rel string) (time.Time, error) {
 	parts := strings.Split(filepath.ToSlash(rel), "/")
@@ -516,7 +539,7 @@ func main() {
 
 		// Watermark only AFTER a successful insert. A failed file stays unwatermarked so
 		// the next run retries it rather than silently leaving a hole.
-		if err := watermark.InsertLogEntry(ctx, conn, *db, rel, uint64(fi.Size()), uint64(len(ids)), elapsed); err != nil {
+		if err := watermark.InsertLoads(ctx, conn, *db+".ingest_log", []watermark.Load{loadRecord(rel, uint64(fi.Size()), p, kept, len(fresh), len(ids), elapsed)}); err != nil {
 			log.Printf("[%s] loaded %d rows but WATERMARK FAILED: %v", rel, len(ids), err)
 			failed++ // the id set keeps a re-run from loading them twice
 		}
