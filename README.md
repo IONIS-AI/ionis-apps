@@ -12,10 +12,9 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 
 | Command | Source Format | Throughput | Description |
 |---------|--------------|------------|-------------|
-| `wspr-turbo` | Compressed .gz | 22.55 Mrps | Zero-copy streaming from archives (watermark) |
-| `wspr-shredder` | Uncompressed CSV | 21.81 Mrps | Fastest for pre-extracted CSV |
-| `wspr-parquet-native` | Parquet | 17.02 Mrps | Native Go Parquet reader |
-| `wspr-download` | — | — | Parallel archive downloader |
+| `wspr-reload` | archive, wspr.live files, 2026-05 export | — | Rebuild wspr.bronze from its kept inputs into a new table |
+| `wspr-live-ingest` | wspr.live .jsonl.gz | — | Each day's spots into wspr.bronze, by the reload's rules |
+| `wspr-download` | — | — | Parallel archive downloader (reload input) |
 
 ### Contest Tools
 
@@ -62,7 +61,7 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 
 | Source | Volume | Tool | Throughput |
 |--------|--------|------|------------|
-| WSPR | 10.9B spots | `wspr-turbo` | 22.55 Mrps, 7m27s |
+| WSPR | 13.27B spots | `wspr-reload` | |
 | RBN | 2.26B spots | `rbn-ingest` | 10.32 Mrps, 3m32s |
 | Contest Logs | 234M QSOs | `contest-ingest` | 258K rps, 12m37s |
 | Solar Kp | 277K rows | `solar-kp-ingest` | |
@@ -74,7 +73,7 @@ Every data source follows a paired **download → ingest** pattern. Downloaders 
 
 | Source | Downloader | Ingester | Watermark Table |
 |--------|-----------|----------|-----------------|
-| WSPR | `wspr-download` | `wspr-turbo` | `wspr.ingest_log` |
+| WSPR | `wspr-live-download` | `wspr-live-ingest` | `wspr.ingest_log` |
 | RBN | `rbn-download` | `rbn-ingest` | `rbn.ingest_log` |
 | Contest | `contest-download` | `contest-ingest` | `contest.ingest_log` |
 | PSKR | `pskr-capture` | `pskr-capture-ingest` | `pskr.capture_ingest_log` |
