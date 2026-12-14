@@ -4,26 +4,31 @@
 // Reads /mnt/wspr-data/live/YYYY/MM/DD.jsonl.gz, inserts into wspr.bronze, and records
 // each file in wspr.ingest_log via the shared internal/watermark package.
 //
-// WHY THIS EXISTS. The first recovery tool wrote straight to ClickHouse and tracked
-// progress in a private /tmp state file. That put ~1.1B rows into wspr.bronze with NO
-// ingest_log entry: every other IONIS source can answer "where did this row come from
-// and when did it load", and WSPR could not, for a third of its corpus. It also left
-// ClickHouse as the ONLY copy of every WSPR spot after 2025-01, because an API — unlike
-// the wsprnet CSVs it replaced — is not a re-ingestable artifact.
+// ONE SET OF RULES WITH THE RELOAD. wspr.bronze is rebuilt from its kept inputs by
+// wspr-reload, and this tool adds each day's spots to it afterwards. Both read a
+// wspr.live line with wspr.ParseLive, make the row with wspr.Convert (frequency in Hz, a
+// signed code, the whole version; a value the column can't hold is a counted reject,
+// never wrapped or cut), refuse a target that is not wspr.BronzeColumns, and keep one
+// copy of an id the file holds twice by wspr.CopyOrder, evaluated by ClickHouse as the
+// reload's merge does. A row is therefore the same whichever of the two wrote it, and
+// is marked frequency_precision 'Hz', source 'wspr.live daily' (IONIS Data Spec,
+// wspr.bronze derived_from.merge).
 //
-// TWO-KEY IDEMPOTENCE. Unlike pskr-ingest, whose hourly files are immutable once closed,
-// a WSPR day is NOT final when it ends: receivers upload a minute or two after each
-// decode, so wspr-live-download re-fetches recent days and REPLACES their files. So the
-// watermark alone is not a sufficient skip test — a file can legitimately grow.
+// TWO-KEY IDEMPOTENCE. A WSPR day is NOT final when it ends: receivers upload a minute
+// or two after each decode, and wspr-live-download fetches recent days again and
+// REPLACES their files. So the watermark alone is not a sufficient skip test.
 //
 //  1. Watermark (file_path + file_size): unchanged file -> skip entirely, zero work.
 //  2. Id set: when a file IS new or has grown, insert only ids not already held for
-//     that day.
+//     that day. bronze is a plain MergeTree with no deduplication, so this key is
+//     load-bearing: a re-read of a grown file would otherwise duplicate every row.
 //
-// The second key is load-bearing, not belt-and-braces: wspr.bronze is a plain MergeTree
-// with NO deduplication, so a re-read of a grown file would otherwise duplicate every
-// row it had already contributed. An earlier version of this pipeline did exactly that
-// on a narrower scope and left 1,522 duplicates behind.
+// An id already held keeps its row. CopyOrder ranks the copies inside the file being loaded; a
+// copy that reaches a later, grown file of the same day is not compared with the one held. The
+// reload, reading only the final file, could pick the later copy. Measured against the reload
+// (2026-12-14, days 2026-08..12, the old ingest held the first copy the same way): of the rows
+// that differ, none differs in timestamp, distance, snr, drift or reporter, so a copy choice
+// never decided one. Replacing a held row would need a DELETE on wspr.bronze in the daily path.
 //
 // Build: CGO_ENABLED=0 go build -o build/bin/wspr-live-ingest ./cmd/wspr-live-ingest
 package main
@@ -32,10 +37,9 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -50,122 +54,130 @@ import (
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 
-	"github.com/IONIS-AI/ionis-apps/internal/bands"
+	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/units"
 	"github.com/IONIS-AI/ionis-apps/internal/watermark"
+	"github.com/IONIS-AI/ionis-apps/internal/wspr"
 )
 
 var Version = "dev"
 
-type spot struct {
-	ID       uint64
-	Time     time.Time
-	Reporter string
-	RxGrid   string
-	SNR      int8
-	FreqHz   uint64
-	Callsign string
-	TxGrid   string
-	Power    int8
-	Drift    int8
-	Distance uint32
-	Azimuth  uint16
-	Band     int32
-	Version  string
-	Code     uint8
+// sourceDaily is the source column's value for a row this tool writes: the reload's name
+// for the same input.
+const sourceDaily = "wspr.live daily"
+
+// copiesTable holds one file's candidate rows, every copy of each id, on this connection only,
+// so ClickHouse ranks the copies by wspr.CopyOrder exactly as the reload's merge does. Its
+// columns are typed as the reload's staging table, so wspr.RowHash is the same value there.
+const copiesTable = "wspr_live_ingest_copies"
+
+const copiesDDL = `CREATE TEMPORARY TABLE ` + copiesTable + ` (
+    id UInt64, timestamp DateTime,
+    reporter FixedString(16), reporter_grid FixedString(8), snr Int8, frequency UInt64,
+    callsign FixedString(16), grid FixedString(8), power Int8, drift Int8,
+    distance UInt32, azimuth UInt16, band Int32, version String, code Int8
+) ENGINE = Memory`
+
+// parsed is what one file held: the rows Convert kept, and the lines it rejected, by reason.
+type parsed struct {
+	rows    []wspr.Row
+	lines   int
+	rejects map[string]int
+	example map[string]string
 }
 
-// writeFreq reproduces wspr-turbo's frequency convention DELIBERATELY.
-//
-// wspr-turbo does uint64(frequencyMHz), storing 7 for a 7.04009 MHz spot even though the
-// column is documented "Frequency in Hz" (it should be 7040090). That is a real bug
-// affecting all existing rows, tracked separately. It does NOT affect `band`, which is
-// computed from the full-precision float, and the IONIS signatures key on band.
-//
-// Writing correct Hz for only the rows this tool loads would leave two encodings in one
-// column, distinguishable only by which loader wrote them. A uniformly wrong column can
-// be fixed in a single pass; a half-corrected one is a trap for anyone who queries it in
-// between.
-func writeFreq(mhz float64) uint64 { return uint64(mhz) }
-
-func atoiDefault(s string) int {
-	if s == "" {
-		return 0
+func (p *parsed) reject(reason, where string) {
+	if p.rejects == nil {
+		p.rejects, p.example = map[string]int{}, map[string]string{}
 	}
-	if f, err := strconv.ParseFloat(s, 64); err == nil {
-		return int(f)
+	if p.rejects[reason] == 0 {
+		p.example[reason] = where
 	}
-	return 0
+	p.rejects[reason]++
 }
 
-// parseFile decodes one .jsonl.gz into spots, mapped into OUR schema.
-func parseFile(path string) ([]spot, error) {
+func (p *parsed) rejected() (n int) {
+	for _, c := range p.rejects {
+		n += c
+	}
+	return n
+}
+
+// parseFile reads one .jsonl.gz. day is the UTC day its name says it holds. An error refuses the
+// whole file: a wspr.live server error inside it (the day is cut short), a spot of another day
+// (the file is under the wrong name), or a file that can't be read to its end.
+func parseFile(path string, day time.Time) (parsed, error) {
+	var p parsed
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return p, err
 	}
 	defer f.Close()
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return nil, fmt.Errorf("gzip %s: %w", path, err)
+		return p, fmt.Errorf("gzip: %w", err)
 	}
 	defer gz.Close()
+	return parse(gz, day.Format("2006-01-02"))
+}
 
-	var out []spot
-	sc := bufio.NewScanner(gz)
-	sc.Buffer(make([]byte, 0, 1<<20), 1<<22)
+func parse(r io.Reader, day string) (parsed, error) {
+	var p parsed
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 1<<16), 1<<20)
+	n := 0
 	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
+		n++
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if line == "" {
+			continue // a blank line is not a spot
 		}
-		var r struct {
-			ID       json.Number `json:"id"`
-			T        string      `json:"t"`
-			RxSign   string      `json:"rx_sign"`
-			RxLoc    string      `json:"rx_loc"`
-			SNR      json.Number `json:"snr"`
-			Freq     json.Number `json:"frequency"`
-			TxSign   string      `json:"tx_sign"`
-			TxLoc    string      `json:"tx_loc"`
-			Power    json.Number `json:"power"`
-			Drift    json.Number `json:"drift"`
-			Distance json.Number `json:"distance"`
-			Azimuth  json.Number `json:"azimuth"`
-			Version  string      `json:"version"`
-			Code     json.Number `json:"code"`
-		}
-		if err := json.Unmarshal(line, &r); err != nil {
-			continue // isolate a bad row; never abort a file for one
-		}
-		id, err := strconv.ParseUint(r.ID.String(), 10, 64)
+		p.lines++
+		src, id, reason, err := wspr.ParseLive(line)
+		where := "line " + strconv.Itoa(n)
 		if err != nil {
+			return p, fmt.Errorf("%s: %w", where, err)
+		}
+		if id != "" {
+			where = id
+		}
+		if reason != "" {
+			p.reject(reason, where)
 			continue
 		}
-		ts, err := time.Parse("2006-01-02 15:04:05", r.T)
-		if err != nil {
+		if units.DateTimeFits(src.Time) && src.Time.UTC().Format("2006-01-02") != day {
+			return p, fmt.Errorf("line %d is a spot of %s, in the file of %s; the file is under the wrong name", n, src.Time.UTC().Format("2006-01-02"), day)
+		}
+		row, reason := wspr.Convert(src)
+		if reason != "" {
+			p.reject(reason, where)
 			continue
 		}
-		freqHz, _ := strconv.ParseUint(r.Freq.String(), 10, 64)
-		// Band is RECOMPUTED, never copied: wspr.live's band is MHz (7, 14, 21) while
-		// ours is an ADIF band ID (105, 107, 109). Copying it would corrupt the exact
-		// column the IONIS signatures are keyed on.
-		band, _ := bands.GetBand(float64(freqHz) / 1_000_000.0)
-
-		out = append(out, spot{
-			ID: id, Time: ts,
-			Reporter: r.RxSign, RxGrid: r.RxLoc,
-			SNR:      int8(atoiDefault(r.SNR.String())),
-			FreqHz:   writeFreq(float64(freqHz) / 1_000_000.0),
-			Callsign: r.TxSign, TxGrid: r.TxLoc,
-			Power:    int8(atoiDefault(r.Power.String())),
-			Drift:    int8(atoiDefault(r.Drift.String())),
-			Distance: uint32(atoiDefault(r.Distance.String())),
-			Azimuth:  uint16(atoiDefault(r.Azimuth.String())),
-			Band:     band, Version: r.Version,
-			Code: uint8(atoiDefault(r.Code.String())),
-		})
+		p.rows = append(p.rows, row)
 	}
-	return out, sc.Err()
+	return p, sc.Err()
+}
+
+// parseSkips reads -skip-files: REL=BYTES entries naming files kept for audit (a day wspr.live cut
+// short, whose clean copy came from a refetch). A file is passed over only while it is that copy,
+// the same path at the same size; once the downloader replaces it, it loads as any other.
+func parseSkips(s string) (map[string]uint64, error) {
+	out := map[string]uint64{}
+	for _, e := range strings.Split(s, ",") {
+		if e = strings.TrimSpace(e); e == "" {
+			continue
+		}
+		rel, size, ok := strings.Cut(e, "=")
+		n, err := strconv.ParseUint(size, 10, 64)
+		if !ok || err != nil || n == 0 {
+			return nil, fmt.Errorf("-skip-files: %q is not YYYY/MM/DD.jsonl.gz=BYTES", e)
+		}
+		if _, err := dayFromPath(rel); err != nil || !strings.HasSuffix(rel, ".jsonl.gz") {
+			return nil, fmt.Errorf("-skip-files: %q is not YYYY/MM/DD.jsonl.gz=BYTES", e)
+		}
+		out[filepath.ToSlash(rel)] = n
+	}
+	return out, nil
 }
 
 // dayFromPath recovers the UTC day a file covers from YYYY/MM/DD.jsonl.gz.
@@ -200,65 +212,103 @@ func existingIDs(ctx context.Context, conn *ch.Client, table string, day time.Ti
 	return ids, err
 }
 
-func fixed(s string, n int) string {
-	if len(s) > n {
-		return s[:n]
-	}
-	return s + strings.Repeat("\x00", n-len(s))
+func pad(s string, n int) []byte {
+	b := make([]byte, n)
+	copy(b, s) // Convert has already refused anything longer than n
+	return b
 }
 
-func insertSpots(ctx context.Context, conn *ch.Client, table string, spots []spot) error {
-	var (
-		cID                                    proto.ColUInt64
-		cTime                                  proto.ColDateTime
-		cRep, cRepG, cCall, cGrid, cMode, cVer proto.ColFixedStr
-		cSNR, cPow, cDrift                     proto.ColInt8
-		cFreq                                  proto.ColUInt64
-		cDist                                  proto.ColUInt32
-		cAz                                    proto.ColUInt16
-		cBand                                  proto.ColInt32
-		cCode, cCols                           proto.ColUInt8
-	)
-	cRep.SetSize(16)
-	cRepG.SetSize(8)
-	cCall.SetSize(16)
-	cGrid.SetSize(8)
-	cMode.SetSize(8)
-	cVer.SetSize(8)
+// copies is rows in the column form of copiesTable.
+type copies struct {
+	id                       proto.ColUInt64
+	ts                       proto.ColDateTime
+	rep, repGrid, call, grid proto.ColFixedStr
+	snr, power, drift, code  proto.ColInt8
+	freq                     proto.ColUInt64
+	dist                     proto.ColUInt32
+	az                       proto.ColUInt16
+	band                     proto.ColInt32
+	version                  proto.ColStr
+}
 
-	for _, s := range spots {
-		cID.Append(s.ID)
-		cTime.Append(s.Time)
-		cRep.Append([]byte(fixed(s.Reporter, 16)))
-		cRepG.Append([]byte(fixed(s.RxGrid, 8)))
-		cSNR.Append(s.SNR)
-		cFreq.Append(s.FreqHz)
-		cCall.Append([]byte(fixed(s.Callsign, 16)))
-		cGrid.Append([]byte(fixed(s.TxGrid, 8)))
-		cPow.Append(s.Power)
-		cDrift.Append(s.Drift)
-		cDist.Append(s.Distance)
-		cAz.Append(s.Azimuth)
-		cBand.Append(s.Band)
-		cMode.Append([]byte(fixed("WSPR", 8)))
-		cVer.Append([]byte(fixed(s.Version, 8)))
-		cCode.Append(s.Code)
-		cCols.Append(15)
+func newCopies(rows []wspr.Row) *copies {
+	c := &copies{}
+	c.rep.SetSize(wspr.CallWidth)
+	c.call.SetSize(wspr.CallWidth)
+	c.repGrid.SetSize(wspr.GridWidth)
+	c.grid.SetSize(wspr.GridWidth)
+	for _, r := range rows {
+		c.id.Append(r.ID)
+		c.ts.Append(r.Timestamp)
+		c.rep.Append(pad(r.Reporter, wspr.CallWidth))
+		c.repGrid.Append(pad(r.ReporterGrid, wspr.GridWidth))
+		c.snr.Append(r.SNR)
+		c.freq.Append(r.FrequencyHz)
+		c.call.Append(pad(r.Callsign, wspr.CallWidth))
+		c.grid.Append(pad(r.Grid, wspr.GridWidth))
+		c.power.Append(r.Power)
+		c.drift.Append(r.Drift)
+		c.dist.Append(r.Distance)
+		c.az.Append(r.Azimuth)
+		c.band.Append(r.Band)
+		c.version.Append(r.Version)
+		c.code.Append(r.Code)
 	}
-	return conn.Do(ctx, ch.Query{
-		Body: fmt.Sprintf("INSERT INTO %s (id, timestamp, reporter, reporter_grid, snr, frequency, callsign, grid, power, drift, distance, azimuth, band, mode, version, code, column_count) VALUES", table),
-		Input: proto.Input{
-			{Name: "id", Data: &cID}, {Name: "timestamp", Data: &cTime},
-			{Name: "reporter", Data: &cRep}, {Name: "reporter_grid", Data: &cRepG},
-			{Name: "snr", Data: &cSNR}, {Name: "frequency", Data: &cFreq},
-			{Name: "callsign", Data: &cCall}, {Name: "grid", Data: &cGrid},
-			{Name: "power", Data: &cPow}, {Name: "drift", Data: &cDrift},
-			{Name: "distance", Data: &cDist}, {Name: "azimuth", Data: &cAz},
-			{Name: "band", Data: &cBand}, {Name: "mode", Data: &cMode},
-			{Name: "version", Data: &cVer}, {Name: "code", Data: &cCode},
-			{Name: "column_count", Data: &cCols},
-		},
-	})
+	return c
+}
+
+func (c *copies) input() proto.Input {
+	return proto.Input{
+		{Name: "id", Data: &c.id}, {Name: "timestamp", Data: &c.ts},
+		{Name: "reporter", Data: &c.rep}, {Name: "reporter_grid", Data: &c.repGrid},
+		{Name: "snr", Data: &c.snr}, {Name: "frequency", Data: &c.freq},
+		{Name: "callsign", Data: &c.call}, {Name: "grid", Data: &c.grid},
+		{Name: "power", Data: &c.power}, {Name: "drift", Data: &c.drift},
+		{Name: "distance", Data: &c.dist}, {Name: "azimuth", Data: &c.az},
+		{Name: "band", Data: &c.band}, {Name: "version", Data: &c.version},
+		{Name: "code", Data: &c.code},
+	}
+}
+
+// insertSQL writes one row per id from copiesTable into the target, the first by wspr.CopyOrder,
+// in wspr.BronzeColumns' order and with the values the reload's merge gives a wspr.live daily row.
+func insertSQL(target string) string {
+	return "INSERT INTO " + target + ` (id, timestamp, reporter, reporter_grid, snr, frequency, frequency_precision,
+    callsign, grid, power, drift, distance, azimuth, band, mode, version, code, column_count, source)
+SELECT id, timestamp, reporter, reporter_grid, snr, frequency, 'Hz',
+       callsign, grid, power, drift, distance, azimuth, band, 'WSPR', version, code, 15, '` + sourceDaily + `'
+FROM ` + copiesTable + `
+ORDER BY id, ` + wspr.CopyOrder + `
+LIMIT 1 BY id`
+}
+
+// insertRows writes rows, every copy of each id, through copiesTable. The caller has removed ids
+// the target already holds.
+func insertRows(ctx context.Context, conn *ch.Client, target string, rows []wspr.Row) error {
+	for _, q := range []string{"DROP TEMPORARY TABLE IF EXISTS " + copiesTable, copiesDDL} {
+		if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
+			return err
+		}
+	}
+	in := newCopies(rows).input()
+	if err := conn.Do(ctx, ch.Query{Body: "INSERT INTO " + copiesTable + " VALUES", Input: in}); err != nil {
+		return err
+	}
+	return conn.Do(ctx, ch.Query{Body: insertSQL(target)})
+}
+
+// checkTarget refuses a target that is not in wspr.bronze's current shape. This version writes Hz,
+// a signed code and the source column; against the old shape (whole MHz, code UInt8) it would mix
+// two encodings in one column, so it writes nothing until the reloaded table is in place.
+func checkTarget(ctx context.Context, conn *ch.Client, target string) error {
+	cols, err := wspr.ColumnTypes(ctx, conn, target)
+	if err != nil {
+		return err
+	}
+	if err := wspr.SameShape(target, cols, wspr.BronzeColumns); err != nil {
+		return fmt.Errorf("%w; this version writes only the reloaded wspr.bronze (frequency in Hz, frequency_precision, source)", err)
+	}
+	return wspr.PlainMergeTree(ctx, conn, target)
 }
 
 func discoverFiles(root string) ([]string, error) {
@@ -276,6 +326,22 @@ func discoverFiles(root string) ([]string, error) {
 	return files, err
 }
 
+func rejectSummary(p parsed) string {
+	if len(p.rejects) == 0 {
+		return ""
+	}
+	var reasons []string
+	for r := range p.rejects {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	var b strings.Builder
+	for _, r := range reasons {
+		fmt.Fprintf(&b, " [%s: %d, e.g. %s]", r, p.rejects[r], p.example[r])
+	}
+	return b.String()
+}
+
 func main() {
 	var (
 		src    = flag.String("src", "", "Source root, YYYY/MM/DD.jsonl.gz (default: $IONIS_WSPR_LIVE_DIR)")
@@ -285,6 +351,7 @@ func main() {
 		dryRun = flag.Bool("dry-run", false, "List files that would load; write nothing")
 		prime  = flag.Bool("prime", false, "Mark all existing files as loaded without loading (bootstrap)")
 		full   = flag.Bool("full", false, "Ignore the watermark and reconsider every file (id-dedup still applies)")
+		skip   = flag.String("skip-files", "", "Comma-separated YYYY/MM/DD.jsonl.gz=BYTES: files kept for audit, passed over while they are that size")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "wspr-live-ingest v%s — load wspr-live-download files into wspr.bronze\n\n", Version)
@@ -300,6 +367,11 @@ func main() {
 		log.Fatal(err)
 	} else {
 		*src = v
+	}
+
+	skips, err := parseSkips(*skip)
+	if err != nil {
+		log.Fatal(err)
 	}
 
 	log.Printf("wspr-live-ingest v%s", Version)
@@ -332,19 +404,29 @@ func main() {
 		return
 	}
 
+	// The insert sorts a day's copies on the server and may send nothing for longer than ch-go's
+	// default 3 s read timeout; the context still cancels it.
+	conn, err := ch.Dial(ctx, ch.Options{Address: *host, Compression: ch.CompressionLZ4, ReadTimeout: time.Hour})
+	if err != nil {
+		log.Fatalf("ClickHouse dial %s: %v", *host, err)
+	}
+	defer conn.Close()
+	// A read waits up to ReadTimeout and cancelling the context does not wake it; closing the
+	// socket does, so Ctrl-C and SIGTERM stop a query the server has gone quiet on.
+	go func() { <-ctx.Done(); conn.Close() }()
+	if err := checkTarget(ctx, conn, fq); err != nil {
+		log.Fatalf("refusing to load: %v", err)
+	}
+
 	wm, err := watermark.LoadWatermark(ctx, *host, *db)
 	if err != nil {
 		log.Fatalf("load watermark: %v", err)
 	}
 	log.Printf("Watermark holds %d file(s)", len(wm))
 
-	conn, err := ch.Dial(ctx, ch.Options{Address: *host})
-	if err != nil {
-		log.Fatalf("ClickHouse dial %s: %v", *host, err)
-	}
-	defer conn.Close()
-
-	var loaded, skipped, inserted, held int
+	// failed counts files a run should have loaded and did not; any makes the exit status 1, so
+	// systemd shows the run failed.
+	var loaded, skipped, refused, failed, inserted, held, rejected int
 	for _, path := range files {
 		if ctx.Err() != nil {
 			log.Printf("interrupted — re-run to continue")
@@ -353,6 +435,8 @@ func main() {
 		rel, _ := filepath.Rel(*src, path)
 		fi, err := os.Stat(path)
 		if err != nil {
+			log.Printf("[%s] stat failed: %v", rel, err)
+			failed++
 			continue
 		}
 
@@ -367,19 +451,30 @@ func main() {
 
 		day, err := dayFromPath(rel)
 		if err != nil {
-			log.Printf("[%s] skipping — %v", rel, err)
+			log.Printf("[%s] not a day file: %v", rel, err)
+			failed++
 			continue
 		}
+		if size, ok := skips[filepath.ToSlash(rel)]; ok {
+			if size == uint64(fi.Size()) {
+				log.Printf("[%s] skipped (-skip-files): the copy kept for audit, not loaded", rel)
+				continue
+			}
+			log.Printf("[%s] is no longer the audited copy (%d bytes, not %d); loading it", rel, fi.Size(), size)
+		}
 
-		spots, err := parseFile(path)
+		p, err := parseFile(path, day)
 		if err != nil {
-			log.Printf("[%s] parse failed: %v", rel, err)
+			// Not watermarked, so the next run tries it again once the file is fetched again.
+			log.Printf("[%s] REFUSED, nothing loaded: %v", rel, err)
+			refused++
 			continue
 		}
-
-		if *dryRun {
-			log.Printf("[%s] would load %d row(s)", rel, len(spots))
-			loaded++
+		// Every file is a day of WSPR: one with no valid spot is broken (an empty gzip, say), not
+		// a quiet day, and watermarking it would hide it once a fix could read it (as the reload).
+		if len(p.rows) == 0 {
+			log.Printf("[%s] REFUSED, nothing loaded: holds no spots (%d lines, all rejected or none)%s", rel, p.lines, rejectSummary(p))
+			refused++
 			continue
 		}
 
@@ -389,25 +484,31 @@ func main() {
 		have, err := existingIDs(ctx, conn, fq, day)
 		if err != nil {
 			log.Printf("[%s] existing-id lookup failed: %v", rel, err)
+			failed++
 			continue
 		}
-		fresh := spots[:0:0]
-		seen := make(map[uint64]struct{}, len(spots))
-		for _, s := range spots {
-			if _, ok := have[s.ID]; ok {
+		var fresh []wspr.Row
+		ids := make(map[uint64]struct{}, len(p.rows))
+		for _, r := range p.rows {
+			if _, ok := have[r.ID]; ok {
 				continue
 			}
-			if _, ok := seen[s.ID]; ok {
-				continue // upstream can repeat an id within one response
-			}
-			seen[s.ID] = struct{}{}
-			fresh = append(fresh, s)
+			ids[r.ID] = struct{}{} // every copy goes in; ClickHouse keeps one by CopyOrder
+			fresh = append(fresh, r)
+		}
+		kept := len(p.rows) - len(fresh)
+
+		if *dryRun {
+			log.Printf("[%s] would load %d new id(s); lines=%d already-held=%d rejected=%d%s", rel, len(ids), p.lines, kept, p.rejected(), rejectSummary(p))
+			loaded++
+			continue
 		}
 
 		start := time.Now()
 		if len(fresh) > 0 {
-			if err := insertSpots(ctx, conn, fq, fresh); err != nil {
+			if err := insertRows(ctx, conn, fq, fresh); err != nil {
 				log.Printf("[%s] INSERT FAILED: %v", rel, err)
+				failed++
 				continue
 			}
 		}
@@ -415,20 +516,25 @@ func main() {
 
 		// Watermark only AFTER a successful insert. A failed file stays unwatermarked so
 		// the next run retries it rather than silently leaving a hole.
-		if err := watermark.InsertLogEntry(ctx, conn, *db, rel, uint64(fi.Size()), uint64(len(fresh)), elapsed); err != nil {
-			log.Printf("[%s] loaded %d rows but WATERMARK FAILED: %v", rel, len(fresh), err)
+		if err := watermark.InsertLogEntry(ctx, conn, *db, rel, uint64(fi.Size()), uint64(len(ids)), elapsed); err != nil {
+			log.Printf("[%s] loaded %d rows but WATERMARK FAILED: %v", rel, len(ids), err)
+			failed++ // the id set keeps a re-run from loading them twice
 		}
 
 		loaded++
-		inserted += len(fresh)
-		held += len(spots) - len(fresh)
-		log.Printf("[%s] parsed=%-8d new=%-8d already-held=%-8d %dms", rel, len(spots), len(fresh), len(spots)-len(fresh), elapsed)
+		inserted += len(ids)
+		held += kept
+		rejected += p.rejected()
+		log.Printf("[%s] lines=%-8d new=%-8d already-held=%-8d rejected=%d%s %dms", rel, p.lines, len(ids), kept, p.rejected(), rejectSummary(p), elapsed)
 	}
 
 	log.Printf("---------------------------------------------------------")
-	log.Printf("Files loaded: %d   skipped (watermark): %d", loaded, skipped)
-	log.Printf("Rows inserted: %d   already held: %d", inserted, held)
+	log.Printf("Files loaded: %d   skipped (watermark): %d   refused: %d   failed: %d", loaded, skipped, refused, failed)
+	log.Printf("Rows inserted: %d   already held: %d   rejected: %d", inserted, held, rejected)
 	if *dryRun {
 		log.Printf("DRY RUN — nothing was written")
+	}
+	if ctx.Err() != nil || refused > 0 || failed > 0 {
+		os.Exit(1)
 	}
 }

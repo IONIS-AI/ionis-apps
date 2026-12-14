@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/units"
@@ -94,57 +93,27 @@ func readArchive(r io.Reader, month string, out emit) error {
 	})
 }
 
-// liveRow is one line of a wspr.live day file. Numbers are kept as their text, so the converter sees
-// exactly what was sent.
-type liveRow struct {
-	ID       json.Number `json:"id"`
-	T        string      `json:"t"`
-	RxSign   string      `json:"rx_sign"`
-	RxLoc    string      `json:"rx_loc"`
-	SNR      json.Number `json:"snr"`
-	Freq     json.Number `json:"frequency"`
-	TxSign   string      `json:"tx_sign"`
-	TxLoc    string      `json:"tx_loc"`
-	Power    json.Number `json:"power"`
-	Drift    json.Number `json:"drift"`
-	Distance json.Number `json:"distance"`
-	Azimuth  json.Number `json:"azimuth"`
-	Version  string      `json:"version"`
-	Code     json.Number `json:"code"`
-}
-
 // readLive reads one wspr.live day file (JSON lines, frequency in Hz).
 // readLive reads a wspr.live day file. day, when given, is the UTC day its name says it holds:
 // a spot of another day means the file is under the wrong name, and it is refused, since a
 // day file stands in for that day's other copies.
 func readLive(r io.Reader, day string, out emit) error {
 	return lines(r, func(n int, line string) error {
-		var v liveRow
+		src, id, reason, err := wspr.ParseLive(line)
 		where := "line " + strconv.Itoa(n)
-		if err := json.Unmarshal([]byte(line), &v); err != nil {
-			// wspr.live's server writes its error into a body it has already started with a 200
-			// (spec OURS-11): the day is cut short, not one bad spot. The file is refused.
-			if strings.Contains(line, "__exception__") || strings.HasPrefix(strings.TrimSpace(line), "Code: ") {
-				return fmt.Errorf("%s: the file holds a wspr.live server error, so the day is cut short; fetch it again", where)
-			}
-			return out(item{reason: "json invalid", where: where})
+		if err != nil {
+			return fmt.Errorf("%s: %w", where, err)
 		}
-		if v.ID != "" {
-			where = v.ID.String()
+		if id != "" {
+			where = id
 		}
-		ts, ok := wspr.LiveTime(v.T)
-		if !ok {
-			return out(item{reason: "timestamp invalid", where: where})
+		if reason != "" {
+			return out(item{reason: reason, where: where})
 		}
-		if day != "" && storable(ts) && ts.UTC().Format("2006-01-02") != day {
-			return fmt.Errorf("line %d is a spot of %s, in the file of %s; the file is under the wrong name", n, ts.UTC().Format("2006-01-02"), day)
+		if day != "" && storable(src.Time) && src.Time.UTC().Format("2006-01-02") != day {
+			return fmt.Errorf("line %d is a spot of %s, in the file of %s; the file is under the wrong name", n, src.Time.UTC().Format("2006-01-02"), day)
 		}
-		return out(item{where: where, src: wspr.Source{
-			ID: v.ID.String(), Time: ts, Reporter: v.RxSign, ReporterGrid: v.RxLoc, SNR: v.SNR.String(),
-			Frequency: v.Freq.String(), Callsign: v.TxSign, Grid: v.TxLoc, Power: v.Power.String(),
-			Drift: v.Drift.String(), Distance: v.Distance.String(), Azimuth: v.Azimuth.String(),
-			Version: v.Version, Code: v.Code.String(),
-		}})
+		return out(item{where: where, src: src})
 	})
 }
 

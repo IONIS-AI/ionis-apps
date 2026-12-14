@@ -38,6 +38,8 @@ import (
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
+
+	"github.com/IONIS-AI/ionis-apps/internal/wspr"
 )
 
 var Version = "dev"
@@ -221,14 +223,14 @@ func runStage(ctx context.Context, cfg config, t tables, l layout, monthList str
 		name string
 		want []column
 	}{{t.Target, targetColumns}, {t.Stage, stageColumns}} {
-		cols, err := columnTypes(ctx, conn, tb.name)
+		cols, err := wspr.ColumnTypes(ctx, conn, tb.name)
 		if err != nil {
 			return err
 		}
-		if err := sameShape(tb.name, cols, tb.want); err != nil {
+		if err := wspr.SameShape(tb.name, cols, tb.want); err != nil {
 			return err
 		}
-		if err := plainMergeTree(ctx, conn, tb.name); err != nil {
+		if err := wspr.PlainMergeTree(ctx, conn, tb.name); err != nil {
 			return err
 		}
 	}
@@ -492,37 +494,7 @@ func uint64s(ctx context.Context, conn *ch.Client, q string) ([]uint64, error) {
 	return out, err
 }
 
-type column struct{ name, typ string }
-
-// plainMergeTree refuses a table whose engine is not MergeTree: a Replacing or Collapsing engine
-// would drop rows that share a sort key, distinct spots among them, after check has passed.
-func plainMergeTree(ctx context.Context, conn *ch.Client, table string) error {
-	db, tb, _ := strings.Cut(table, ".")
-	var eng proto.ColStr
-	err := conn.Do(ctx, ch.Query{
-		Body:   fmt.Sprintf("SELECT engine FROM system.tables WHERE database = '%s' AND name = '%s'", db, tb),
-		Result: proto.Results{{Name: "engine", Data: &eng}}})
-	if err != nil {
-		return err
-	}
-	if eng.Rows() != 1 || eng.Row(0) != "MergeTree" {
-		return fmt.Errorf("%s is not a plain MergeTree table", table)
-	}
-	return nil
-}
-
-// sameShape compares a table's columns with the shape the reload creates it in.
-func sameShape(table string, cols, want []column) error {
-	if len(cols) != len(want) {
-		return fmt.Errorf("%s has %d columns, the reload's shape has %d", table, len(cols), len(want))
-	}
-	for i, c := range cols {
-		if c != want[i] {
-			return fmt.Errorf("%s column %d is %s %s; the reload's shape has %s %s", table, i+1, c.name, c.typ, want[i].name, want[i].typ)
-		}
-	}
-	return nil
-}
+type column = wspr.Column
 
 // stagingChecks are the per-input counts staging must agree with: each must come to 0.
 // join_use_nulls is off: an input with no staged or rejected rows must compare as 0, not as
@@ -562,22 +534,22 @@ func writePlan(ctx context.Context, conn *ch.Client, t tables, ins []input) erro
 // reload's shape, something was planned, and every planned input finished staging. It runs
 // before merge -replace empties the target, so a wrong or unfinished setup costs nothing.
 func ready(ctx context.Context, conn *ch.Client, t tables) error {
-	cols, err := columnTypes(ctx, conn, t.Target)
+	cols, err := wspr.ColumnTypes(ctx, conn, t.Target)
 	if err != nil {
 		return err
 	}
-	if err := sameShape(t.Target, cols, targetColumns); err != nil {
+	if err := wspr.SameShape(t.Target, cols, targetColumns); err != nil {
 		return err
 	}
 	for _, tb := range []string{t.Target, t.Stage} {
-		if err := plainMergeTree(ctx, conn, tb); err != nil {
+		if err := wspr.PlainMergeTree(ctx, conn, tb); err != nil {
 			return err
 		}
 	}
-	if cols, err = columnTypes(ctx, conn, t.Stage); err != nil {
+	if cols, err = wspr.ColumnTypes(ctx, conn, t.Stage); err != nil {
 		return err
 	}
-	if err := sameShape(t.Stage, cols, stageColumns); err != nil {
+	if err := wspr.SameShape(t.Stage, cols, stageColumns); err != nil {
 		return err
 	}
 	n, err := uint64s(ctx, conn, "SELECT count() AS v FROM "+t.Plan)
@@ -604,31 +576,6 @@ func ready(ctx context.Context, conn *ch.Client, t tables) error {
 	return nil
 }
 
-// columnTypes lists a table's columns in order. db.table is split for system.columns.
-func columnTypes(ctx context.Context, conn *ch.Client, table string) ([]column, error) {
-	db, tb, ok := strings.Cut(table, ".")
-	if !ok {
-		return nil, fmt.Errorf("%q is not db.table", table)
-	}
-	var name, typ proto.ColStr
-	var out []column
-	err := conn.Do(ctx, ch.Query{
-		Body:   fmt.Sprintf("SELECT name, type FROM system.columns WHERE database = '%s' AND table = '%s' ORDER BY position", db, tb),
-		Result: proto.Results{{Name: "name", Data: &name}, {Name: "type", Data: &typ}},
-		OnResult: func(context.Context, proto.Block) error {
-			for i := 0; i < name.Rows(); i++ {
-				out = append(out, column{name.Row(i), typ.Row(i)})
-			}
-			name.Reset()
-			typ.Reset()
-			return nil
-		}})
-	if err == nil && len(out) == 0 {
-		err = fmt.Errorf("%s has no columns", table)
-	}
-	return out, err
-}
-
 // fingerprint is one id range's count and hash sums (sums wrap, the same on both sides).
 type fingerprint struct{ n, a, b uint64 }
 
@@ -651,7 +598,7 @@ func fingerprints(ctx context.Context, conn *ch.Client, q string) (map[uint64]fi
 }
 
 // rowHash is the last tie-break inside one input: the lowest hash of the row's values.
-const rowHash = "cityHash64(timestamp, reporter, reporter_grid, snr, frequency, callsign, grid, power, drift, distance, azimuth, band, version, code)"
+const rowHash = wspr.RowHash
 
 // truncateSQL empties the target for -replace. ClickHouse refuses to drop more than
 // max_table_size_to_drop (50 GB by default) unless the query lifts it, and every target this
@@ -783,19 +730,19 @@ func runCheck(ctx context.Context, cfg config, t tables) error {
 	// (a target merged before a better input was staged). Each column is cast to the target's
 	// own type before hashing, so the merge's literals hash as the stored values do. Neither
 	// side holds more than one id range at a time.
-	cols, err := columnTypes(ctx, conn, t.Target)
+	cols, err := wspr.ColumnTypes(ctx, conn, t.Target)
 	if err != nil {
 		return err
 	}
 	var stored, recomputed []string
 	for _, c := range cols {
-		if c.name == "timestamp" { // an instant, not a wall-clock string: the same in any time zone
+		if c.Name == "timestamp" { // an instant, not a wall-clock string: the same in any time zone
 			stored = append(stored, "toString(toUnixTimestamp(timestamp))")
-			recomputed = append(recomputed, "toString(toUnixTimestamp(CAST(timestamp AS "+c.typ+")))")
+			recomputed = append(recomputed, "toString(toUnixTimestamp(CAST(timestamp AS "+c.Type+")))")
 			continue
 		}
-		stored = append(stored, "toString("+c.name+")")
-		recomputed = append(recomputed, "toString(CAST("+c.name+" AS "+c.typ+"))")
+		stored = append(stored, "toString("+c.Name+")")
+		recomputed = append(recomputed, "toString(CAST("+c.Name+" AS "+c.Type+"))")
 	}
 	sums := func(exprs []string) string {
 		e := strings.Join(exprs, ", ")

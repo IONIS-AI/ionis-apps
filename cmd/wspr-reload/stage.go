@@ -275,20 +275,14 @@ func summary(tl tally) string {
 // targetColumns is the target's required shape, in order, as the DDL above creates it. merge and
 // check refuse a target that differs: a code column of UInt8, say, would store -1 as 255 and the
 // check, casting to the same type, would not see it.
-var targetColumns = []column{
-	{"id", "UInt64"}, {"timestamp", "DateTime"}, {"reporter", "FixedString(16)"}, {"reporter_grid", "FixedString(8)"},
-	{"snr", "Int8"}, {"frequency", "UInt64"}, {"frequency_precision", "LowCardinality(String)"},
-	{"callsign", "FixedString(16)"}, {"grid", "FixedString(8)"}, {"power", "Int8"}, {"drift", "Int8"},
-	{"distance", "UInt32"}, {"azimuth", "UInt16"}, {"band", "Int32"}, {"mode", "FixedString(8)"},
-	{"version", "String"}, {"code", "Int8"}, {"column_count", "UInt8"}, {"source", "LowCardinality(String)"},
-}
+var targetColumns = wspr.BronzeColumns
 
 // stageColumns is the staging table's required shape, as the DDL above creates it: a narrower
 // id or a different code type would alter rows before the merge, and check, which recomputes
 // from staging, could not see it.
-var stageColumns = []column{
-	{"id", "UInt64"}, {"timestamp", "DateTime"}, {"reporter", "FixedString(16)"}, {"reporter_grid", "FixedString(8)"},
-	{"snr", "Int8"}, {"frequency", "UInt64"}, {"callsign", "FixedString(16)"}, {"grid", "FixedString(8)"},
-	{"power", "Int8"}, {"drift", "Int8"}, {"distance", "UInt32"}, {"azimuth", "UInt16"}, {"band", "Int32"},
-	{"version", "String"}, {"code", "Int8"}, {"rank", "UInt8"}, {"input", "UInt64"},
+var stageColumns = []wspr.Column{
+	{Name: "id", Type: "UInt64"}, {Name: "timestamp", Type: "DateTime"}, {Name: "reporter", Type: "FixedString(16)"}, {Name: "reporter_grid", Type: "FixedString(8)"},
+	{Name: "snr", Type: "Int8"}, {Name: "frequency", Type: "UInt64"}, {Name: "callsign", Type: "FixedString(16)"}, {Name: "grid", Type: "FixedString(8)"},
+	{Name: "power", Type: "Int8"}, {Name: "drift", Type: "Int8"}, {Name: "distance", Type: "UInt32"}, {Name: "azimuth", Type: "UInt16"}, {Name: "band", Type: "Int32"},
+	{Name: "version", Type: "String"}, {Name: "code", Type: "Int8"}, {Name: "rank", Type: "UInt8"}, {Name: "input", Type: "UInt64"},
 }

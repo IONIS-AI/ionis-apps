@@ -177,7 +177,7 @@ func TestExportRowsUndoBronzesWraps(t *testing.T) {
 
 func TestLiveLinesThatAreNotSpotsAreCounted(t *testing.T) {
 	in := strings.Join([]string{
-		`{"id":13845390295,"t":"2026-12-11 00:00:00","rx_sign":"DL2NL\/1","rx_loc":"JO31","snr":1,"frequency":7040090,"tx_sign":"DL2NL","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
+		`{"id":13845390295,"t":"2026-12-11 00:00:00","rx_sign":"K3DEF\/1","rx_loc":"JO31","snr":1,"frequency":7040090,"tx_sign":"K3DEF","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
 		`{"id":`,
 		`{"id":2,"t":"yesterday","frequency":1}`,
 		`{"id":3,"t":"2026-12-11 00:00:00","rx_sign":"A","rx_loc":"JO31","snr":1,"frequency":-7040090,"tx_sign":"B","tx_loc":"JO31","power":23,"drift":0,"distance":0,"azimuth":0,"version":"","code":1}`,
@@ -207,7 +207,7 @@ func TestLiveLinesThatAreNotSpotsAreCounted(t *testing.T) {
 			t.Errorf("%s: %d at %q", reason, tl.Reasons[reason], tl.Example[reason])
 		}
 	}
-	if kept[0].FrequencyHz != 7_040_090 || kept[0].Reporter != "DL2NL/1" {
+	if kept[0].FrequencyHz != 7_040_090 || kept[0].Reporter != "K3DEF/1" {
 		t.Errorf("kept %+v", kept[0])
 	}
 }
@@ -404,11 +404,11 @@ func TestTheRequiredShapeIsTheOneTheDDLCreates(t *testing.T) {
 		ddl := names("db", "x").ddl()[i]
 		at := 0
 		for _, c := range want {
-			j := strings.Index(ddl[at:], c.name+" "+c.typ)
+			j := strings.Index(ddl[at:], c.Name+" "+c.Type)
 			if j < 0 {
-				t.Fatalf("table %d: %s %s is not next in the DDL", i, c.name, c.typ)
+				t.Fatalf("table %d: %s %s is not next in the DDL", i, c.Name, c.Type)
 			}
-			at += j + len(c.name)
+			at += j + len(c.Name)
 		}
 	}
 }
