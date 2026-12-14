@@ -1,6 +1,4 @@
-# Fires daily at 20:30 UTC. The existing WSPR chain already occupies 18:00
-# (wspr-download) and 19:00 (wspr-turbo ingest), so this sits clear of both — the CSV path
-# can be re-enabled beside it without contention for ClickHouse or the network.
+# wspr-download (the monthly archive) runs at 18:00; this sits clear of it.
 [Unit]
 Description=Daily WSPR download from wspr.live to disk
 

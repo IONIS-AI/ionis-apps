@@ -121,8 +121,8 @@ func TestLiveRow(t *testing.T) {
 	if !ok {
 		t.Fatal("time")
 	}
-	r, reason := Convert(Source{ID: "13830575311", Time: ts, Reporter: "MM9SQL", ReporterGrid: "IO87jp",
-		SNR: "-21", Frequency: "1838000", Callsign: "G4FKI", Grid: "IO92sa", Power: "30", Drift: "0",
+	r, reason := Convert(Source{ID: "13830575311", Time: ts, Reporter: "K5JKLM", ReporterGrid: "IO87jp",
+		SNR: "-21", Frequency: "1838000", Callsign: "K4GHI", Grid: "IO92sa", Power: "30", Drift: "0",
 		Distance: "650", Azimuth: "345", Version: "DXFabric 0", Code: "-1"})
 	if reason != "" || r.FrequencyHz != 1_838_000 || r.Code != -1 || r.Version != "DXFabric 0" {
 		t.Errorf("%q %+v", reason, r)
