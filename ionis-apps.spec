@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.18.0
+Version:        4.19.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -373,6 +373,18 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Mon Dec 14 2026 KI7MT <ki7mt@yahoo.com> - 4.19.0-1
+- wspr-live-ingest: writes the reloaded wspr.bronze (19 columns) by wspr-reload's own parser and
+  converter: frequency in Hz, frequency_precision 'Hz', source 'wspr.live daily', signed code,
+  whole version; copies of one id in a file kept by the reload's merge order. Refuses a target
+  not in that shape, so it writes nothing until the swap (requires ionis-core 5.0.0). A file
+  holding a wspr.live server error, a spot of another day or no valid spot is refused and not
+  watermarked; -skip-files REL=BYTES passes over a copy kept for audit; any failed file exits 1.
+- wspr-live-ingest: each file's load-log row records rows read and rejects by reason (an id
+  already held, a second copy of an id), as the other ingesters do; refuses a load log without them.
+- Retired: wspr-turbo (binary, service, timer; disabled on upgrade), wspr-shredder,
+  wspr-parquet-native. wspr-reload and wspr-live-ingest are wspr.bronze's only writers.
+- wspr-reload: -replace lifts ClickHouse's drop size limit only when a plain TRUNCATE hits it.
 * Sun Dec 13 2026 KI7MT <ki7mt@yahoo.com> - 4.18.0-1
 - wspr-live-download: a day the server stopped mid-answer is never saved. wspr.live stops a query
   at 15 s and, having already sent 200, writes its exception into the body; 4.17.0 saved such days
