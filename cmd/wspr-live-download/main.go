@@ -25,6 +25,8 @@
 //     2026-12-13), so each scheduled run also asks for the count of every day in the
 //     -verify-days before the settle window, in one grouped query, and re-fetches only a
 //     day the server now holds more of than its file.
+//   - A re-fetched day replaces the live file only after the copy it held is hard-linked into
+//     history/YYYY/MM/ with a .meta.json (keep.go): a raw file is never overwritten.
 //   - -delay between requests, -max-days to bound any single run.
 //   - Identifying User-Agent, so the operators can see who we are and contact us.
 //   - A day is asked for in -chunk-hours pieces, so no single query runs into the
@@ -54,6 +56,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -328,9 +331,10 @@ func fileRows(ctx context.Context, path string) (int64, error) {
 // disk is not this check's business, and one that cannot be read is reported and skipped,
 // so it never stops the night's download. Each day comes with the rows its file holds,
 // which a re-fetch must not fall below. At most limit days are returned (0 = all), the
-// oldest first, so late spots trickling into many days cannot turn one night into a
-// month's re-fetch, and the days left for later nights are the newest, which stay in
-// the window longest.
+// furthest behind first (server rows minus file rows; ties, the oldest), so a day the
+// source caught up on late (wspr.live missing 3.2M of 12-10's spots when it was fetched)
+// is not queued behind days missing a few late uploads, and late spots trickling into
+// many days cannot turn one night into a month's re-fetch.
 func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, limit int) ([]grownDay, error) {
 	var onDisk []time.Time
 	for d := from; d.Before(to); d = d.AddDate(0, 0, 1) {
@@ -372,13 +376,16 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		case server > have:
 			log.Printf("[%s] the server holds %d rows, the file %d: %d arrived since it was fetched — re-fetching",
 				d.Format(time.DateOnly), server, have, server-have)
-			all = append(all, grownDay{Day: d, Have: have})
+			all = append(all, grownDay{Day: d, Have: have, Server: server})
 		case server < have:
 			log.Printf("[%s] the server holds %d rows, fewer than the file's %d: kept as it is", d.Format(time.DateOnly), server, have)
 		}
 	}
+	sort.SliceStable(all, func(i, j int) bool { // onDisk is oldest first, so ties keep that order
+		return all[i].Server-all[i].Have > all[j].Server-all[j].Have
+	})
 	if limit > 0 && len(all) > limit {
-		log.Printf("%d days have grown; re-fetching the %d oldest tonight, the rest on later nights", len(all), limit)
+		log.Printf("%d days have grown; re-fetching the %d furthest behind tonight, the rest on later nights", len(all), limit)
 		all = all[:limit]
 	}
 	return all, nil
@@ -459,8 +466,9 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 
 // grownDay is a day the server holds more rows of than its file, and the rows the file holds.
 type grownDay struct {
-	Day  time.Time
-	Have int64
+	Day    time.Time
+	Have   int64 // rows in the file on disk
+	Server int64 // rows the server counts for the day
 }
 
 // localError is a failure on this machine (disk, permissions), which no retry of the
@@ -746,7 +754,17 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 			return 0, 0, fmt.Errorf("the answer lacks %d spots the file on disk holds: the file is kept", lost)
 		}
 	}
-	size, err := assemble(dir, base, out, pieces)
+	reason := fmt.Sprintf("settle window: re-fetched while spots still arrive; replaced by a copy of %d rows", rows)
+	if atLeast > 0 {
+		reason = fmt.Sprintf("verify: the server's count for the day grew past this copy's %d rows; replaced by a copy of %d rows", atLeast, rows)
+	}
+	size, err := assemble(dir, base, out, pieces, func() error {
+		kept, err := keepEarlier(ctx, root, d, reason)
+		if err == nil && kept != "" {
+			log.Printf("[%s] earlier copy kept as %s", d.Format(time.DateOnly), kept)
+		}
+		return err
+	})
 	if err != nil {
 		return 0, 0, err
 	}
@@ -794,8 +812,10 @@ func (f *fetcher) onePiece(ctx context.Context, from, to time.Time, dir, base st
 }
 
 // assemble compresses the pieces, in order, into a new staging file and renames it to out.
-// It returns the on-disk size: what `ls` shows, not the bytes that went into the compressor.
-func assemble(dir, base, out string, pieces []string) (int64, error) {
+// keep runs just before the rename, to keep the copy out holds (keepEarlier); if it fails, the
+// new copy is not published and out is left as it was. It returns the on-disk size: what `ls`
+// shows, not the bytes that went into the compressor.
+func assemble(dir, base, out string, pieces []string, keep func() error) (int64, error) {
 	f, err := createStaging(dir, base+".partial-*")
 	if err != nil {
 		return 0, localError{err}
@@ -822,6 +842,10 @@ func assemble(dir, base, out string, pieces []string) (int64, error) {
 		os.Remove(tmp) // never leave a partial where ingest could find it
 		return 0, localError{fmt.Errorf("write %s: copy=%v gzip=%v close=%v", tmp, copyErr, gzErr, closeErr)}
 	}
+	if err := keep(); err != nil {
+		os.Remove(tmp)
+		return 0, localError{err}
+	}
 	// Atomic publish: the file appears complete or not at all.
 	if err := os.Rename(tmp, out); err != nil {
 		os.Remove(tmp)
@@ -847,8 +871,8 @@ func main() {
 		timeout  = flag.Duration("timeout", 300*time.Second, "HTTP timeout per request")
 		dryRun   = flag.Bool("dry-run", false, "Report what would be fetched, request nothing")
 		force    = flag.Bool("force", false, "Re-fetch even days already on disk outside the settle window")
-		verifyMx = flag.Int("verify-max", 7, "Re-fetch at most this many grown days a night, furthest behind first (0 = no limit)")
-		verify   = flag.Int("verify-days", 30, "Each scheduled run, count the server's rows for this many days before the settle window, in one request, and re-fetch any day that has grown since its file was written (0 = off; not done when -start or -end is given)")
+		verifyMx = flag.Int("verify-max", 7, "Re-fetch at most this many grown days a night, furthest behind first (server rows minus file rows; ties, the oldest) (0 = no limit)")
+		verify   = flag.Int("verify-days", 90, "Each scheduled run, count the server's rows for this many days before the settle window, in one request, and re-fetch any day that has grown since its file was written (0 = off; not done when -start or -end is given)")
 	)
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "wspr-live-download v%s — fetch WSPR spots from wspr.live to disk\n\n", Version)

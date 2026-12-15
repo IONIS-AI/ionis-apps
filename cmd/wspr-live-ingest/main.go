@@ -360,6 +360,11 @@ func discoverFiles(root string) ([]string, error) {
 		if err != nil {
 			return nil // a missing subtree is not fatal; report what exists
 		}
+		// history/ holds the earlier copies wspr-live-download keeps when a re-fetch replaces a
+		// day (DD.<time>.jsonl.gz.kept): the live YYYY/MM/DD.jsonl.gz is the copy that is loaded.
+		if d.IsDir() && p == filepath.Join(root, "history") {
+			return filepath.SkipDir
+		}
 		if !d.IsDir() && strings.HasSuffix(p, ".jsonl.gz") {
 			files = append(files, p)
 		}
