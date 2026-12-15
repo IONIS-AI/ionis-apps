@@ -31,11 +31,13 @@ import (
 // days late, measured 2026-12-11).
 
 var monthCounts = map[string]string{
-	"spots": "SELECT toDate(time) AS d, count() FROM wsprdaemon.spots WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') GROUP BY d ORDER BY d FORMAT TSV",
-	"noise": "SELECT toDate(time) AS d, count() FROM wsprdaemon.noise WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') GROUP BY d ORDER BY d FORMAT TSV",
+	"spots": "SELECT toDate(time, 'UTC') AS d, count() FROM wsprdaemon.spots WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') GROUP BY d ORDER BY d FORMAT TSV",
+	"noise": "SELECT toDate(time, 'UTC') AS d, count() FROM wsprdaemon.noise WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') GROUP BY d ORDER BY d FORMAT TSV",
 }
 
 var recordName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet\.fetch\.json$`)
+
+var dayFile = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}\.parquet$`)
 
 // recordedRows reads the rows each fetch record of a table's folder gives, by day. A day counts as
 // fetched only if its Parquet file is there and its footer gives the record's rows: the record is
@@ -43,10 +45,22 @@ var recordName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet\.fetch\.json$
 // to w and left out of the comparison.
 func recordedRows(w io.Writer, dir string) (map[string]int64, error) {
 	ents, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]int64{}, nil // no folder: no fetched days
+	}
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]int64{}
+	// A day's file without its record is not this program's whole day as far as anyone can tell:
+	// reported, not compared.
+	for _, e := range ents {
+		if d := strings.TrimSuffix(e.Name(), ".parquet"); d != e.Name() && dayFile.MatchString(e.Name()) {
+			if _, err := os.Lstat(filepath.Join(dir, e.Name()+".fetch.json")); errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(w, "  %s: a file with no fetch record: not compared\n", filepath.Join(dir, e.Name()))
+			}
+		}
+	}
 	for _, e := range ents {
 		m := recordName.FindStringSubmatch(e.Name())
 		if m == nil || !e.Type().IsRegular() {

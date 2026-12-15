@@ -916,6 +916,9 @@ func main() {
 	var lk *os.File
 	if !*dryRun {
 		for _, t := range want {
+			if *verifyF {
+				break // report only: nothing is made
+			}
 			if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
 				fail("%v", err)
 			}

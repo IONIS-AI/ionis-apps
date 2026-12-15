@@ -652,7 +652,7 @@ func TestARefetchKeepsTheEarlierCopy(t *testing.T) {
 	if got := readDay(t, live); len(got) != 12 {
 		t.Errorf("live file holds %d rows, want the re-fetch's 12", len(got))
 	}
-	kept := filepath.Join(root, "history", "2025", "09", "26.20250927T200300Z.jsonl.gz.kept")
+	kept := filepath.Join(root, "history", "2025", "09", "26.20250927T200300Z."+before[:12]+".jsonl.gz.kept")
 	if got := sha(t, kept); got != before {
 		t.Errorf("kept copy %s differs from the file it replaced", kept)
 	}
@@ -665,7 +665,7 @@ func TestARefetchKeepsTheEarlierCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	fi, _ := os.Stat(kept)
-	if m.File != "history/2025/09/26.20250927T200300Z.jsonl.gz.kept" || m.Was != "2025/09/26.jsonl.gz" || m.Day != "2025-09-26" ||
+	if m.File != "history/2025/09/26.20250927T200300Z."+before[:12]+".jsonl.gz.kept" || m.Was != "2025/09/26.jsonl.gz" || m.Day != "2025-09-26" ||
 		m.SHA256 != before || m.Bytes != fi.Size() || m.Rows == nil || *m.Rows != 3 || m.How != "hard link" || m.Modified != "2025-09-27T20:03:00Z" ||
 		!strings.Contains(m.Reason, "grew past this copy's 3 rows") || !strings.Contains(m.Reason, "12 rows") {
 		t.Errorf("meta %+v", m)
@@ -805,5 +805,48 @@ func TestARefusedLinkFallsBackToACopy(t *testing.T) {
 	b, _ := os.ReadFile(strings.TrimSuffix(k[0], ".kept") + ".meta.json")
 	if !strings.Contains(string(b), `"how": "copy"`) {
 		t.Errorf("meta %s", b)
+	}
+}
+
+// Two copies of a day written in the same second keep apart: the name carries their digest.
+func TestSameSecondCopiesKeepApart(t *testing.T) {
+	root := t.TempDir()
+	live := dayPath(root, day)
+	mod := time.Date(2025, 9, 27, 20, 3, 0, 0, time.UTC)
+	var kept []string
+	for _, n := range []int{3, 4} {
+		os.Remove(live) // a new copy is a new file, as a re-fetch's rename makes it
+		writeDay(t, root, day, n)
+		os.Chtimes(live, mod, mod)
+		k, err := keepEarlier(context.Background(), root, day, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, k)
+	}
+	if kept[0] == kept[1] {
+		t.Fatalf("both copies kept as %s", kept[0])
+	}
+	if got := readDay(t, kept[0]); len(got) != 3 {
+		t.Errorf("the first copy now holds %d rows", len(got))
+	}
+}
+
+// A copy interrupted mid-way never sits at the kept name: only whole copies are published there.
+func TestAFallbackCopyIsPublishedWhole(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EXDEV} }
+	defer func() { linkFile = os.Link }()
+	k, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha(t, k) != sha(t, dayPath(root, day)) {
+		t.Error("the copy differs")
+	}
+	left, _ := filepath.Glob(filepath.Join(filepath.Dir(k), ".kept-*"))
+	if len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
 	}
 }

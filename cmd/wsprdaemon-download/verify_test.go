@@ -72,6 +72,9 @@ func TestVerifyAsksOncePerMonthAndChangesNothing(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query().Get("query")
 		m := re.FindStringSubmatch(q)
+		if !strings.Contains(q, "toDate(time, 'UTC')") {
+			t.Errorf("days grouped outside UTC: %s", q)
+		}
 		mu.Lock()
 		asked = append(asked, m[1]+".."+m[2])
 		mu.Unlock()
@@ -113,6 +116,7 @@ func TestARecordWithoutItsFileIsNotCompared(t *testing.T) {
 	writeRecord(filepath.Join(dir, "2024-05-02.parquet.fetch.json"), FetchRecord{Day: "2024-05-02", Rows: 25})
 	os.WriteFile(filepath.Join(dir, "2024-05-03.parquet"), pq, 0o644)
 	writeRecord(filepath.Join(dir, "2024-05-03.parquet.fetch.json"), FetchRecord{Day: "2024-05-03", Rows: 30})
+	os.WriteFile(filepath.Join(dir, "2024-05-04.parquet"), pq, 0o644) // a file whose record is gone
 	var w bytes.Buffer
 	got, err := recordedRows(&w, dir)
 	if err != nil {
@@ -120,6 +124,9 @@ func TestARecordWithoutItsFileIsNotCompared(t *testing.T) {
 	}
 	if len(got) != 1 || got["2024-05-01"] != 25 {
 		t.Errorf("compared %v, want only 2024-05-01", got)
+	}
+	if !strings.Contains(w.String(), "2024-05-04.parquet: a file with no fetch record") {
+		t.Errorf("a file without its record went unreported:\n%s", w.String())
 	}
 	if !strings.Contains(w.String(), "2024-05-02.parquet: a fetch record with no file") || !strings.Contains(w.String(), "footer gives 25 rows, its record 30") {
 		t.Errorf("report:\n%s", w.String())
