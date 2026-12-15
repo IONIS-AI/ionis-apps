@@ -80,7 +80,7 @@ func main() {
 		}
 		root = filepath.Join(sd, "goes-xrs")
 	}
-	c := &http.Client{Timeout: *timeout}
+	c := common.HTTPSClient(*timeout)
 	fmt.Printf("goes-xrs-download v%s\n  mirror %s\n", Version, root)
 
 	failed := false

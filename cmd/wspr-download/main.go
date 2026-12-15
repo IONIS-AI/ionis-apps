@@ -292,7 +292,7 @@ func main() {
 	}
 
 	// HTTP client
-	client := &http.Client{Timeout: *timeout}
+	client := common.HTTPSClient(*timeout)
 	stats := &downloadStats{}
 	startTime := time.Now()
 

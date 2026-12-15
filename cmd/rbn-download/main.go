@@ -154,7 +154,7 @@ func main() {
 	}()
 
 	// HTTP client
-	client := &http.Client{Timeout: *timeout}
+	client := common.HTTPSClient(*timeout)
 
 	// Banner
 	fmt.Printf("rbn-download v%s\n", Version)
