@@ -188,6 +188,8 @@ install -p -m 0644 systemd/wspr-live-download.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-download.timer   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-ingest.service   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-ingest.timer     %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/wsprdaemon-refresh.service %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/wsprdaemon-refresh.timer   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-ingest.service          %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.timer   %{buildroot}%{_unitdir}/
@@ -258,6 +260,8 @@ fi
 %{_unitdir}/wspr-live-download.timer
 %{_unitdir}/wspr-live-ingest.service
 %{_unitdir}/wspr-live-ingest.timer
+%{_unitdir}/wsprdaemon-refresh.service
+%{_unitdir}/wsprdaemon-refresh.timer
 
 # wspr-turbo wrote wspr.bronze in the old shape (whole MHz) and dropped a month's partition when
 # its archive grew, which would delete the reload's rows. Its files leave with this package; stop
@@ -265,16 +269,35 @@ fi
 %pre wspr
 if [ $1 -gt 1 ]; then
     systemctl --no-reload disable --now wspr-turbo.timer wspr-turbo.service >/dev/null 2>&1 || :
+    # A timer this upgrade adds: noted while its unit file is still absent, preset in %%posttrans.
+    for t in wsprdaemon-refresh.timer; do
+        [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-wspr-new-$t
+    done
 fi
 
 %post wspr
-%systemd_post wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
+%systemd_post wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wsprdaemon-refresh.timer
+
+# In %%posttrans, not %%post: ionis-apps and its subpackages require each other, so rpm may run a
+# subpackage's %%post before the new 90-ionis-apps.preset is on disk, and a preset then reads the
+# old file, which does not name the new timer (4.20.0 left its two new solar timers disabled that
+# way). %%posttrans runs after every package of the transaction is installed.
+%posttrans wspr
+for t in wsprdaemon-refresh.timer; do
+    if [ -e /run/ionis-apps-wspr-new-$t ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        systemctl preset $t >/dev/null 2>&1 || :
+        # preset enables for the next boot; a running host starts it now, if preset enabled it.
+        if systemctl -q is-enabled $t 2>/dev/null; then systemctl start $t >/dev/null 2>&1 || :; fi
+        rm -f /run/ionis-apps-wspr-new-$t
+    fi
+done
 
 %preun wspr
-%systemd_preun wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
+%systemd_preun wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wsprdaemon-refresh.timer
 
 %postun wspr
-%systemd_postun_with_restart wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer
+%systemd_postun_with_restart wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wsprdaemon-refresh.timer
 
 %files solar
 %{_bindir}/solar-kp-download
@@ -319,7 +342,7 @@ fi
 if [ $1 -gt 1 ]; then
     systemctl --no-reload disable --now solar-backfill.timer solar-history-load.timer solar-xray-refresh.timer >/dev/null 2>&1 || :
     # %%systemd_post applies presets on a first install only. A timer this upgrade adds is
-    # noted here, while its unit file is still absent, and preset in %%post; a timer the
+    # noted here, while its unit file is still absent, and preset in %%posttrans; a timer the
     # host already had keeps whatever the operator set.
     for t in solar-hp30-refresh.timer solar-versions.timer; do
         [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-solar-new-$t
@@ -328,9 +351,13 @@ fi
 
 %post solar
 %systemd_post dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer solar-hp30-refresh.timer solar-versions.timer goes-xrs-refresh.timer
+
+# %%posttrans, not %%post: see %%posttrans wspr.
+%posttrans solar
 for t in solar-hp30-refresh.timer solar-versions.timer; do
     if [ -e /run/ionis-apps-solar-new-$t ]; then
-        systemctl --no-reload preset $t >/dev/null 2>&1 || :
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        systemctl preset $t >/dev/null 2>&1 || :
         # preset enables for the next boot; a running host starts it now, if preset enabled it.
         if systemctl -q is-enabled $t 2>/dev/null; then systemctl start $t >/dev/null 2>&1 || :; fi
         rm -f /run/ionis-apps-solar-new-$t

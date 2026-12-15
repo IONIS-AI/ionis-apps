@@ -1,0 +1,12 @@
+# Clear of the solar refreshes (02:xx-03:15) and the WSPR pair (20:00, 20:30).
+[Unit]
+Description=Daily WsprDaemon download and load
+
+[Timer]
+OnCalendar=*-*-* 03:30:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=wsprdaemon-refresh.service
+
+[Install]
+WantedBy=timers.target
