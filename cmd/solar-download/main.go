@@ -100,8 +100,9 @@ var sources = []DataSource{
 const minNOAAKp = 48
 
 // checkBody refuses a body that cannot be what the file holds, before it is kept: any .json must
-// parse, and NOAA's Kp must be a whole window solar-versions can read. Nulls are allowed here;
-// they are NOAA's to send and the versions record them.
+// parse, and NOAA's Kp must be a whole window solar-versions can read. Nulls are allowed: they
+// are NOAA's to send, the versions record them, and solar-live-update refuses a last reading
+// without Kp or a_running itself, as it always has.
 func checkBody(name string, body []byte) error {
 	if strings.HasSuffix(name, ".json") && !json.Valid(body) {
 		return fmt.Errorf("%s: not valid JSON (%d bytes)", name, len(body))
@@ -117,23 +118,14 @@ func checkBody(name string, body []byte) error {
 		if last := rows[len(rows)-1]; last.ParseErr != "" {
 			return fmt.Errorf("%s: the last reading cannot be read: %s", name, last.ParseErr)
 		}
-	}
-	return nil
-}
-
-// checkLive is what the live file must also hold, after the copy is kept: solar-live-update
-// reads NOAA's last reading and needs both Kp and a_running. A copy that fails stays in the
-// history and the live file keeps its last good one.
-func checkLive(name string, body []byte) error {
-	if name != "noaa_kp_index.json" {
-		return nil
-	}
-	rows, err := solarparse.ParseNOAAKp(body)
-	if err != nil {
-		return err
-	}
-	if last := rows[len(rows)-1]; last.Kp == nil || last.ARunning == nil {
-		return fmt.Errorf("%s: kept, but the last reading has no Kp or a_running, so the live file is left as it was", name)
+		// solar-versions refuses a copy with one time twice, and would stop at it.
+		seen := map[time.Time]bool{}
+		for _, r := range rows {
+			if r.ParseErr == "" && seen[r.T] {
+				return fmt.Errorf("%s: %s appears twice", name, r.T.Format(time.RFC3339))
+			}
+			seen[r.T] = true
+		}
 	}
 	return nil
 }
@@ -188,10 +180,6 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
-	}
-	if err := checkLive(filepath.Base(destPath), body); err != nil {
-		os.Remove(tmpPath)
-		return err
 	}
 
 	// Atomic rename

@@ -100,6 +100,26 @@ func coverage(body []byte, received time.Time) error {
 	if received.UTC().Sub(end) > 3*24*time.Hour {
 		return fmt.Errorf("series ends %s, more than 3 days before the fetch: cut short", end.Format("2006-01-02"))
 	}
+	if end.After(received.UTC()) {
+		return fmt.Errorf("series ends %s, after the fetch", end.Format(time.RFC3339))
+	}
+	// Every half-hour once, in order: a day missing in the middle passes every test above.
+	want := start
+	n := 0
+	for _, line := range strings.Split(string(body), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		t, err := halfHour(line)
+		if err != nil {
+			return fmt.Errorf("data line %d: %w", n+1, err)
+		}
+		if !t.Equal(want) {
+			return fmt.Errorf("data line %d is %s, expected %s: a gap or a repeat", n+1, t.Format(time.RFC3339), want.Format(time.RFC3339))
+		}
+		want = want.Add(30 * time.Minute)
+		n++
+	}
 	return nil
 }
 
