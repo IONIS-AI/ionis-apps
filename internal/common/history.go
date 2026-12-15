@@ -20,34 +20,41 @@ import (
 // the fetch holds, so a value's publication time is the LastModified of the first fetch that
 // holds it.
 type FetchRecord struct {
-	File         string `json:"file"`
-	URL          string `json:"url"`
-	FinalURL     string `json:"final_url"`
-	FetchedAt    string `json:"fetched_at"`
-	LastModified string `json:"last_modified"`
-	ETag         string `json:"etag"`
-	Bytes        int    `json:"bytes"`
-	SHA256       string `json:"sha256"`
+	File      string `json:"file"`
+	URL       string `json:"url"`
+	FinalURL  string `json:"final_url"`
+	FetchedAt string `json:"fetched_at"`
+	// FetchedAtKind says what FetchedAt measures. "receipt": the body had been read, rounded up
+	// to the millisecond (KI7MT/ki7mt-ai-lab-devel#78, B6). Empty, in copies kept before that:
+	// the request's start, in whole seconds. solar-versions dates a version by it, so a value is
+	// never taken to have been available before its response arrived.
+	FetchedAtKind string `json:"fetched_at_kind,omitempty"`
+	LastModified  string `json:"last_modified"`
+	ETag          string `json:"etag"`
+	Bytes         int    `json:"bytes"`
+	SHA256        string `json:"sha256"`
 }
 
 // KeepFetch keeps one fetch for good: <root>/history/YYYY/MM/DD/HHMMSS-<name>.gz and its
-// .meta.json beside it, by fetch time (UTC). A published series is replaced in place by its
+// .meta.json beside it, by fetch time (UTC). received is when the body had been read: callers
+// take it after the read, never before the request, and it is rounded UP to the millisecond. A published series is replaced in place by its
 // publisher, so the copy at the top of <root> (which the ingesters read) only ever holds the
 // latest; these hold every one, and nothing here is ever overwritten. A fetch identical to the
 // last one kept is not kept again (it returns ""): the first fetch holding a value is the one that
 // dates it, and the frequent downloads would otherwise store the same bytes every few minutes.
-func KeepFetch(root, name, src string, resp *http.Response, body []byte, fetched time.Time) (string, error) {
+func KeepFetch(root, name, src string, resp *http.Response, body []byte, received time.Time) (string, error) {
 	sum := sha256.Sum256(body)
 	if last, ok := lastKept(filepath.Join(root, "history"), name); ok && last.SHA256 == hex.EncodeToString(sum[:]) {
 		return "", nil
 	}
-	t := fetched.UTC()
+	t := ReceiptTime(received)
 	dir := filepath.Join(root, "history", t.Format("2006"), t.Format("01"), t.Format("02"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	base := filepath.Join(dir, t.Format("150405")+"-"+name)
-	rec := FetchRecord{File: name, URL: safeURL(src), FetchedAt: t.Format(time.RFC3339), Bytes: len(body), SHA256: hex.EncodeToString(sum[:])}
+	rec := FetchRecord{File: name, URL: safeURL(src), FetchedAt: t.Format(ReceiptLayout), FetchedAtKind: "receipt",
+		Bytes: len(body), SHA256: hex.EncodeToString(sum[:])}
 	if resp != nil {
 		rec.FinalURL = safeURL(resp.Request.URL.String())
 		rec.LastModified = resp.Header.Get("Last-Modified")
@@ -73,10 +80,28 @@ func KeepFetch(root, name, src string, resp *http.Response, body []byte, fetched
 	return base + ".gz", nil
 }
 
+// ReceiptLayout is FetchedAt's form for a receipt: milliseconds, UTC.
+const ReceiptLayout = "2006-01-02T15:04:05.000Z07:00"
+
+// ReceiptTime is t in UTC rounded UP to the millisecond, so a receipt is never stored as earlier
+// than it happened.
+func ReceiptTime(t time.Time) time.Time {
+	t = t.UTC()
+	if r := t.Truncate(time.Millisecond); r.Before(t) {
+		return r.Add(time.Millisecond)
+	}
+	return t
+}
+
 // safeURL is a URL as kept on disk: without user:password, and with every query value replaced,
 // since a configured or redirected URL could carry a token in either. The query's names are kept,
 // so the record still says which form of the request was made.
 func safeURL(s string) string {
+	return SafeURL(s)
+}
+
+// SafeURL is safeURL for diagnostics: what a log line may say about a URL.
+func SafeURL(s string) string {
 	u, err := url.Parse(s)
 	if err != nil {
 		return ""

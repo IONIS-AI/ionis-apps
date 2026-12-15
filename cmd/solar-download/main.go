@@ -9,6 +9,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
@@ -16,7 +17,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 )
 
 // Version can be overridden at build time via -ldflags
@@ -90,10 +94,45 @@ var sources = []DataSource{
 	},
 }
 
+// minNOAAKp is the fewest readings a NOAA Kp response may hold to be kept: the 7-day window is
+// 56 to 64 three-hour readings. A shorter one is a partial response, and kept it would read as
+// the rest of the window withdrawn.
+const minNOAAKp = 48
+
+// checkBody refuses a body that cannot be what the file holds, before it is kept: any .json must
+// parse, and NOAA's Kp must be a whole window solar-versions can read. Nulls are allowed: they
+// are NOAA's to send, the versions record them, and solar-live-update refuses a last reading
+// without Kp or a_running itself, as it always has.
+func checkBody(name string, body []byte) error {
+	if strings.HasSuffix(name, ".json") && !json.Valid(body) {
+		return fmt.Errorf("%s: not valid JSON (%d bytes)", name, len(body))
+	}
+	if name == "noaa_kp_index.json" {
+		rows, err := solarparse.ParseNOAAKp(body)
+		if err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+		if len(rows) < minNOAAKp {
+			return fmt.Errorf("%s: %d readings, fewer than %d: a partial window", name, len(rows), minNOAAKp)
+		}
+		if last := rows[len(rows)-1]; last.ParseErr != "" {
+			return fmt.Errorf("%s: the last reading cannot be read: %s", name, last.ParseErr)
+		}
+		// solar-versions refuses a copy with one time twice, and would stop at it.
+		seen := map[time.Time]bool{}
+		for _, r := range rows {
+			if r.ParseErr == "" && seen[r.T] {
+				return fmt.Errorf("%s: %s appears twice", name, r.T.Format(time.RFC3339))
+			}
+			seen[r.T] = true
+		}
+	}
+	return nil
+}
+
 func downloadFile(url, destPath string, timeout time.Duration) error {
 	client := common.HTTPSClient(timeout)
 
-	fetched := time.Now()
 	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("HTTP GET failed: %w", err)
@@ -118,6 +157,7 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 
 	n, err := io.Copy(f, resp.Body)
 	f.Close()
+	received := time.Now() // the receipt: after the body, never before the request
 
 	if err != nil {
 		os.Remove(tmpPath)
@@ -131,7 +171,13 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("re-read for history: %w", err)
 	}
-	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched); err != nil {
+	// A 200 that is not the data (an error page, a changed shape) is not kept: in the history
+	// it would be a copy every later reader has to step around. It still replaces the live file,
+	// as it always has, so solar-live-update refuses it instead of republishing the last good
+	// values under a new time (it ignores this program's exit status).
+	if err := checkBody(filepath.Base(destPath), body); err != nil {
+		fmt.Printf("  NOTE not kept in history: %v\n", err)
+	} else if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}

@@ -23,13 +23,13 @@ func TestEveryLineKept(t *testing.T) {
 		t.Fatalf("%d rows, want 3", len(rows))
 	}
 	r := rows[0]
-	if r.lineNo != 3 || *r.kp != 3.333 || *r.ap != 18 || *r.definitive != 1 || r.daysMid != 0.0625 || r.hourMid != 1.5 {
+	if r.LineNo != 3 || *r.Value != 3.333 || *r.Ap != 18 || *r.Definitive != 1 || r.DaysMid != 0.0625 || r.HourMid != 1.5 {
 		t.Errorf("first line parsed wrong: %+v", r)
 	}
-	if rows[1].kp != nil || rows[1].ap != nil || rows[1].parseErr != "" {
-		t.Errorf("-1 line: kp %v ap %v err %q, want NULL/NULL/none -- kept, not skipped", rows[1].kp, rows[1].ap, rows[1].parseErr)
+	if rows[1].Value != nil || rows[1].Ap != nil || rows[1].ParseErr != "" {
+		t.Errorf("-1 line: kp %v ap %v err %q, want NULL/NULL/none -- kept, not skipped", rows[1].Value, rows[1].Ap, rows[1].ParseErr)
 	}
-	if rows[2].parseErr == "" || !strings.Contains(rows[2].raw, "garbage") {
+	if rows[2].ParseErr == "" || !strings.Contains(rows[2].Raw, "garbage") {
 		t.Errorf("unreadable line not kept with an error: %+v", rows[2])
 	}
 }
