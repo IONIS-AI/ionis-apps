@@ -1,9 +1,11 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,30 +25,41 @@ import (
 // also kept for good under <dest's dir>/history (KeepFetch), with the server's Last-Modified:
 // the copy at <dest> is replaced each time, as the publisher replaces the series.
 func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Duration, ua string) (int, error) {
+	return FetchArchiveChecked(url, destPath, marker, minBytes, timeout, ua, nil)
+}
+
+// FetchArchiveChecked is FetchArchive with check run on the body after the generic tests and
+// before anything is kept or replaced: for what only the caller knows, such as the dates a whole
+// series must cover.
+func FetchArchiveChecked(url, destPath, marker string, minBytes int, timeout time.Duration, ua string, check func(body []byte, received time.Time) error) (int, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("User-Agent", ua)
 
-	fetched := time.Now()
 	resp, err := HTTPSClient(timeout).Do(req)
 	if err != nil {
+		var ue *neturl.Error
+		if errors.As(err, &ue) {
+			ue.URL = SafeURL(ue.URL)
+		}
 		return 0, fmt.Errorf("fetch: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if final := resp.Request.URL.String(); final != url {
-		fmt.Printf("  NOTE redirected to %s\n", final)
+		fmt.Printf("  NOTE redirected to %s\n", SafeURL(final))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, resp.Request.URL)
+		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, SafeURL(resp.Request.URL.String()))
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return 0, fmt.Errorf("read: %w", err)
 	}
+	received := time.Now() // the receipt: after the body, never before the request
 	if len(body) < minBytes {
 		return 0, fmt.Errorf("got %d bytes, expected at least %d — an error page or truncated transfer, not the archive",
 			len(body), minBytes)
@@ -59,11 +72,17 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 		return 0, fmt.Errorf("header does not contain %q — the format may have changed; refusing to overwrite the good copy", marker)
 	}
 
+	if check != nil {
+		if err := check(body, received); err != nil {
+			return 0, fmt.Errorf("%w; refusing to overwrite the good copy", err)
+		}
+	}
+
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {
 		return 0, err
 	}
 	// Kept for good first, so a fetch is never in the live copy without being kept.
-	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched)
+	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received)
 	if err != nil {
 		return 0, fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}

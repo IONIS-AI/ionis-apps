@@ -25,17 +25,17 @@ func TestEveryLineIsARow(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("%d rows, want 5 (4 observations + 1 unreadable line kept)", len(rows))
 	}
-	if rows[0].julian == rows[1].julian || rows[0].t != rows[1].t {
-		t.Errorf("pair not kept apart: julian %v/%v time %v/%v", rows[0].julian, rows[1].julian, rows[0].t, rows[1].t)
+	if rows[0].Julian == rows[1].Julian || rows[0].T != rows[1].T {
+		t.Errorf("pair not kept apart: julian %v/%v time %v/%v", rows[0].Julian, rows[1].Julian, rows[0].T, rows[1].T)
 	}
-	if rows[1].obs != 69.3 || rows[1].julian != 2458174.2515 {
-		t.Errorf("second of pair = obs %v julian %v, want 69.3 2458174.2515", rows[1].obs, rows[1].julian)
+	if rows[1].Obs != 69.3 || rows[1].Julian != 2458174.2515 {
+		t.Errorf("second of pair = obs %v julian %v, want 69.3 2458174.2515", rows[1].Obs, rows[1].Julian)
 	}
-	if rows[2].lineNo != 5 || rows[3].lineNo != 6 {
-		t.Errorf("line numbers %d,%d, want 5,6 (headers count)", rows[2].lineNo, rows[3].lineNo)
+	if rows[2].LineNo != 5 || rows[3].LineNo != 6 {
+		t.Errorf("line numbers %d,%d, want 5,6 (headers count)", rows[2].LineNo, rows[3].LineNo)
 	}
-	if rows[4].parseErr == "" || !strings.Contains(rows[4].raw, "garbage") {
-		t.Errorf("unreadable line: parseErr %q raw %q, want it kept with an error", rows[4].parseErr, rows[4].raw)
+	if rows[4].ParseErr == "" || !strings.Contains(rows[4].Raw, "garbage") {
+		t.Errorf("unreadable line: parseErr %q raw %q, want it kept with an error", rows[4].ParseErr, rows[4].Raw)
 	}
 }
 

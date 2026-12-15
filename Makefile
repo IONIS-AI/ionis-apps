@@ -55,6 +55,7 @@ SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-arch
                 solar-kp-download solar-kp-ingest \
                 solar-sfi-download solar-sfi-ingest \
                 solar-ssn-download solar-ssn-ingest \
+                solar-hp30-download solar-hp30-ingest solar-versions \
                 goes-xrs-download goes-xrs-ingest
 CONTEST_CMDS := contest-download rbn-download rbn-ingest contest-ingest
 PSKR_CMDS    := pskr-capture pskr-capture-ingest

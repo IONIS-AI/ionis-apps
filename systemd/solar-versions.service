@@ -1,0 +1,17 @@
+[Unit]
+# Every kept copy of each solar feed not yet in solar.ingest_log, oldest first, into the
+# *_versions tables: each value with when we first received it (KI7MT/ki7mt-ai-lab-devel#78, B6).
+# Reads only the local raw copies and ClickHouse; it fetches nothing.
+Description=Solar index versions from the kept raw copies (as-of history)
+Documentation=https://github.com/IONIS-AI/ionis-apps
+
+[Service]
+Type=oneshot
+User=ionis-ingest
+Group=ionis-data
+# Site paths. The binaries ship none; see /etc/ionis-apps/paths.conf.
+EnvironmentFile=-/etc/ionis-apps/paths.conf
+ExecStart=/usr/bin/solar-versions --host ${IONIS_CH_HOST}
+# A copy is logged only after its versions are counted back, so a retry picks up where it stopped.
+Restart=on-failure
+RestartSec=15min
