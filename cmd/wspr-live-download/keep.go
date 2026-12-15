@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // historyDir is where a day's earlier copy goes when a re-fetch replaces it:
@@ -76,20 +78,19 @@ func keepEarlier(ctx context.Context, root string, d time.Time, reason string) (
 		return "", err
 	}
 	how := "hard link"
-	if err := linkFile(live, kept); err != nil {
-		switch ki, serr := os.Lstat(kept); {
-		case errors.Is(err, os.ErrExist) && serr == nil && os.SameFile(fi, ki):
-			// this run's own link, from a run stopped before publishing
-		case errors.Is(err, os.ErrExist):
-			how = "copy" // one an earlier, stopped run made; its bytes are checked below
-		default:
-			// A link can be refused where a rename is not: protected hard links (a file of another
-			// account), or history on another filesystem. The bytes are copied instead.
-			if cerr := copyExclusive(live, kept); cerr != nil {
-				return "", fmt.Errorf("keeping the earlier copy as %s: link: %v; copy: %w", kept, err, cerr)
-			}
+	if ki, err := os.Lstat(kept); err == nil {
+		// Kept already, by a run stopped before publishing: a link to this file, or a copy, whose
+		// bytes are checked below.
+		if !os.SameFile(fi, ki) {
 			how = "copy"
 		}
+	} else if err := linkFile(live, kept); err != nil {
+		// A link can be refused where a rename is not: protected hard links (a file of another
+		// account), history on another filesystem, or one without hard links. The bytes are copied.
+		if cerr := copyExclusive(live, kept); cerr != nil {
+			return "", fmt.Errorf("keeping the earlier copy as %s: link: %v; copy: %w", kept, err, cerr)
+		}
+		how = "copy"
 	}
 	if ksum, _, kerr := hashFile(kept); kerr != nil || ksum != sum {
 		return "", fmt.Errorf("the kept copy %s does not hold the live file's bytes (%v)", kept, kerr)
@@ -152,7 +153,8 @@ func hashFile(p string) (string, int64, error) {
 }
 
 // copyExclusive copies src to dst, which must not exist, through a temporary file in dst's folder
-// published by a link: dst appears whole or not at all, and an existing dst is never replaced.
+// published by a rename that never replaces (renameat2 RENAME_NOREPLACE, no hard link needed): dst
+// appears whole or not at all, and an existing dst is never replaced.
 func copyExclusive(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -176,7 +178,7 @@ func copyExclusive(src, dst string) error {
 		cerr = os.Chmod(tmp, 0o644)
 	}
 	if cerr == nil {
-		cerr = os.Link(tmp, dst) // within one folder and one account: never refused as the original was
+		cerr = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
 	}
 	return cerr
 }

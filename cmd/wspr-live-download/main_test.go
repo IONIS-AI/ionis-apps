@@ -850,3 +850,20 @@ func TestAFallbackCopyIsPublishedWhole(t *testing.T) {
 		t.Errorf("temporary files left: %v", left)
 	}
 }
+
+// A run stopped after copying (no link possible) but before publishing finds its copy next time and
+// reuses it, whatever the link says now.
+func TestARetryReusesAnEarlierCopy(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EXDEV} }
+	defer func() { linkFile = os.Link }()
+	k1, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil || k2 != k1 {
+		t.Fatalf("retry: %q, %v", k2, err)
+	}
+}
