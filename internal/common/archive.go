@@ -29,7 +29,6 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	}
 	req.Header.Set("User-Agent", ua)
 
-	fetched := time.Now()
 	resp, err := HTTPSClient(timeout).Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("fetch: %w", err)
@@ -47,6 +46,7 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	if err != nil {
 		return 0, fmt.Errorf("read: %w", err)
 	}
+	received := time.Now() // the receipt: after the body, never before the request
 	if len(body) < minBytes {
 		return 0, fmt.Errorf("got %d bytes, expected at least %d — an error page or truncated transfer, not the archive",
 			len(body), minBytes)
@@ -63,7 +63,7 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 		return 0, err
 	}
 	// Kept for good first, so a fetch is never in the live copy without being kept.
-	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched)
+	kept, err := KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received)
 	if err != nil {
 		return 0, fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}

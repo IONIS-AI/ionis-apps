@@ -174,6 +174,10 @@ install -p -m 0644 systemd/solar-sfi-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/solar-sfi-refresh.timer   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/solar-ssn-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/solar-ssn-refresh.timer   %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/solar-hp30-refresh.service %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/solar-hp30-refresh.timer   %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/solar-versions.service %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/solar-versions.timer   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/goes-xrs-refresh.service   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/goes-xrs-refresh.timer     %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-download.service       %{buildroot}%{_unitdir}/
@@ -277,6 +281,9 @@ fi
 %{_bindir}/solar-sfi-ingest
 %{_bindir}/solar-ssn-download
 %{_bindir}/solar-ssn-ingest
+%{_bindir}/solar-hp30-download
+%{_bindir}/solar-hp30-ingest
+%{_bindir}/solar-versions
 %{_bindir}/goes-xrs-download
 %{_bindir}/goes-xrs-ingest
 %{_unitdir}/solar-kp-refresh.service
@@ -285,6 +292,10 @@ fi
 %{_unitdir}/solar-sfi-refresh.timer
 %{_unitdir}/solar-ssn-refresh.service
 %{_unitdir}/solar-ssn-refresh.timer
+%{_unitdir}/solar-hp30-refresh.service
+%{_unitdir}/solar-hp30-refresh.timer
+%{_unitdir}/solar-versions.service
+%{_unitdir}/solar-versions.timer
 %{_unitdir}/goes-xrs-refresh.service
 %{_unitdir}/goes-xrs-refresh.timer
 %{_bindir}/solar-download
@@ -308,13 +319,13 @@ if [ $1 -gt 1 ]; then
 fi
 
 %post solar
-%systemd_post dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer goes-xrs-refresh.timer
+%systemd_post dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer solar-hp30-refresh.timer solar-versions.timer goes-xrs-refresh.timer
 
 %preun solar
-%systemd_preun dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer goes-xrs-refresh.timer
+%systemd_preun dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer solar-hp30-refresh.timer solar-versions.timer goes-xrs-refresh.timer
 
 %postun solar
-%systemd_postun_with_restart dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer goes-xrs-refresh.timer
+%systemd_postun_with_restart dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer solar-hp30-refresh.timer solar-versions.timer goes-xrs-refresh.timer
 
 %files contest
 %{_bindir}/contest-download

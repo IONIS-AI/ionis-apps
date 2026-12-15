@@ -22,103 +22,30 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 	"github.com/IONIS-AI/ionis-apps/internal/stagedload"
 )
 
 var Version = "dev"
 
-type row struct {
-	lineNo      uint32
-	raw         string
-	day         time.Time
-	decimalYear float64
-	ssn         *int16
-	stddev      *float32
-	nobs        *uint16
-	definitive  *uint8
-	parseErr    string
-}
+// The parser is shared with solar-versions (internal/solarparse), so bronze and the versions
+// tables read every line the same way.
+type row = solarparse.SSNRow
 
-func parseFile(r io.Reader) ([]row, error) {
-	var rows []row
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	var n uint32
-	for sc.Scan() {
-		n++
-		raw := sc.Text()
-		if strings.TrimSpace(raw) == "" {
-			continue
-		}
-		rows = append(rows, parseLine(n, raw))
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan: %w", err)
-	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("no data lines -- refusing to replace the table with nothing")
-	}
-	return rows, nil
-}
-
-func parseLine(n uint32, raw string) row {
-	r := row{lineNo: n, raw: raw}
-	fs := strings.Split(strings.TrimSpace(raw), ";")
-	if len(fs) != 8 {
-		r.parseErr = fmt.Sprintf("%d fields, want 8", len(fs))
-		return r
-	}
-	for i := range fs {
-		fs[i] = strings.TrimSpace(fs[i])
-	}
-	y, e1 := strconv.Atoi(fs[0])
-	mo, e2 := strconv.Atoi(fs[1])
-	d, e3 := strconv.Atoi(fs[2])
-	dec, e4 := strconv.ParseFloat(fs[3], 64)
-	v, e5 := strconv.Atoi(fs[4])
-	er, e6 := strconv.ParseFloat(fs[5], 32)
-	no, e7 := strconv.Atoi(fs[6])
-	df, e8 := strconv.Atoi(fs[7])
-	for _, e := range []error{e1, e2, e3, e4, e5, e6, e7, e8} {
-		if e != nil {
-			r.parseErr = "number: " + e.Error()
-			return r
-		}
-	}
-	r.day = time.Date(y, time.Month(mo), d, 0, 0, 0, 0, time.UTC)
-	r.decimalYear = dec
-	if v >= 0 {
-		s := int16(v)
-		r.ssn = &s
-	}
-	if er >= 0 {
-		s := float32(er)
-		r.stddev = &s
-	}
-	if no >= 0 {
-		s := uint16(no)
-		r.nobs = &s
-	}
-	if df >= 0 {
-		s := uint8(df)
-		r.definitive = &s
-	}
-	return r
-}
+var (
+	parseFile = solarparse.ParseSSNFile
+	parseLine = solarparse.ParseSSNLine
+)
 
 func opt[T any](p *T) proto.Nullable[T] {
 	if p == nil {
@@ -138,20 +65,20 @@ func insert(ctx context.Context, conn *ch.Client, table, source string, rows []r
 	var cR, cE proto.ColStr
 	cS := new(proto.ColStr).LowCardinality()
 	for _, r := range rows {
-		if r.parseErr != "" {
+		if r.ParseErr != "" {
 			cD.Append(proto.Null[time.Time]())
 			cY.Append(proto.Null[float64]())
 		} else {
-			cD.Append(proto.NewNullable(r.day))
-			cY.Append(proto.NewNullable(r.decimalYear))
+			cD.Append(proto.NewNullable(r.Day))
+			cY.Append(proto.NewNullable(r.DecimalYear))
 		}
-		cN.Append(opt(r.ssn))
-		cSD.Append(opt(r.stddev))
-		cO.Append(opt(r.nobs))
-		cF.Append(opt(r.definitive))
-		cL.Append(r.lineNo)
-		cR.Append(r.raw)
-		cE.Append(r.parseErr)
+		cN.Append(opt(r.SSN))
+		cSD.Append(opt(r.Stddev))
+		cO.Append(opt(r.Nobs))
+		cF.Append(opt(r.Definitive))
+		cL.Append(r.LineNo)
+		cR.Append(r.Raw)
+		cE.Append(r.ParseErr)
 		cS.Append(source)
 	}
 	return conn.Do(ctx, ch.Query{
@@ -200,9 +127,9 @@ func main() {
 	}
 	unread, noObs := 0, 0
 	for _, r := range rows {
-		if r.parseErr != "" {
+		if r.ParseErr != "" {
 			unread++
-		} else if r.ssn == nil {
+		} else if r.SSN == nil {
 			noObs++
 		}
 	}

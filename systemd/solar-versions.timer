@@ -1,0 +1,11 @@
+[Unit]
+Description=Solar index versions from the kept raw copies (as-of history)
+
+[Timer]
+# Hourly: the refresh units keep a copy daily and solar-live-update every 15 minutes, and a
+# copy's first_seen is its receipt, not this run, so an hour's lag dates nothing late.
+OnCalendar=*:50
+Persistent=true
+
+[Install]
+WantedBy=timers.target

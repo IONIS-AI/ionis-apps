@@ -36,7 +36,7 @@ func TestKeepFetch(t *testing.T) {
 	var rec FetchRecord
 	mb, _ := os.ReadFile(filepath.Join(root, "history/2026/12/11/054007-kp.txt.meta.json"))
 	if err := json.Unmarshal(mb, &rec); err != nil || string(b) != "v1" || rec.LastModified != lm ||
-		rec.FetchedAt != "2026-12-11T05:40:07Z" || rec.FinalURL != "https://example.org/final.txt" || rec.Bytes != 2 {
+		rec.FetchedAt != "2026-12-11T05:40:07.000Z" || rec.FetchedAtKind != "receipt" || rec.FinalURL != "https://example.org/final.txt" || rec.Bytes != 2 {
 		t.Fatalf("body %q record %+v err %v", b, rec, err)
 	}
 
@@ -89,5 +89,23 @@ func TestKeepFetchSafeAndWhole(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "060001-b.txt.gz")); !os.IsNotExist(err) {
 		t.Errorf("body left without its record: %v", err)
+	}
+}
+
+// A receipt is rounded up, never down: a value must not look available before it arrived.
+func TestReceiptTime(t *testing.T) {
+	base := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	for _, c := range []struct {
+		in, want time.Time
+	}{
+		{base, base},
+		{base.Add(123 * time.Millisecond), base.Add(123 * time.Millisecond)},
+		{base.Add(123*time.Millisecond + time.Nanosecond), base.Add(124 * time.Millisecond)},
+		{base.Add(999*time.Millisecond + 999*time.Microsecond), base.Add(time.Second)},
+		{base.In(time.FixedZone("x", 3600)).Add(time.Microsecond), base.Add(time.Millisecond)},
+	} {
+		if got := ReceiptTime(c.in); !got.Equal(c.want) || got.Location() != time.UTC {
+			t.Errorf("ReceiptTime(%v) = %v, want %v UTC", c.in, got, c.want)
+		}
 	}
 }
