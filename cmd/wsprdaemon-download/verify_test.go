@@ -117,6 +117,8 @@ func TestARecordWithoutItsFileIsNotCompared(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "2024-05-03.parquet"), pq, 0o644)
 	writeRecord(filepath.Join(dir, "2024-05-03.parquet.fetch.json"), FetchRecord{Day: "2024-05-03", Rows: 30})
 	os.WriteFile(filepath.Join(dir, "2024-05-04.parquet"), pq, 0o644) // a file whose record is gone
+	os.WriteFile(filepath.Join(dir, "2024-02-30.parquet"), pq, 0o644) // no such day
+	writeRecord(filepath.Join(dir, "2024-02-30.parquet.fetch.json"), FetchRecord{Day: "2024-02-30", Rows: 25})
 	var w bytes.Buffer
 	got, err := recordedRows(&w, dir)
 	if err != nil {
@@ -124,6 +126,9 @@ func TestARecordWithoutItsFileIsNotCompared(t *testing.T) {
 	}
 	if len(got) != 1 || got["2024-05-01"] != 25 {
 		t.Errorf("compared %v, want only 2024-05-01", got)
+	}
+	if !strings.Contains(w.String(), "2024-02-30.parquet.fetch.json: not a calendar day") {
+		t.Errorf("an impossible day went unreported:\n%s", w.String())
 	}
 	if !strings.Contains(w.String(), "2024-05-04.parquet: a file with no fetch record") {
 		t.Errorf("a file without its record went unreported:\n%s", w.String())

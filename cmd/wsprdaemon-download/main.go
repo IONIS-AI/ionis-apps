@@ -893,9 +893,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "wsprdaemon-download: "+format+"\n", a...)
 		os.Exit(1)
 	}
+	// A download beside another source would load spots twice; -verify only reads the full days.
 	if n, err := otherSource(dest, want); err != nil {
 		fail("%v", err)
-	} else if n != "" {
+	} else if n != "" && !*verifyF {
 		fail("%s/%s is also loaded as WsprDaemon data; full days beside it would load its spots twice. "+
 			"Move it out of %s first (and reload the table from the full days)", dest, n, dest)
 	}

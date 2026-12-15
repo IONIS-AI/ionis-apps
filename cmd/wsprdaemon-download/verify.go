@@ -74,6 +74,10 @@ func recordedRows(w io.Writer, dir string) (map[string]int64, error) {
 		if err := json.Unmarshal(b, &rec); err != nil {
 			return nil, fmt.Errorf("%s: %w", e.Name(), err)
 		}
+		if _, err := time.Parse("2006-01-02", m[1]); err != nil {
+			fmt.Fprintf(w, "  %s: not a calendar day: not compared\n", filepath.Join(dir, e.Name()))
+			continue
+		}
 		if rec.Day != m[1] || rec.Rows < 0 {
 			return nil, fmt.Errorf("%s: a record for %s with %d rows", e.Name(), rec.Day, rec.Rows)
 		}
