@@ -91,9 +91,7 @@ var sources = []DataSource{
 }
 
 func downloadFile(url, destPath string, timeout time.Duration) error {
-	client := &http.Client{
-		Timeout: timeout,
-	}
+	client := common.HTTPSClient(timeout)
 
 	fetched := time.Now()
 	resp, err := client.Get(url)

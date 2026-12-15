@@ -61,7 +61,7 @@ func main() {
 	// Redirects are followed by default; log the final URL so a move is visible in
 	// the journal rather than only in a diff months later.
 	fetched := time.Now()
-	resp, err := (&http.Client{Timeout: *timeout}).Do(req)
+	resp, err := common.HTTPSClient(*timeout).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fetch: %v\n", err)
 		os.Exit(1)
