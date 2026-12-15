@@ -60,7 +60,6 @@ func main() {
 	req.Header.Set("User-Agent", userAgent)
 	// Redirects are followed by default; log the final URL so a move is visible in
 	// the journal rather than only in a diff months later.
-	fetched := time.Now()
 	resp, err := common.HTTPSClient(*timeout).Do(req)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fetch: %v\n", err)
@@ -80,6 +79,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "read: %v\n", err)
 		os.Exit(1)
 	}
+	received := time.Now() // the receipt: after the body, never before the request
 
 	// CONTENT ASSERTIONS. A 200 that returns an HTML error page is the failure mode
 	// that cost us five months elsewhere, so size and shape are both checked before
@@ -103,7 +103,7 @@ func main() {
 	out := filepath.Join(dir, "gfz_kp_ap_since_1932.txt")
 	// Kept for good by fetch time, with the server's Last-Modified (the publication time): kept
 	// first, so a fetch is never in the live copy without being kept; that copy is replaced each run.
-	kept, err := common.KeepFetch(dir, filepath.Base(out), *url, resp, body, fetched)
+	kept, err := common.KeepFetch(dir, filepath.Base(out), *url, resp, body, received)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "keeping the fetch: %v\n", err)
 		os.Exit(1)

@@ -29,23 +29,26 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 )
 
 var Version = "dev"
+
+// The parser is shared with solar-versions (internal/solarparse), so bronze and the versions
+// tables read every line the same way.
+type row = solarparse.SFIRow
+
+var parseFile = solarparse.ParseSFIFile
 
 func main() {
 	var (
@@ -85,7 +88,7 @@ func main() {
 	}
 	failed := 0
 	for _, r := range rows {
-		if r.parseErr != "" {
+		if r.ParseErr != "" {
 			failed++
 		}
 	}
@@ -140,66 +143,8 @@ func main() {
 }
 
 // row is one data line of the file, as read.
-type row struct {
-	lineNo         uint32
-	raw            string
-	t              time.Time
-	julian, car    float64
-	obs, adj, ursi float32
-	parseErr       string
-}
 
 // parseFile reads every data line; the two header lines are the only lines skipped.
-func parseFile(r io.Reader) ([]row, error) {
-	var rows []row
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
-	var n uint32
-	for sc.Scan() {
-		n++
-		raw := sc.Text()
-		line := strings.TrimSpace(raw)
-		if line == "" || strings.HasPrefix(line, "fluxdate") || strings.HasPrefix(line, "---") {
-			continue
-		}
-		rows = append(rows, parseLine(n, raw))
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan: %w", err)
-	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("no data lines -- refusing to replace the table with nothing")
-	}
-	return rows, nil
-}
-
-func parseLine(n uint32, raw string) row {
-	r := row{lineNo: n, raw: raw}
-	fs := strings.Fields(raw)
-	if len(fs) < 7 {
-		r.parseErr = fmt.Sprintf("%d fields, want 7", len(fs))
-		return r
-	}
-	t, err := time.Parse("20060102150405", fs[0]+fmt.Sprintf("%06s", fs[1]))
-	if err != nil {
-		r.parseErr = "date/time: " + err.Error()
-		return r
-	}
-	jul, e0 := strconv.ParseFloat(fs[2], 64)
-	car, e1 := strconv.ParseFloat(fs[3], 64)
-	obs, e2 := strconv.ParseFloat(fs[4], 32)
-	adj, e3 := strconv.ParseFloat(fs[5], 32)
-	ursi, e4 := strconv.ParseFloat(fs[6], 32)
-	for _, e := range []error{e0, e1, e2, e3, e4} {
-		if e != nil {
-			r.parseErr = "number: " + e.Error()
-			return r
-		}
-	}
-	r.t, r.julian, r.car = t, jul, car
-	r.obs, r.adj, r.ursi = float32(obs), float32(adj), float32(ursi)
-	return r
-}
 
 func insert(ctx context.Context, conn *ch.Client, table, sourceFile string, rows []row) error {
 	cT := proto.NewColNullable[time.Time](new(proto.ColDateTime))
@@ -212,7 +157,7 @@ func insert(ctx context.Context, conn *ch.Client, table, sourceFile string, rows
 	var cR, cE proto.ColStr
 	cS := new(proto.ColStr).LowCardinality()
 	for _, r := range rows {
-		if r.parseErr != "" {
+		if r.ParseErr != "" {
 			cT.Append(proto.Null[time.Time]())
 			cJ.Append(proto.Null[float64]())
 			cC.Append(proto.Null[float64]())
@@ -220,16 +165,16 @@ func insert(ctx context.Context, conn *ch.Client, table, sourceFile string, rows
 			cA.Append(proto.Null[float32]())
 			cU.Append(proto.Null[float32]())
 		} else {
-			cT.Append(proto.NewNullable(r.t))
-			cJ.Append(proto.NewNullable(r.julian))
-			cC.Append(proto.NewNullable(r.car))
-			cO.Append(proto.NewNullable(r.obs))
-			cA.Append(proto.NewNullable(r.adj))
-			cU.Append(proto.NewNullable(r.ursi))
+			cT.Append(proto.NewNullable(r.T))
+			cJ.Append(proto.NewNullable(r.Julian))
+			cC.Append(proto.NewNullable(r.Car))
+			cO.Append(proto.NewNullable(r.Obs))
+			cA.Append(proto.NewNullable(r.Adj))
+			cU.Append(proto.NewNullable(r.Ursi))
 		}
-		cL.Append(r.lineNo)
-		cR.Append(r.raw)
-		cE.Append(r.parseErr)
+		cL.Append(r.LineNo)
+		cR.Append(r.Raw)
+		cE.Append(r.ParseErr)
 		cS.Append(sourceFile)
 	}
 	return conn.Do(ctx, ch.Query{

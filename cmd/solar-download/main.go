@@ -93,7 +93,6 @@ var sources = []DataSource{
 func downloadFile(url, destPath string, timeout time.Duration) error {
 	client := common.HTTPSClient(timeout)
 
-	fetched := time.Now()
 	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("HTTP GET failed: %w", err)
@@ -118,6 +117,7 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 
 	n, err := io.Copy(f, resp.Body)
 	f.Close()
+	received := time.Now() // the receipt: after the body, never before the request
 
 	if err != nil {
 		os.Remove(tmpPath)
@@ -131,7 +131,7 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("re-read for history: %w", err)
 	}
-	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, fetched); err != nil {
+	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}
