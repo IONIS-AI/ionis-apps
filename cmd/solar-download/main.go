@@ -94,8 +94,14 @@ var sources = []DataSource{
 	},
 }
 
-// checkBody refuses a body that cannot be what the file holds: any .json must parse, and NOAA's
-// Kp must be the array solar-versions reads.
+// minNOAAKp is the fewest readings a NOAA Kp response may hold to be kept: the 7-day window is
+// 56 to 64 three-hour readings. A shorter one is a partial response, and kept it would read as
+// the rest of the window withdrawn.
+const minNOAAKp = 48
+
+// checkBody refuses a body that cannot be what the file holds, before it is kept: any .json must
+// parse, and NOAA's Kp must be a whole window solar-versions can read. Nulls are allowed here;
+// they are NOAA's to send and the versions record them.
 func checkBody(name string, body []byte) error {
 	if strings.HasSuffix(name, ".json") && !json.Valid(body) {
 		return fmt.Errorf("%s: not valid JSON (%d bytes)", name, len(body))
@@ -105,15 +111,29 @@ func checkBody(name string, body []byte) error {
 		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
 		}
-		// One bad element is kept and recorded (solar-versions reads around it); a last one
-		// that cannot be read is not, because solar-live-update reads the last.
-		last := rows[len(rows)-1]
-		if last.ParseErr != "" {
+		if len(rows) < minNOAAKp {
+			return fmt.Errorf("%s: %d readings, fewer than %d: a partial window", name, len(rows), minNOAAKp)
+		}
+		if last := rows[len(rows)-1]; last.ParseErr != "" {
 			return fmt.Errorf("%s: the last reading cannot be read: %s", name, last.ParseErr)
 		}
-		if last.Kp == nil || last.ARunning == nil {
-			return fmt.Errorf("%s: the last reading has no Kp or a_running", name)
-		}
+	}
+	return nil
+}
+
+// checkLive is what the live file must also hold, after the copy is kept: solar-live-update
+// reads NOAA's last reading and needs both Kp and a_running. A copy that fails stays in the
+// history and the live file keeps its last good one.
+func checkLive(name string, body []byte) error {
+	if name != "noaa_kp_index.json" {
+		return nil
+	}
+	rows, err := solarparse.ParseNOAAKp(body)
+	if err != nil {
+		return err
+	}
+	if last := rows[len(rows)-1]; last.Kp == nil || last.ARunning == nil {
+		return fmt.Errorf("%s: kept, but the last reading has no Kp or a_running, so the live file is left as it was", name)
 	}
 	return nil
 }
@@ -168,6 +188,10 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
+	}
+	if err := checkLive(filepath.Base(destPath), body); err != nil {
+		os.Remove(tmpPath)
+		return err
 	}
 
 	// Atomic rename

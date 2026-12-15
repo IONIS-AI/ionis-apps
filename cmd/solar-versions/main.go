@@ -436,15 +436,18 @@ func main() {
 		fmt.Println("  DRY RUN - nothing written")
 	}
 	// One writer at a time: two runs would read the same progress and append the same versions.
-	lock, err := common.OpenLock(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"))
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "lock: %v\n", err)
-		os.Exit(1)
-	}
-	defer lock.Close()
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		fmt.Fprintf(os.Stderr, "another solar-versions is writing to %s (lock %s): %v\n", logDB, lock.Name(), err)
-		os.Exit(1)
+	// A dry run writes nothing, so it takes no lock (and works on a read-only archive).
+	if !*dry {
+		lock, err := common.OpenLock(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "lock: %v\n", err)
+			os.Exit(1)
+		}
+		defer lock.Close()
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			fmt.Fprintf(os.Stderr, "another solar-versions is writing to %s (lock %s): %v\n", logDB, lock.Name(), err)
+			os.Exit(1)
+		}
 	}
 	ctx := context.Background()
 	conn, err := ch.Dial(ctx, ch.Options{Address: chHost, Compression: ch.CompressionLZ4})
