@@ -169,7 +169,7 @@ func parseTimestamp(s string) (time.Time, error) {
 
 // fetchJSON downloads a URL and returns the body bytes.
 func fetchJSON(url string, timeout time.Duration) ([]byte, error) {
-	client := &http.Client{Timeout: timeout}
+	client := common.HTTPSClient(timeout)
 	resp, err := client.Get(url)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP GET %s: %w", url, err)
