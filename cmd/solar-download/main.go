@@ -101,8 +101,14 @@ func checkBody(name string, body []byte) error {
 		return fmt.Errorf("%s: not valid JSON (%d bytes)", name, len(body))
 	}
 	if name == "noaa_kp_index.json" {
-		if _, err := solarparse.ParseNOAAKp(body); err != nil {
+		rows, err := solarparse.ParseNOAAKp(body)
+		if err != nil {
 			return fmt.Errorf("%s: %w", name, err)
+		}
+		// One bad element is kept and recorded (solar-versions reads around it); a last one
+		// that cannot be read is not, because solar-live-update reads the last.
+		if last := rows[len(rows)-1]; last.ParseErr != "" {
+			return fmt.Errorf("%s: the last reading cannot be read: %s", name, last.ParseErr)
 		}
 	}
 	return nil

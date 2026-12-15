@@ -23,6 +23,13 @@ import (
 // also kept for good under <dest's dir>/history (KeepFetch), with the server's Last-Modified:
 // the copy at <dest> is replaced each time, as the publisher replaces the series.
 func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Duration, ua string) (int, error) {
+	return FetchArchiveChecked(url, destPath, marker, minBytes, timeout, ua, nil)
+}
+
+// FetchArchiveChecked is FetchArchive with check run on the body after the generic tests and
+// before anything is kept or replaced: for what only the caller knows, such as the dates a whole
+// series must cover.
+func FetchArchiveChecked(url, destPath, marker string, minBytes int, timeout time.Duration, ua string, check func(body []byte, received time.Time) error) (int, error) {
 	req, err := http.NewRequest("GET", url, nil)
 	if err != nil {
 		return 0, err
@@ -57,6 +64,12 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	}
 	if marker != "" && !strings.Contains(head, marker) {
 		return 0, fmt.Errorf("header does not contain %q — the format may have changed; refusing to overwrite the good copy", marker)
+	}
+
+	if check != nil {
+		if err := check(body, received); err != nil {
+			return 0, fmt.Errorf("%w; refusing to overwrite the good copy", err)
+		}
 	}
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o755); err != nil {

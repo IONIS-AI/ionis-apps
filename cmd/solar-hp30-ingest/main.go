@@ -137,7 +137,7 @@ func main() {
 		return
 	}
 	ctx := context.Background()
-	conn, err := ch.Dial(ctx, ch.Options{Address: chHost})
+	conn, err := ch.Dial(ctx, ch.Options{Address: chHost, Compression: ch.CompressionLZ4})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dial %s: %v\n", chHost, err)
 		os.Exit(1)

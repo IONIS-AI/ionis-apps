@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
@@ -30,6 +31,44 @@ const (
 	// ~44 MB. Under 16 MB is an error page, a redirect page or a truncated transfer.
 	minBytes = 16 << 20
 )
+
+// coverage refuses a series that does not run from 1985-01-01 to within three days of the fetch:
+// a 200 that stops early passes every size and header test, and loaded it would replace bronze
+// with less and withdraw the rest from the versions.
+func coverage(body []byte, received time.Time) error {
+	var first, last string
+	for _, line := range strings.Split(string(body), "\n") {
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if first == "" {
+			first = line
+		}
+		last = line
+	}
+	day := func(line string) (time.Time, error) {
+		f := strings.Fields(line)
+		if len(f) < 3 {
+			return time.Time{}, fmt.Errorf("not a data line: %q", line)
+		}
+		return time.Parse("2006 01 02", fmt.Sprintf("%s %02s %02s", f[0], f[1], f[2]))
+	}
+	start, err := day(first)
+	if err != nil {
+		return fmt.Errorf("first line: %w", err)
+	}
+	end, err := day(last)
+	if err != nil {
+		return fmt.Errorf("last line (a truncated transfer?): %w", err)
+	}
+	if !start.Equal(time.Date(1985, 1, 1, 0, 0, 0, 0, time.UTC)) {
+		return fmt.Errorf("series starts %s, not 1985-01-01", start.Format("2006-01-02"))
+	}
+	if received.UTC().Sub(end) > 3*24*time.Hour {
+		return fmt.Errorf("series ends %s, more than 3 days before the fetch: cut short", end.Format("2006-01-02"))
+	}
+	return nil
+}
 
 func main() {
 	var (
@@ -53,7 +92,7 @@ func main() {
 		return
 	}
 	fmt.Printf("  GET %s\n", *url)
-	n, err := common.FetchArchive(*url, out, "Hp30", minBytes, *timeout, userAgent)
+	n, err := common.FetchArchiveChecked(*url, out, "Hp30", minBytes, *timeout, userAgent, coverage)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
