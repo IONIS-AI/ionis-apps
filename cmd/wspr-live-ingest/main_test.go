@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -110,5 +112,33 @@ func TestTheLoadRecordAddsUp(t *testing.T) {
 	l := loadRecord("2026/12/05.jsonl.gz", 99, p, 1, 2, 1, 7)
 	if !l.Balanced() || l.RowsRead != 5 || l.RowsLoaded != 1 || l.Rejects[reasonHeld] != 1 || l.Rejects[reasonCopy] != 1 || l.Rejects["frequency negative"] != 1 || l.Rejects["json invalid"] != 1 {
 		t.Errorf("%+v", l)
+	}
+}
+
+// The earlier copies wspr-live-download keeps in history/ are never loaded: the folder is
+// skipped, and a kept copy's .kept suffix keeps it off *.jsonl.gz even where history/ is not.
+func TestKeptCopiesAreNotLoaded(t *testing.T) {
+	root := t.TempDir()
+	for _, p := range []string{
+		"2026/12/10.jsonl.gz",
+		"history/2026/12/10.20261212T200300Z.jsonl.gz.kept",
+		"history/2026/12/10.20261212T200300Z.jsonl.gz.meta.json",
+		"history/2026/12/11.jsonl.gz", // even a name the loader would read
+		"2026/12/09.20261211T200300Z.jsonl.gz.kept",
+	} {
+		full := filepath.Join(root, p)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := discoverFiles(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(root, "2026/12/10.jsonl.gz"); len(got) != 1 || got[0] != want {
+		t.Errorf("found %v, want only %s", got, want)
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"compress/gzip"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -475,12 +477,13 @@ func TestDayCountsThatAreNotDayCountsAreRefused(t *testing.T) {
 	}
 }
 
-// Late spots trickle into many days at once; one night re-fetches only the oldest, up to
-// the limit, so the load stays bounded and no day ages out of the window unseen.
-func TestGrownDaysAreCappedOldestFirst(t *testing.T) {
+// Late spots trickle into many days at once; one night re-fetches only the days furthest
+// behind, up to the limit, so a day the source caught up on late goes first and the load stays
+// bounded. Equal gaps go oldest first.
+func TestGrownDaysAreCappedFurthestBehindFirst(t *testing.T) {
 	root := t.TempDir()
 	var answer strings.Builder
-	for i, gap := range []int{1, 5, 2, 9} {
+	for i, gap := range []int{1, 5, 2, 9, 5} {
 		d := day.AddDate(0, 0, i)
 		writeDay(t, root, d, 3)
 		fmt.Fprintf(&answer, "%s\t%d\n", d.Format(time.DateOnly), 3+gap)
@@ -488,12 +491,18 @@ func TestGrownDaysAreCappedOldestFirst(t *testing.T) {
 	s := &fakeServer{days: answer.String()}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 4), 2)
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 5), 3)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || !got[0].Day.Equal(day) || !got[1].Day.Equal(day.AddDate(0, 0, 1)) {
-		t.Errorf("grown %v, want the two oldest", got)
+	want := []time.Time{day.AddDate(0, 0, 3), day.AddDate(0, 0, 1), day.AddDate(0, 0, 4)} // 9, then the two 5s, older first
+	if len(got) != len(want) {
+		t.Fatalf("grown %v, want %v", got, want)
+	}
+	for i := range want {
+		if !got[i].Day.Equal(want[i]) || got[i].Have != 3 {
+			t.Errorf("grown[%d] = %s (have %d), want %s", i, got[i].Day.Format(time.DateOnly), got[i].Have, want[i].Format(time.DateOnly))
+		}
 	}
 }
 
@@ -611,5 +620,250 @@ func TestABadIDFailsTheDayNotTheRun(t *testing.T) {
 	var le localError
 	if err == nil || errors.As(err, &le) {
 		t.Errorf("err %v: want a day failure, not a machine failure", err)
+	}
+}
+
+// sha returns the SHA-256 of a file's bytes, as hex.
+func sha(t *testing.T, p string) string {
+	t.Helper()
+	sum, _, err := hashFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sum
+}
+
+// A re-fetch replaces the live file, and the copy it held stays in history/, byte for byte,
+// with a record of what it was and why it was replaced.
+func TestARefetchKeepsTheEarlierCopy(t *testing.T) {
+	root := t.TempDir()
+	live := dayPath(root, day)
+	writeDay(t, root, day, 3)
+	mod := time.Date(2025, 9, 27, 20, 3, 0, 0, time.UTC)
+	if err := os.Chtimes(live, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+	before := sha(t, live)
+	ts := httptest.NewServer(&fakeServer{}) // 3 rows a piece, 12 a day
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3); err != nil {
+		t.Fatal(err)
+	}
+	if got := readDay(t, live); len(got) != 12 {
+		t.Errorf("live file holds %d rows, want the re-fetch's 12", len(got))
+	}
+	kept := filepath.Join(root, "history", "2025", "09", "26.20250927T200300Z."+before[:12]+".jsonl.gz.kept")
+	if got := sha(t, kept); got != before {
+		t.Errorf("kept copy %s differs from the file it replaced", kept)
+	}
+	b, err := os.ReadFile(strings.TrimSuffix(kept, ".kept") + ".meta.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m keptMeta
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	fi, _ := os.Stat(kept)
+	if m.File != "history/2025/09/26.20250927T200300Z."+before[:12]+".jsonl.gz.kept" || m.Was != "2025/09/26.jsonl.gz" || m.Day != "2025-09-26" ||
+		m.SHA256 != before || m.Bytes != fi.Size() || m.Rows == nil || *m.Rows != 3 || m.How != "hard link" || m.Modified != "2025-09-27T20:03:00Z" ||
+		!strings.Contains(m.Reason, "grew past this copy's 3 rows") || !strings.Contains(m.Reason, "12 rows") {
+		t.Errorf("meta %+v", m)
+	}
+}
+
+// The settle window's nightly re-fetch replaces a file too, so it keeps the earlier copy the
+// same way; a day fetched for the first time has nothing to keep.
+func TestSettleRefetchKeepsAndANewDayKeepsNothing(t *testing.T) {
+	root := t.TempDir()
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	f := newFetcher(ts.URL, 6)
+	if _, _, err := f.fetchDay(context.Background(), root, day, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "history")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a first fetch made history/: %v", err)
+	}
+	old := time.Now().Add(-time.Hour)
+	os.Chtimes(dayPath(root, day), old, old)
+	if _, _, err := f.fetchDay(context.Background(), root, day, 0); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.kept"))
+	j, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.meta.json"))
+	if len(m) != 1 || len(j) != 1 {
+		t.Fatalf("kept %v, meta %v: want one of each", m, j)
+	}
+	b, _ := os.ReadFile(j[0])
+	if !strings.Contains(string(b), "settle window") {
+		t.Errorf("reason: %s", b)
+	}
+}
+
+// If the earlier copy cannot be kept, the new one is not published: the live file stays as it
+// was, nothing is left staged, and the error stops the run (a failure on this machine).
+func TestNoKeepNoReplace(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the permission this plants")
+	}
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	before := sha(t, dayPath(root, day))
+	hist := filepath.Join(root, "history")
+	if err := os.Mkdir(hist, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(hist, 0o755)
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3)
+	var le localError
+	if err == nil || !errors.As(err, &le) {
+		t.Fatalf("got %v, want a local error that stops the run", err)
+	}
+	if got := sha(t, dayPath(root, day)); got != before {
+		t.Error("the live file changed although its copy was not kept")
+	}
+	for _, p := range leftovers(t, filepath.Dir(dayPath(root, day))) {
+		t.Errorf("left behind: %s", p)
+	}
+}
+
+// A run stopped after keeping but before publishing finds its own link next time: accepted,
+// and the record is written again. A different file under that name is refused.
+func TestKeepingTwiceIsAcceptedOnlyForTheSameFile(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	k1, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil || k2 != k1 {
+		t.Fatalf("second keep: %q, %v", k2, err)
+	}
+	fi, _ := os.Stat(dayPath(root, day))
+	if err := os.Remove(k1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(k1, []byte("another file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(dayPath(root, day), fi.ModTime(), fi.ModTime())
+	if _, err := keepEarlier(context.Background(), root, day, "test"); err == nil {
+		t.Error("a different file under the kept name was accepted")
+	}
+}
+
+// A copy that will not decompress is kept as it is, and the re-fetch still repairs the day: the
+// record says the rows could not be counted.
+func TestADamagedCopyIsKeptAndReplaced(t *testing.T) {
+	root := t.TempDir()
+	live := dayPath(root, day)
+	os.MkdirAll(filepath.Dir(live), 0o755)
+	if err := os.WriteFile(live, []byte("not gzip at all"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := sha(t, live)
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0); err != nil {
+		t.Fatalf("a damaged day was not repaired: %v", err)
+	}
+	if got := readDay(t, live); len(got) != 12 {
+		t.Errorf("live file holds %d rows, want 12", len(got))
+	}
+	j, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.meta.json"))
+	if len(j) != 1 {
+		t.Fatalf("meta %v", j)
+	}
+	b, _ := os.ReadFile(j[0])
+	var m keptMeta
+	json.Unmarshal(b, &m)
+	if m.Rows != nil || m.RowsErr == "" || m.SHA256 != before {
+		t.Errorf("meta %s", b)
+	}
+}
+
+// Where a hard link is refused (protected hard links, another filesystem), the bytes are copied.
+func TestARefusedLinkFallsBackToACopy(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	before := sha(t, dayPath(root, day))
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EPERM} }
+	defer func() { linkFile = os.Link }()
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.kept"))
+	if len(k) != 1 || sha(t, k[0]) != before {
+		t.Fatalf("kept %v: want one copy with the old bytes", k)
+	}
+	b, _ := os.ReadFile(strings.TrimSuffix(k[0], ".kept") + ".meta.json")
+	if !strings.Contains(string(b), `"how": "copy"`) {
+		t.Errorf("meta %s", b)
+	}
+}
+
+// Two copies of a day written in the same second keep apart: the name carries their digest.
+func TestSameSecondCopiesKeepApart(t *testing.T) {
+	root := t.TempDir()
+	live := dayPath(root, day)
+	mod := time.Date(2025, 9, 27, 20, 3, 0, 0, time.UTC)
+	var kept []string
+	for _, n := range []int{3, 4} {
+		os.Remove(live) // a new copy is a new file, as a re-fetch's rename makes it
+		writeDay(t, root, day, n)
+		os.Chtimes(live, mod, mod)
+		k, err := keepEarlier(context.Background(), root, day, "test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, k)
+	}
+	if kept[0] == kept[1] {
+		t.Fatalf("both copies kept as %s", kept[0])
+	}
+	if got := readDay(t, kept[0]); len(got) != 3 {
+		t.Errorf("the first copy now holds %d rows", len(got))
+	}
+}
+
+// A copy interrupted mid-way never sits at the kept name: only whole copies are published there.
+func TestAFallbackCopyIsPublishedWhole(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EXDEV} }
+	defer func() { linkFile = os.Link }()
+	k, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sha(t, k) != sha(t, dayPath(root, day)) {
+		t.Error("the copy differs")
+	}
+	left, _ := filepath.Glob(filepath.Join(filepath.Dir(k), ".kept-*"))
+	if len(left) != 0 {
+		t.Errorf("temporary files left: %v", left)
+	}
+}
+
+// A run stopped after copying (no link possible) but before publishing finds its copy next time and
+// reuses it, whatever the link says now.
+func TestARetryReusesAnEarlierCopy(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EXDEV} }
+	defer func() { linkFile = os.Link }()
+	k1, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	k2, err := keepEarlier(context.Background(), root, day, "test")
+	if err != nil || k2 != k1 {
+		t.Fatalf("retry: %q, %v", k2, err)
 	}
 }

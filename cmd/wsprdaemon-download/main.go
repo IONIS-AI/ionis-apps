@@ -8,6 +8,12 @@
 // records which server answered, when, the query, the byte count, the SHA-256 and the row count
 // from the file's footer. The Parquet file is kept exactly as served.
 //
+// THE SERVER'S COUNT. Before each download the same server is asked for the day's count() (one more
+// paced request). A file with fewer rows than that is not the whole day and is not kept; one with
+// more holds spots that reached WsprDaemon between the two requests, and is kept. The record holds
+// both (server_rows, counted_at). -verify compares the days already fetched with the servers' day
+// counts, one request per table per month, and only reports (verify.go).
+//
 // WHERE. WsprDaemon serves all its spot and noise data from three redundant ClickHouse servers,
 // wd10, wd20 and wd30.wsprdaemon.org (Rob Robinett, AI6VN, 2026-12-11), anonymously over HTTPS.
 // Requests rotate across them; a server that fails rests and the next request goes to another.
@@ -20,7 +26,8 @@
 //     data, and WsprDaemon's nginx allows 40 a minute per address (as recorded in this repository's
 //     wsprdaemon-backfill.sh, 2026-12-09, commit d3cbd28); this is a fifth and a tenth of those.
 //     -pace can be raised, never lowered below 15 s.
-//   - One request at a time, never parallel. One day of one table per request.
+//   - One request at a time, never parallel. One day of one table per download, after one count
+//     request for it; both are paced.
 //   - A 429 or 503 with Retry-After rests that server for as long as asked, clamped to [60 s, 1 h].
 //     Any other failure rests it for 15 minutes. A day no server can deliver stops the run.
 //   - A day is fetched once, when it is -settle-days old (default 8), and never again. Spots reach
@@ -104,6 +111,11 @@ type FetchRecord struct {
 	Bytes      int64  `json:"bytes"`
 	SHA256     string `json:"sha256"`
 	Rows       int64  `json:"rows"`
+	// ServerRows is the count() the same server gave for the day just before the download; Rows
+	// is never below it. Rows above it are spots that reached WsprDaemon in between. Absent in
+	// records written before 4.21.0, which made no count request.
+	ServerRows *int64 `json:"server_rows,omitempty"`
+	CountedAt  string `json:"counted_at,omitempty"`
 	Downloader string `json:"downloader"`
 }
 
@@ -264,7 +276,24 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 				return FetchRecord{}, err
 			}
 		}
-		rec, rest, err := f.once(ctx, s, table, day, q, final)
+		// Count first, on the server that will answer: the file must hold at least that many.
+		var counted int64
+		var countedAt time.Time
+		var rest time.Duration
+		counted, countedAt, rest, err = f.countDay(ctx, s, table, d)
+		var rec FetchRecord
+		if err == nil {
+			f.lastStart = f.now()
+			if perr := f.persist(); perr != nil {
+				return FetchRecord{}, perr
+			}
+			if wait := f.lastStart.Add(f.pace).Sub(f.now()); wait > 0 {
+				if err := f.sleep(ctx, wait); err != nil {
+					return FetchRecord{}, err
+				}
+			}
+			rec, rest, err = f.once(ctx, s, table, day, q, final, counted, countedAt)
+		}
 		// And from when the answer ended: the most cautious reading of "15 s between requests",
 		// so a slow connect or a long download never brings the next request closer.
 		f.lastStart = f.now()
@@ -294,14 +323,16 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 	}
 }
 
-// once makes one request. On failure it returns how long the server should rest.
-func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.Values, final string) (FetchRecord, time.Duration, error) {
+// get sends one request to s and returns the answer once its status is 200 and ClickHouse reports
+// no exception in its headers. On failure it returns how long the server should rest. The caller
+// closes the body.
+func (f *fetcher) get(ctx context.Context, s *server, q url.Values) (*http.Response, time.Time, time.Duration, error) {
 	u := s.base + "/?" + q.Encode()
 	rctx, cancel := context.WithTimeout(ctx, reqTimeout)
-	defer cancel()
 	req, err := http.NewRequestWithContext(rctx, http.MethodGet, u, nil)
 	if err != nil {
-		return FetchRecord{}, failRest, err
+		cancel()
+		return nil, time.Time{}, failRest, err
 	}
 	req.Header.Set("User-Agent", userAgent())
 	// The pace runs from the request itself, and is on disk before it is sent, so a run killed
@@ -311,18 +342,22 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	saving := f.now()
 	f.lastStart = saving.Add(stateSlack + connectBound)
 	if err := f.persist(); err != nil {
-		return FetchRecord{}, 0, err
+		cancel()
+		return nil, time.Time{}, 0, err
 	}
 	if f.now().Sub(saving) > stateSlack {
-		return FetchRecord{}, 0, localError{fmt.Errorf("saving the request state took over %v: not sending", stateSlack)}
+		cancel()
+		return nil, time.Time{}, 0, localError{fmt.Errorf("saving the request state took over %v: not sending", stateSlack)}
 	}
 	fetched := f.now().UTC()
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return FetchRecord{}, failRest, err
+		cancel()
+		return nil, time.Time{}, failRest, err
 	}
-	defer resp.Body.Close()
+	resp.Body = cancelOnClose{resp.Body, cancel}
 	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
 		rest := failRest
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable {
 			if d, ok := retryAfter(resp.Header, f.now()); ok {
@@ -333,17 +368,82 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		// is read still honours the wait.
 		s.restUntil = f.now().Add(rest)
 		if perr := f.persist(); perr != nil {
-			return FetchRecord{}, 0, perr
+			return nil, time.Time{}, 0, perr
 		}
 		// A few bytes of the answer for the message, and never a long wait for them.
 		stop := time.AfterFunc(10*time.Second, func() { resp.Body.Close() })
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 300))
 		stop.Stop()
-		return FetchRecord{}, rest, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return nil, time.Time{}, rest, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	if code := resp.Header.Get("X-ClickHouse-Exception-Code"); code != "" {
-		return FetchRecord{}, failRest, fmt.Errorf("ClickHouse exception %s", code)
+		resp.Body.Close()
+		return nil, time.Time{}, failRest, fmt.Errorf("ClickHouse exception %s", code)
 	}
+	return resp, fetched, 0, nil
+}
+
+// cancelOnClose ends a request's context when its body is closed.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
+}
+
+// countQueries ask a server how many rows it holds for a UTC day, with the bounds as in queries.
+var countQueries = map[string]string{
+	"spots": "SELECT count() FROM wsprdaemon.spots WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') FORMAT TSV",
+	"noise": "SELECT count() FROM wsprdaemon.noise WHERE time >= toDateTime('%s', 'UTC') AND time < toDateTime('%s', 'UTC') FORMAT TSV",
+}
+
+// countDay asks s for the day's row count: one small request, paced like the others by the caller.
+// The answer must be a single number and nothing else.
+func (f *fetcher) countDay(ctx context.Context, s *server, table string, d time.Time) (int64, time.Time, time.Duration, error) {
+	const layout = "2006-01-02 15:04:05"
+	d = d.UTC().Truncate(24 * time.Hour)
+	q := url.Values{"query": {fmt.Sprintf(countQueries[table], d.Format(layout), d.AddDate(0, 0, 1).Format(layout))}}
+	resp, at, rest, err := f.get(ctx, s, q)
+	if err != nil {
+		return 0, time.Time{}, rest, fmt.Errorf("counting the day: %w", err)
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 65))
+	if err != nil {
+		return 0, time.Time{}, failRest, fmt.Errorf("counting the day: reading the answer: %w", err)
+	}
+	v := strings.TrimSuffix(string(b), "\n")
+	if len(b) > 64 || !allDigits(v) {
+		return 0, time.Time{}, failRest, fmt.Errorf("counting the day: the answer %q is not a row count", truncate(string(b), 40))
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, time.Time{}, failRest, fmt.Errorf("counting the day: %w", err)
+	}
+	return n, at, 0, nil
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n] + "..."
+	}
+	return s
+}
+
+// once makes one request. On failure it returns how long the server should rest. atLeast is the
+// day's row count the same server gave just before (countDay): an answer with fewer rows is not
+// the whole day and is not kept; one with more (spots that arrived in between) is kept, and both
+// numbers are recorded.
+func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.Values, final string, atLeast int64, countedAt time.Time) (FetchRecord, time.Duration, error) {
+	resp, fetched, rest, err := f.get(ctx, s, q)
+	if err != nil {
+		return FetchRecord{}, rest, err
+	}
+	defer resp.Body.Close()
 
 	part := filepath.Join(filepath.Dir(final), "."+table+"-"+day+".part")
 	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
@@ -421,11 +521,18 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 			return FetchRecord{}, failRest, fmt.Errorf("it holds rows timed on %s, not only %s", d, day)
 		}
 	}
+	if meta.Rows < atLeast {
+		return FetchRecord{}, failRest, fmt.Errorf("it holds %d rows; the server counted %d for the day just before: not the whole day", meta.Rows, atLeast)
+	}
 	rec := FetchRecord{
 		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base),
 		Query:     q.Get("query"),
 		FetchedAt: fetched.Format(time.RFC3339), ServerName: resp.Header.Get("X-ClickHouse-Server-Display-Name"),
 		Bytes: n, SHA256: hex.EncodeToString(h.Sum(nil)), Rows: meta.Rows, Downloader: userAgent(),
+		ServerRows: &atLeast, CountedAt: countedAt.UTC().Format(time.RFC3339),
+	}
+	if meta.Rows > atLeast {
+		fmt.Printf("  %s %s: %d rows, %d more than the server counted just before (arrived in between): kept\n", table, day, meta.Rows, meta.Rows-atLeast)
 	}
 	// The record first, then the file: the file's appearing is what makes the day done, and a
 	// record left alone by a crash between the two is replaced by the next run's. A file that
@@ -714,6 +821,7 @@ func main() {
 		pace     = flag.Duration("pace", minPace, "Least time between two requests, across all servers (at least 15s)")
 		maxDays  = flag.Int("max-days", 0, "Fetch at most this many days in this run (0: no limit)")
 		dryRun   = flag.Bool("dry-run", false, "List what would be fetched; send nothing")
+		verifyF  = flag.Bool("verify", false, "Compare the fetched days with the servers' day counts, one request per table per month; report only, fetch nothing")
 		version  = flag.Bool("version", false, "Print the version")
 	)
 	flag.Parse()
@@ -785,9 +893,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "wsprdaemon-download: "+format+"\n", a...)
 		os.Exit(1)
 	}
+	// A download beside another source would load spots twice; -verify only reads the full days.
 	if n, err := otherSource(dest, want); err != nil {
 		fail("%v", err)
-	} else if n != "" {
+	} else if n != "" && !*verifyF {
 		fail("%s/%s is also loaded as WsprDaemon data; full days beside it would load its spots twice. "+
 			"Move it out of %s first (and reload the table from the full days)", dest, n, dest)
 	}
@@ -808,6 +917,9 @@ func main() {
 	var lk *os.File
 	if !*dryRun {
 		for _, t := range want {
+			if *verifyF {
+				break // report only: nothing is made
+			}
 			if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
 				fail("%v", err)
 			}
@@ -828,6 +940,24 @@ func main() {
 				}
 			}
 		}
+	}
+
+	if *verifyF {
+		if *dryRun || *fromFlag != "" || *toFlag != "" || *maxDays != 0 {
+			usage("-verify compares every fetched day; it takes no -dry-run, -from, -to or -max-days")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+		defer stop()
+		f, err := newLiveFetcher(*pace)
+		if err != nil {
+			fail("%v", err)
+		}
+		fmt.Printf("wsprdaemon-download %s: -verify %s (report only)\n", Version, strings.Join(want, ","))
+		if err := f.verify(ctx, os.Stdout, dest, want); err != nil {
+			lk.Close()
+			fail("verify: %v", err)
+		}
+		return
 	}
 
 	todo, have, err := plan(dest, want, from, last)
@@ -855,30 +985,8 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
-	f := &fetcher{
-		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return errors.New("redirect refused")
-		}},
-		pace: *pace, now: time.Now, sleep: sleepCtx,
-	}
-	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
-	// reused connection that fails early, which would be a second request outside the pace.
-	// Direct, never through a proxy: a proxy's CONNECT is a step the saved pace bound does not cover.
-	f.client.Transport = &http.Transport{Proxy: nil, DisableKeepAlives: true,
-		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
-		TLSHandshakeTimeout: tlsTimeout, ResponseHeaderTimeout: reqTimeout}
-	for _, s := range servers {
-		f.servers = append(f.servers, &server{base: s})
-	}
-	// The rests and the pace are the machine's, like the lock, whatever -dest or the environment:
-	// one fixed place. It is this account's own; a run under another account is refused rather
-	// than starting without them.
-	dir, err := stateDir(stateRoot)
+	f, err := newLiveFetcher(*pace)
 	if err != nil {
-		fail("request state: %v", err)
-	}
-	f.statePath = filepath.Join(dir, "state.json")
-	if err := f.loadState(f.statePath); err != nil {
 		fail("%v", err)
 	}
 
@@ -905,4 +1013,37 @@ func main() {
 		lk.Close()
 		os.Exit(code)
 	}
+}
+
+// newLiveFetcher is the fetcher a real run uses: the three servers, direct connections, and the
+// machine's request state loaded.
+func newLiveFetcher(pace time.Duration) (*fetcher, error) {
+	f := &fetcher{
+		client: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("redirect refused")
+		}},
+		pace: pace, now: time.Now, sleep: sleepCtx,
+	}
+	// No connection reuse: at one request every 15 s it saves nothing, and Go replays a request on a
+	// reused connection that fails early, which would be a second request outside the pace.
+	// Direct, never through a proxy: a proxy's CONNECT is a step the saved pace bound does not cover.
+	f.client.Transport = &http.Transport{Proxy: nil, DisableKeepAlives: true,
+		DialContext:         (&net.Dialer{Timeout: dialTimeout}).DialContext,
+		TLSHandshakeTimeout: tlsTimeout, ResponseHeaderTimeout: reqTimeout}
+	for _, s := range servers {
+		f.servers = append(f.servers, &server{base: s})
+	}
+	// The rests and the pace are the machine's, like the lock, whatever -dest or the environment:
+	// one fixed place. It is this account's own; a run under another account is refused rather
+	// than starting without them.
+	dir, err := stateDir(stateRoot)
+	if err != nil {
+		return nil, fmt.Errorf("request state: %w", err)
+	}
+	f.statePath = filepath.Join(dir, "state.json")
+	if err := f.loadState(f.statePath); err != nil {
+		return nil, err
+	}
+
+	return f, nil
 }
