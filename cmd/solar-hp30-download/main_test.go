@@ -18,6 +18,7 @@ func TestCoverage(t *testing.T) {
 		{"cut short", head + first + "2010 06 01 00.0 00.25 0 0 1.0 2 1\n", false},
 		{"no start", head + last, false},
 		{"cut mid-line", head + first + "2026 1", false},
+		{"cut mid-day", head + first + "2026 12 14 12.0 12.25 0 0 1.0 2 0\n", false},
 	} {
 		if err := coverage([]byte(tc.body), recv); (err == nil) != tc.ok {
 			t.Errorf("%s: err %v, want ok=%v", tc.name, err, tc.ok)

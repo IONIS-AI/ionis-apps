@@ -331,6 +331,8 @@ fi
 for t in solar-hp30-refresh.timer solar-versions.timer; do
     if [ -e /run/ionis-apps-solar-new-$t ]; then
         systemctl --no-reload preset $t >/dev/null 2>&1 || :
+        # preset enables for the next boot; a running host starts it now, if preset enabled it.
+        if systemctl -q is-enabled $t 2>/dev/null; then systemctl start $t >/dev/null 2>&1 || :; fi
         rm -f /run/ionis-apps-solar-new-$t
     fi
 done

@@ -332,9 +332,10 @@ func runFeed(ctx context.Context, conn *ch.Client, dir string, fd feed, done map
 		if err != nil {
 			return err
 		}
-		// A whole-series file that drops many keys at once is far likelier truncated than
-		// corrected: a correction touches a handful. Refused rather than recorded as withdrawals.
-		if !fd.rolling && res.withdrawn > maxWithdrawals {
+		// A copy that drops many keys at once is far likelier truncated than corrected: a
+		// correction touches a handful. Refused rather than recorded as withdrawals. For NOAA's
+		// window the same holds: keys aging out are outside its coverage and never withdrawn.
+		if res.withdrawn > maxWithdrawals {
 			return fmt.Errorf("%s would withdraw %d keys (more than %d): a truncated or partial file? Not loading it; "+
 				"if the publisher really dropped them, run with -max-withdrawals %d", k.rel, res.withdrawn, maxWithdrawals, res.withdrawn)
 		}
@@ -435,7 +436,7 @@ func main() {
 		fmt.Println("  DRY RUN - nothing written")
 	}
 	// One writer at a time: two runs would read the same progress and append the same versions.
-	lock, err := os.OpenFile(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	lock, err := common.OpenLock(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "lock: %v\n", err)
 		os.Exit(1)
