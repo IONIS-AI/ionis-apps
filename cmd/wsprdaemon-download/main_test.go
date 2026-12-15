@@ -546,10 +546,11 @@ func TestStateDir(t *testing.T) {
 func TestPaceSavedCoversConnect(t *testing.T) {
 	saw := make(chan time.Time, 1)
 	var f *fetcher
-	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	// The first request (the day's count) is the one checked, so no pace is waited out for real.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		saw <- f.lastStart
 		w.WriteHeader(http.StatusInternalServerError)
-	})))
+	}))
 	defer srv.Close()
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	f = &fetcher{client: srv.Client(), pace: 15 * time.Second, now: func() time.Time { return now }, sleep: sleepCtx}

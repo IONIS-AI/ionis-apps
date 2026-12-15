@@ -14,12 +14,14 @@ import (
 )
 
 // historyDir is where a day's earlier copy goes when a re-fetch replaces it:
-// <root>/history/YYYY/MM/DD.<the copy's mtime, UTC>.jsonl.gz.kept, with a .meta.json beside it.
-// The live path, <root>/YYYY/MM/DD.jsonl.gz, is always the latest copy.
+// <root>/history/YYYY/MM/DD.<the copy's mtime, UTC>.<12 hex of its SHA-256>.jsonl.gz.kept, with a
+// .meta.json beside it. The live path, <root>/YYYY/MM/DD.jsonl.gz, is always the latest copy.
 //
-// A raw file is never overwritten: a re-fetch publishes the new day by a rename, and the copy
-// it replaces is hard-linked here first, so the bytes it held stay on disk unchanged. The
-// suffix is .kept, not .jsonl.gz, and wspr-live-ingest skips history/, so a kept copy is never
+// A raw file is never overwritten: a re-fetch publishes the new day by a rename, and the copy it
+// replaces is hard-linked here first (copied, where a link is refused), so the bytes it held stay
+// on disk unchanged. A link shares the file's bytes, which is sound because nothing writes a
+// published day in place: a new copy always arrives by rename, as a new file. The suffix is
+// .kept, not .jsonl.gz, and wspr-live-ingest skips history/, so a kept copy is never
 // loaded. reclaim walks only the YYYY/ folders, so it never reaches here either.
 const historyDir = "history"
 
@@ -41,16 +43,18 @@ type keptMeta struct {
 	Reason   string `json:"reason"`               // why it was replaced
 }
 
-// keptPath is the history name of the live copy of day d last modified at mod.
-func keptPath(root string, d time.Time, mod time.Time) string {
+// keptPath is the history name of the live copy of day d last modified at mod whose bytes have
+// SHA-256 sum: the time says when it was written, and the first 12 hex digits of its digest keep
+// two copies written in the same second apart. A retry for the same copy finds the same name.
+func keptPath(root string, d time.Time, mod time.Time, sum string) string {
 	return filepath.Join(root, historyDir, d.Format("2006"), d.Format("01"),
-		d.Format("02")+"."+mod.UTC().Format("20060102T150405Z")+".jsonl.gz.kept")
+		d.Format("02")+"."+mod.UTC().Format("20060102T150405Z")+"."+sum[:12]+".jsonl.gz.kept")
 }
 
 // keepEarlier hard-links the day's live file into history/ and writes its .meta.json, before a
 // re-fetch replaces it. Nothing on disk: nothing to keep. Any failure is returned, and the caller
-// does not publish the new copy, so the live file stays as it was. A link already there for the
-// same file (a run stopped after keeping but before publishing) is accepted.
+// does not publish the new copy, so the live file stays as it was. A kept copy already there with
+// the same bytes (a run stopped after keeping but before publishing) is accepted.
 func keepEarlier(ctx context.Context, root string, d time.Time, reason string) (string, error) {
 	live := dayPath(root, d)
 	fi, err := os.Lstat(live)
@@ -63,21 +67,21 @@ func keepEarlier(ctx context.Context, root string, d time.Time, reason string) (
 	if !fi.Mode().IsRegular() {
 		return "", fmt.Errorf("%s is not a plain file: not replaced", live)
 	}
-	kept := keptPath(root, d, fi.ModTime())
+	sum, size, err := hashFile(live)
+	if err != nil {
+		return "", err
+	}
+	kept := keptPath(root, d, fi.ModTime(), sum)
 	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
 		return "", err
 	}
 	how := "hard link"
 	if err := linkFile(live, kept); err != nil {
-		ki, serr := os.Lstat(kept)
-		switch {
+		switch ki, serr := os.Lstat(kept); {
 		case errors.Is(err, os.ErrExist) && serr == nil && os.SameFile(fi, ki):
 			// this run's own link, from a run stopped before publishing
 		case errors.Is(err, os.ErrExist):
-			if serr != nil || !sameBytes(live, kept) {
-				return "", fmt.Errorf("keeping the earlier copy as %s: a different file has that name", kept)
-			}
-			how = "copy" // a copy an earlier, stopped run made
+			how = "copy" // one an earlier, stopped run made; its bytes are checked below
 		default:
 			// A link can be refused where a rename is not: protected hard links (a file of another
 			// account), or history on another filesystem. The bytes are copied instead.
@@ -87,12 +91,8 @@ func keepEarlier(ctx context.Context, root string, d time.Time, reason string) (
 			how = "copy"
 		}
 	}
-	sum, size, err := hashFile(kept)
-	if err != nil {
-		return "", fmt.Errorf("reading the kept copy %s: %w", kept, err)
-	}
-	if lsum, _, lerr := hashFile(live); lerr != nil || lsum != sum {
-		return "", fmt.Errorf("the kept copy %s does not hold the live file's bytes", kept)
+	if ksum, _, kerr := hashFile(kept); kerr != nil || ksum != sum {
+		return "", fmt.Errorf("the kept copy %s does not hold the live file's bytes (%v)", kept, kerr)
 	}
 	// A copy that will not decompress is kept as it is, and the new one still replaces it: a
 	// re-fetch is how a damaged day is repaired.
@@ -151,17 +151,20 @@ func hashFile(p string) (string, int64, error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// copyExclusive copies src to a new file dst, which must not exist; dst is removed on any failure.
+// copyExclusive copies src to dst, which must not exist, through a temporary file in dst's folder
+// published by a link: dst appears whole or not at all, and an existing dst is never replaced.
 func copyExclusive(src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	out, err := os.CreateTemp(filepath.Dir(dst), ".kept-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
+	defer os.Remove(tmp)
 	_, cerr := io.Copy(out, in)
 	if cerr == nil {
 		cerr = out.Sync()
@@ -169,15 +172,11 @@ func copyExclusive(src, dst string) error {
 	if err := out.Close(); cerr == nil {
 		cerr = err
 	}
-	if cerr != nil {
-		os.Remove(dst)
+	if cerr == nil {
+		cerr = os.Chmod(tmp, 0o644)
+	}
+	if cerr == nil {
+		cerr = os.Link(tmp, dst) // within one folder and one account: never refused as the original was
 	}
 	return cerr
-}
-
-// sameBytes reports whether two files hold the same bytes, by SHA-256.
-func sameBytes(a, b string) bool {
-	sa, _, ea := hashFile(a)
-	sb, _, eb := hashFile(b)
-	return ea == nil && eb == nil && sa == sb
 }
