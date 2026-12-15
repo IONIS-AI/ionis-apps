@@ -36,6 +36,7 @@ func main() {
 		url     = flag.String("url", defaultURL, "GFZ Hp30 series URL")
 		dest    = flag.String("dest", "", "Destination directory (default: $IONIS_SOLAR_DATA_DIR)")
 		timeout = flag.Duration("timeout", 5*time.Minute, "HTTP timeout")
+		minAge  = flag.Duration("min-age", 20*time.Hour, "Do not fetch again if the file on disk is younger (0 = always fetch)")
 	)
 	flag.Parse()
 	dir, err := common.ResolvePath(*dest, "IONIS_SOLAR_DATA_DIR", "dest", "solar raw data directory")
@@ -44,7 +45,14 @@ func main() {
 		os.Exit(1)
 	}
 	out := filepath.Join(dir, "gfz_hp30_ap30_complete_series.txt")
-	fmt.Printf("solar-hp30-download v%s\n  GET %s\n", Version, *url)
+	fmt.Printf("solar-hp30-download v%s\n", Version)
+	// The unit retries on failure. If the fetch worked and the ingest failed, the retry finds
+	// today's file here and goes straight to the ingest: one 44 MB fetch a day, not one per retry.
+	if st, err := os.Stat(out); err == nil && *minAge > 0 && time.Since(st.ModTime()) < *minAge {
+		fmt.Printf("  %s fetched %s ago (under -min-age %s): not fetching again\n", out, time.Since(st.ModTime()).Round(time.Minute), *minAge)
+		return
+	}
+	fmt.Printf("  GET %s\n", *url)
 	n, err := common.FetchArchive(*url, out, "Hp30", minBytes, *timeout, userAgent)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

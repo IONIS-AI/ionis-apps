@@ -52,6 +52,9 @@ var Version = "dev"
 // truncated to.
 const legacyBound = 5*time.Minute + time.Second
 
+// maxWithdrawals is how many keys one copy of a whole-series file may withdraw (-max-withdrawals).
+var maxWithdrawals = 10
+
 // logDB holds ingest_log and the versions tables: solar, or a scratch database for a trial run.
 var logDB = "solar"
 
@@ -88,8 +91,15 @@ func listCopies(dir, file string) ([]kept, error) {
 			return err
 		}
 		mb, err := os.ReadFile(strings.TrimSuffix(p, ".gz") + ".meta.json")
+		if os.IsNotExist(err) {
+			// KeepFetch writes the body, then its record: the record is the commit. A body
+			// without one is a fetch interrupted between the two (or being written now). It
+			// cannot be dated, so it is not a copy; it is named, and it blocks nothing.
+			fmt.Printf("  NOTE %s has no .meta.json: not a kept copy, skipped\n", filepath.ToSlash(rel))
+			return nil
+		}
 		if err != nil {
-			return fmt.Errorf("%s has no readable .meta.json: %w (a copy without its record cannot be dated)", rel, err)
+			return fmt.Errorf("%s.meta.json: %w", strings.TrimSuffix(rel, ".gz"), err)
 		}
 		var meta common.FetchRecord
 		if err := json.Unmarshal(mb, &meta); err != nil {
@@ -162,8 +172,10 @@ func loadState(ctx context.Context, conn *ch.Client, fd feed) (map[string]*versi
 	}
 	var wd proto.ColUInt8
 	var fs proto.ColInt64
-	res = append(res, proto.ResultColumn{Name: "withdrawn", Data: &wd}, proto.ResultColumn{Name: "fs", Data: &fs})
-	exprs = append(exprs, "withdrawn", "toUnixTimestamp64Milli(first_seen) AS fs")
+	var srcCol proto.ColStr
+	res = append(res, proto.ResultColumn{Name: "withdrawn", Data: &wd}, proto.ResultColumn{Name: "fs", Data: &fs},
+		proto.ResultColumn{Name: "source_file", Data: &srcCol})
+	exprs = append(exprs, "withdrawn", "toUnixTimestamp64Milli(first_seen) AS fs", "source_file")
 	q := fmt.Sprintf("SELECT %s FROM %s ORDER BY copy_order, ingested_at", strings.Join(exprs, ", "), fd.table)
 	state := map[string]*version{}
 	err := conn.Do(ctx, ch.Query{Body: q, Result: res, OnResult: func(ctx context.Context, b proto.Block) error {
@@ -179,6 +191,7 @@ func loadState(ctx context.Context, conn *ch.Client, fd feed) (map[string]*versi
 			}
 			v.withdrawn = wd.Row(r) == 1
 			v.firstSeen = time.UnixMilli(fs.Row(r)).UTC()
+			v.src = srcCol.Row(r)
 			state[keyString(v.key)] = v
 		}
 		return nil
@@ -264,9 +277,20 @@ func runFeed(ctx context.Context, conn *ch.Client, dir string, fd feed, done map
 		return err
 	}
 	var todo []kept
+	newestDone := ""
 	for _, k := range copies {
-		if _, ok := done[k.rel]; !ok {
+		if _, ok := done[k.rel]; ok {
+			newestDone = k.rel
+		} else {
 			todo = append(todo, k)
+		}
+	}
+	// A copy older than one already processed cannot be put in its place: the versions after it
+	// were diffed without it. Restoring one needs a replay from the start.
+	for _, k := range todo {
+		if k.rel < newestDone {
+			return fmt.Errorf("%s is older than %s, already processed: replaying out of order would misdate versions. "+
+				"To take it in, rebuild: delete %s's rows and this feed's rows in %s.ingest_log, then run again", k.rel, newestDone, fd.table, logDB)
 		}
 	}
 	fmt.Printf("%s -> %s: %d kept copies, %d to process\n", fd.file, fd.table, len(copies), len(todo))
@@ -302,12 +326,21 @@ func runFeed(ctx context.Context, conn *ch.Client, dir string, fd feed, done map
 		if err != nil {
 			return err
 		}
+		// A whole-series file that drops many keys at once is far likelier truncated than
+		// corrected: a correction touches a handful. Refused rather than recorded as withdrawals.
+		if !fd.rolling && res.withdrawn > maxWithdrawals {
+			return fmt.Errorf("%s would withdraw %d keys (more than %d): a truncated or partial file? Not loading it; "+
+				"if the publisher really dropped them, run with -max-withdrawals %d", k.rel, res.withdrawn, maxWithdrawals, res.withdrawn)
+		}
 		note := ""
 		if !complete {
 			note = " (a line did not parse: no withdrawals from this copy)"
 		}
 		if ci.baseline {
 			note += " (baseline: asof_known = 0)"
+		}
+		if res.already > 0 {
+			note += fmt.Sprintf(" (%d already stored by an earlier attempt)", res.already)
 		}
 		fmt.Printf("  %s  first_seen %s: %d keys, %d new, %d changed, %d confirmed, %d withdrawn, %d unchanged%s\n",
 			k.rel, firstSeen.Format(common.ReceiptLayout), len(recs), res.added, res.changed, res.confirmed, res.withdrawn, res.unchanged, note)
@@ -355,6 +388,7 @@ func main() {
 		which = flag.String("feed", "all", "Feeds to process: all, or a comma list of kp, hp30, sfi, ssn, kp_noaa")
 		dry   = flag.Bool("dry-run", false, "Read and compare, write nothing")
 		db    = flag.String("db", "solar", "Database of the versions tables and ingest_log (a scratch one for a trial run)")
+		maxW  = flag.Int("max-withdrawals", 10, "Most keys one copy of a whole-series file may withdraw before it is refused as truncated")
 	)
 	flag.Parse()
 	if !chparam.Identifier.MatchString(*db) {
@@ -362,6 +396,7 @@ func main() {
 		os.Exit(2)
 	}
 	logDB = *db
+	maxWithdrawals = *maxW
 	dir, err := common.ResolvePath(*src, "IONIS_SOLAR_DATA_DIR", "src", "solar raw data directory")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

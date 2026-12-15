@@ -16,7 +16,8 @@ Group=ionis-data
 EnvironmentFile=-/etc/ionis-apps/paths.conf
 ExecStart=/usr/bin/solar-hp30-download
 ExecStart=/usr/bin/solar-hp30-ingest --host ${IONIS_CH_HOST}
-# A failure here means a gap. Retry rather than wait a whole day for the next timer.
+# A failure here means a gap. Retry rather than wait a whole day for the next timer. A retry
+# after a good fetch does not fetch again: the downloader skips a file under 20 h old.
 Restart=on-failure
 RestartSec=15min
 
