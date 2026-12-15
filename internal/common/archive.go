@@ -1,9 +1,11 @@
 package common
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,15 +40,19 @@ func FetchArchiveChecked(url, destPath, marker string, minBytes int, timeout tim
 
 	resp, err := HTTPSClient(timeout).Do(req)
 	if err != nil {
+		var ue *neturl.Error
+		if errors.As(err, &ue) {
+			ue.URL = SafeURL(ue.URL)
+		}
 		return 0, fmt.Errorf("fetch: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if final := resp.Request.URL.String(); final != url {
-		fmt.Printf("  NOTE redirected to %s\n", final)
+		fmt.Printf("  NOTE redirected to %s\n", SafeURL(final))
 	}
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, resp.Request.URL)
+		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, SafeURL(resp.Request.URL.String()))
 	}
 
 	body, err := io.ReadAll(resp.Body)

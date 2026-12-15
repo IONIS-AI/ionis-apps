@@ -25,6 +25,7 @@ func TestCoverage(t *testing.T) {
 	}{
 		{"whole", head + whole.String(), true},
 		{"a half-hour missing", head + gap, false},
+		{"off the grid", head + strings.Replace(whole.String(), "1985 01 01 12.0 ", "1985 01 01 12.009 ", 1), false},
 		{"cut short", head + first + "1984 12 31 23.5 23.75 0 0 1.0 2 1\n", false},
 		{"no start", head + strings.SplitN(whole.String(), "\n", 2)[1], false},
 		{"cut mid-line", head + whole.String() + "1985 0", false},

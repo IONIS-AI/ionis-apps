@@ -335,12 +335,24 @@ func runFeed(ctx context.Context, conn *ch.Client, dir string, fd feed, done map
 		// A copy that drops many keys at once is far likelier truncated than corrected: a
 		// correction touches a handful. Refused rather than recorded as withdrawals. For NOAA's
 		// window the same holds: keys aging out are outside its coverage and never withdrawn.
+		partial := false
+		if res.withdrawn > maxWithdrawals && fd.rolling {
+			// NOAA's next full window restores whatever a partial response left out, so a
+			// partial one is taken like a copy with an unreadable line: its values, no
+			// withdrawals. Refusing it would stop the feed at it for good.
+			partial = true
+			if res, err = diff(state, recs, ci, false, covered); err != nil {
+				return err
+			}
+		}
 		if res.withdrawn > maxWithdrawals {
 			return fmt.Errorf("%s would withdraw %d keys (more than %d): a truncated or partial file? Not loading it; "+
 				"if the publisher really dropped them, run with -max-withdrawals %d", k.rel, res.withdrawn, maxWithdrawals, res.withdrawn)
 		}
 		note := ""
-		if !complete {
+		if partial {
+			note = " (a partial window: no withdrawals from this copy)"
+		} else if !complete {
 			note = " (a line did not parse: no withdrawals from this copy)"
 		}
 		if ci.baseline {
@@ -438,6 +450,10 @@ func main() {
 	// One writer at a time: two runs would read the same progress and append the same versions.
 	// A dry run writes nothing, so it takes no lock (and works on a read-only archive).
 	if !*dry {
+		if err := os.MkdirAll(filepath.Join(dir, "history"), 0o755); err != nil { // a fresh install
+			fmt.Fprintf(os.Stderr, "history: %v\n", err)
+			os.Exit(1)
+		}
 		lock, err := common.OpenLock(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"))
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "lock: %v\n", err)

@@ -97,6 +97,11 @@ func ReceiptTime(t time.Time) time.Time {
 // since a configured or redirected URL could carry a token in either. The query's names are kept,
 // so the record still says which form of the request was made.
 func safeURL(s string) string {
+	return SafeURL(s)
+}
+
+// SafeURL is safeURL for diagnostics: what a log line may say about a URL.
+func SafeURL(s string) string {
 	u, err := url.Parse(s)
 	if err != nil {
 		return ""

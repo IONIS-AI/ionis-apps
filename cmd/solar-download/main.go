@@ -171,13 +171,13 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 		os.Remove(tmpPath)
 		return fmt.Errorf("re-read for history: %w", err)
 	}
-	// A 200 that is not the data (an error page, a changed shape) is neither kept nor made
-	// current: kept, it would be a copy every later reader has to step around.
+	// A 200 that is not the data (an error page, a changed shape) is not kept: in the history
+	// it would be a copy every later reader has to step around. It still replaces the live file,
+	// as it always has, so solar-live-update refuses it instead of republishing the last good
+	// values under a new time (it ignores this program's exit status).
 	if err := checkBody(filepath.Base(destPath), body); err != nil {
-		os.Remove(tmpPath)
-		return fmt.Errorf("not the data (the current copy is untouched): %w", err)
-	}
-	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
+		fmt.Printf("  NOTE not kept in history: %v\n", err)
+	} else if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("keeping the fetch (the current copy is untouched): %w", err)
 	}

@@ -59,8 +59,10 @@ func halfHour(line string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	h, err := strconv.ParseFloat(f[3], 64)
-	if err != nil || h < 0 || h > 23.5 {
-		return time.Time{}, fmt.Errorf("hour %q", f[3])
+	// On the half-hour grid exactly: the ingester rounds minutes, so 12.509 would pass here as
+	// 12:30 and be stored as 12:31.
+	if err != nil || h < 0 || h > 23.5 || h*2 != float64(int(h*2)) {
+		return time.Time{}, fmt.Errorf("hour %q is not a half-hour", f[3])
 	}
 	return d.Add(time.Duration(h*60) * time.Minute), nil
 }
@@ -144,7 +146,7 @@ func main() {
 		fmt.Printf("  %s fetched %s ago (under -min-age %s): not fetching again\n", out, time.Since(st.ModTime()).Round(time.Minute), *minAge)
 		return
 	}
-	fmt.Printf("  GET %s\n", *url)
+	fmt.Printf("  GET %s\n", common.SafeURL(*url))
 	// Never step back: the new series must end no earlier than the good copy on disk.
 	var prevEnd time.Time
 	if old, err := os.ReadFile(out); err == nil {
