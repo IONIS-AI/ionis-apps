@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 )
 
 var Version = "dev"
@@ -90,6 +91,11 @@ func coverage(body []byte, received time.Time) error {
 	// GFZ publishes whole days; a series ending mid-day is a transfer cut short.
 	if end.Hour() != 23 || end.Minute() != 30 {
 		return fmt.Errorf("series ends %s, not a day's last half-hour: cut short", end.Format(time.RFC3339))
+	}
+	// The last record whole, as the ingester reads it: a transfer cut inside it still has the
+	// right date and hour.
+	if r := solarparse.ParseGFZLine(0, last); r.ParseErr != "" {
+		return fmt.Errorf("last line cannot be read (%s): cut short", r.ParseErr)
 	}
 	if received.UTC().Sub(end) > 3*24*time.Hour {
 		return fmt.Errorf("series ends %s, more than 3 days before the fetch: cut short", end.Format("2006-01-02"))
