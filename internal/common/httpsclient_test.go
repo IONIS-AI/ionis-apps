@@ -32,6 +32,20 @@ func TestHTTPSClient(t *testing.T) {
 	defer tlsSrv.Close()
 	c := httpsClient(5*time.Second, tlsSrv.Client().Transport)
 
+	// A downgrade carrying a token: not followed, the plain server never asked, and the token in
+	// no error a caller could log.
+	hits := 0
+	plain.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits++ })
+	secretSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+"/x?token=s3cr3t", http.StatusFound)
+	}))
+	defer secretSrv.Close()
+	resp, err := httpsClient(5*time.Second, secretSrv.Client().Transport).Get(secretSrv.URL)
+	if err != nil || resp.StatusCode != http.StatusFound || hits != 0 {
+		t.Fatalf("downgrade: err %v status %v plain hits %d; want the 302 back, not followed", err, resp, hits)
+	}
+	resp.Body.Close()
+
 	for _, tc := range []struct {
 		url    string
 		wantOK bool
@@ -42,11 +56,12 @@ func TestHTTPSClient(t *testing.T) {
 		{plain.URL + "/x", false},
 	} {
 		resp, err := c.Get(tc.url)
+		ok := err == nil && resp.StatusCode == http.StatusOK
 		if resp != nil {
 			resp.Body.Close()
 		}
-		if (err == nil) != tc.wantOK {
-			t.Errorf("GET %s: err %v, want ok=%v", tc.url, err, tc.wantOK)
+		if ok != tc.wantOK {
+			t.Errorf("GET %s: ok=%v (err %v), want ok=%v", tc.url, ok, err, tc.wantOK)
 		}
 		if err != nil && !strings.Contains(err.Error(), "HTTPS only") {
 			t.Errorf("GET %s: refused for the wrong reason: %v", tc.url, err)
@@ -162,12 +177,10 @@ func unguardedClients(path string) ([]string, error) {
 			if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "new" && len(v.Args) == 1 && isHTTP(v.Args[0], "Client") {
 				add(v, "new(http.Client)")
 			}
-			if isHTTP(v.Fun, "Get", "Head", "Post", "PostForm") {
-				add(v, "http."+v.Fun.(*ast.SelectorExpr).Sel.Name+"(...)")
-			}
 		case *ast.SelectorExpr:
-			if isHTTP(v, "DefaultClient") {
-				add(v, "http.DefaultClient")
+			// Called or passed as a value: either way the default client.
+			if isHTTP(v, "DefaultClient", "Get", "Head", "Post", "PostForm") {
+				add(v, "http."+v.Sel.Name)
 			}
 		}
 		return true
@@ -181,7 +194,7 @@ func TestUnguardedClientsDetector(t *testing.T) {
 import h "net/http"
 var a h.Client
 var b = &h.Client{}
-func f(c *h.Client) { _ = new(h.Client); _ = h.DefaultClient; h.Get("u") }
+func f(c *h.Client) { _ = new(h.Client); _ = h.DefaultClient; h.Get("u"); retry(h.Head) }
 `
 	p := filepath.Join(t.TempDir(), "x.go")
 	if err := os.WriteFile(p, []byte(src), 0o644); err != nil {
@@ -191,7 +204,7 @@ func f(c *h.Client) { _ = new(h.Client); _ = h.DefaultClient; h.Get("u") }
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(found) != 5 {
-		t.Fatalf("want 5 (var, literal, new, DefaultClient, Get), got %d: %v", len(found), found)
+	if len(found) != 6 {
+		t.Fatalf("want 6 (var, literal, new, DefaultClient, Get, Head as a value), got %d: %v", len(found), found)
 	}
 }
