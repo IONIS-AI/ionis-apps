@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
 )
 
 // VERIFY (-verify) compares the files already fetched with what WsprDaemon's servers hold now:
@@ -35,8 +37,11 @@ var monthCounts = map[string]string{
 
 var recordName = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2})\.parquet\.fetch\.json$`)
 
-// recordedRows reads the rows each fetch record of a table's folder gives, by day.
-func recordedRows(dir string) (map[string]int64, error) {
+// recordedRows reads the rows each fetch record of a table's folder gives, by day. A day counts as
+// fetched only if its Parquet file is there and its footer gives the record's rows: the record is
+// written before the file is published, so a stopped run can leave one alone. Those are reported
+// to w and left out of the comparison.
+func recordedRows(w io.Writer, dir string) (map[string]int64, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil, err
@@ -57,6 +62,19 @@ func recordedRows(dir string) (map[string]int64, error) {
 		}
 		if rec.Day != m[1] || rec.Rows < 0 {
 			return nil, fmt.Errorf("%s: a record for %s with %d rows", e.Name(), rec.Day, rec.Rows)
+		}
+		file := filepath.Join(dir, m[1]+".parquet")
+		meta, err := parquetmeta.Read(file)
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			fmt.Fprintf(w, "  %s: a fetch record with no file (a stopped run?): not compared\n", file)
+			continue
+		case err != nil:
+			fmt.Fprintf(w, "  %s: its footer does not read (%v): not compared\n", file, err)
+			continue
+		case meta.Rows != rec.Rows:
+			fmt.Fprintf(w, "  %s: its footer gives %d rows, its record %d: not compared\n", file, meta.Rows, rec.Rows)
+			continue
 		}
 		out[m[1]] = rec.Rows
 	}
@@ -90,7 +108,9 @@ func parseMonthCounts(b []byte, from, to time.Time) (map[string]int64, error) {
 
 // ask sends q to the servers in rotation until one answers in full (at most limit bytes), with
 // the pace and rests of a download.
-func (f *fetcher) ask(ctx context.Context, q url.Values, limit int64) ([]byte, string, error) {
+// check judges the whole answer; one it refuses rests that server like a failed read, and the next
+// server is asked.
+func (f *fetcher) ask(ctx context.Context, q url.Values, limit int64, check func([]byte) error) ([]byte, string, error) {
 	tried := map[*server]bool{}
 	var lastErr error
 	for {
@@ -114,6 +134,9 @@ func (f *fetcher) ask(ctx context.Context, q url.Values, limit int64) ([]byte, s
 			resp.Body.Close()
 			if err == nil && int64(len(b)) > limit {
 				err = fmt.Errorf("the answer is over %d bytes", limit)
+			}
+			if err == nil {
+				err = check(b)
 			}
 			if err != nil {
 				rest = failRest
@@ -209,7 +232,7 @@ func compare(w io.Writer, table string, files, server map[string]int64) verifySt
 func (f *fetcher) verify(ctx context.Context, w io.Writer, dest string, which []string) error {
 	const layout = "2006-01-02 15:04:05"
 	for _, t := range which {
-		files, err := recordedRows(filepath.Join(dest, t))
+		files, err := recordedRows(w, filepath.Join(dest, t))
 		if err != nil {
 			return localError{err}
 		}
@@ -239,13 +262,13 @@ func (f *fetcher) verify(ctx context.Context, w io.Writer, dest string, which []
 				from = fd
 			}
 			q := url.Values{"query": {fmt.Sprintf(monthCounts[t], from.Format(layout), to.Format(layout))}}
-			b, srv, err := f.ask(ctx, q, 4<<10)
+			var got map[string]int64
+			_, srv, err := f.ask(ctx, q, 4<<10, func(b []byte) (err error) {
+				got, err = parseMonthCounts(b, from, to)
+				return err
+			})
 			if err != nil {
 				return fmt.Errorf("%s %s: %w", t, m.Format("2006-01"), err)
-			}
-			got, err := parseMonthCounts(b, from, to)
-			if err != nil {
-				return fmt.Errorf("%s %s from %s: %w", t, m.Format("2006-01"), srv, err)
 			}
 			for d, n := range got {
 				server[d] = n

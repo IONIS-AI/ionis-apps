@@ -269,11 +269,13 @@ fi
 %pre wspr
 if [ $1 -gt 1 ]; then
     systemctl --no-reload disable --now wspr-turbo.timer wspr-turbo.service >/dev/null 2>&1 || :
-    # A timer this upgrade adds: noted while its unit file is still absent, preset in %%posttrans.
-    for t in wsprdaemon-refresh.timer; do
-        [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-wspr-new-$t
-    done
 fi
+# A timer this install or upgrade adds: noted while its unit file is still absent, preset in
+# %%posttrans (also on a first install: %%systemd_post may have read the preset before
+# ionis-apps wrote it). A timer the host already had keeps whatever the operator set.
+for t in wsprdaemon-refresh.timer; do
+    [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-wspr-new-$t
+done
 
 %post wspr
 %systemd_post wspr-download.timer wspr-live-download.timer wspr-live-ingest.timer wsprdaemon-refresh.timer
@@ -341,13 +343,12 @@ done
 %pre solar
 if [ $1 -gt 1 ]; then
     systemctl --no-reload disable --now solar-backfill.timer solar-history-load.timer solar-xray-refresh.timer >/dev/null 2>&1 || :
-    # %%systemd_post applies presets on a first install only. A timer this upgrade adds is
-    # noted here, while its unit file is still absent, and preset in %%posttrans; a timer the
-    # host already had keeps whatever the operator set.
-    for t in solar-hp30-refresh.timer solar-versions.timer; do
-        [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-solar-new-$t
-    done
 fi
+# A timer this install or upgrade adds: noted while its unit file is still absent, preset in
+# %%posttrans (see %%pre wspr). A timer the host already had keeps whatever the operator set.
+for t in solar-hp30-refresh.timer solar-versions.timer; do
+    [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-solar-new-$t
+done
 
 %post solar
 %systemd_post dscovr-ingest.timer dscovr-archive-refresh.timer solar-live-update.timer solar-kp-refresh.timer solar-sfi-refresh.timer solar-ssn-refresh.timer solar-hp30-refresh.timer solar-versions.timer goes-xrs-refresh.timer

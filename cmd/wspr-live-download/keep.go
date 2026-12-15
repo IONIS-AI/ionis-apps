@@ -23,17 +23,22 @@ import (
 // loaded. reclaim walks only the YYYY/ folders, so it never reaches here either.
 const historyDir = "history"
 
+// linkFile is os.Link; a test replaces it to plant a refused link.
+var linkFile = os.Link
+
 // keptMeta is the record beside a kept copy.
 type keptMeta struct {
-	File     string `json:"file"`     // the kept copy, relative to the archive root
-	Day      string `json:"day"`      // the UTC day it holds
-	Was      string `json:"was"`      // the live path it was published at, relative to the root
-	Modified string `json:"modified"` // its mtime: when it was written
-	KeptAt   string `json:"kept_at"`  // when the re-fetch replaced it
-	Bytes    int64  `json:"bytes"`    // its size
-	SHA256   string `json:"sha256"`   // of its bytes
-	Rows     int64  `json:"rows"`     // its non-empty lines
-	Reason   string `json:"reason"`   // why it was replaced
+	File     string `json:"file"`                 // the kept copy, relative to the archive root
+	Day      string `json:"day"`                  // the UTC day it holds
+	Was      string `json:"was"`                  // the live path it was published at, relative to the root
+	Modified string `json:"modified"`             // its mtime: when it was written
+	KeptAt   string `json:"kept_at"`              // when the re-fetch replaced it
+	Bytes    int64  `json:"bytes"`                // its size
+	SHA256   string `json:"sha256"`               // of its bytes
+	Rows     *int64 `json:"rows"`                 // its non-empty lines; null when it cannot be read
+	RowsErr  string `json:"rows_error,omitempty"` // why not: a damaged copy is kept as it is
+	How      string `json:"how"`                  // "hard link", or "copy" where a link is refused
+	Reason   string `json:"reason"`               // why it was replaced
 }
 
 // keptPath is the history name of the live copy of day d last modified at mod.
@@ -62,25 +67,49 @@ func keepEarlier(ctx context.Context, root string, d time.Time, reason string) (
 	if err := os.MkdirAll(filepath.Dir(kept), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.Link(live, kept); err != nil {
+	how := "hard link"
+	if err := linkFile(live, kept); err != nil {
 		ki, serr := os.Lstat(kept)
-		if !errors.Is(err, os.ErrExist) || serr != nil || !os.SameFile(fi, ki) {
-			return "", fmt.Errorf("keeping the earlier copy as %s: %w", kept, err)
+		switch {
+		case errors.Is(err, os.ErrExist) && serr == nil && os.SameFile(fi, ki):
+			// this run's own link, from a run stopped before publishing
+		case errors.Is(err, os.ErrExist):
+			if serr != nil || !sameBytes(live, kept) {
+				return "", fmt.Errorf("keeping the earlier copy as %s: a different file has that name", kept)
+			}
+			how = "copy" // a copy an earlier, stopped run made
+		default:
+			// A link can be refused where a rename is not: protected hard links (a file of another
+			// account), or history on another filesystem. The bytes are copied instead.
+			if cerr := copyExclusive(live, kept); cerr != nil {
+				return "", fmt.Errorf("keeping the earlier copy as %s: link: %v; copy: %w", kept, err, cerr)
+			}
+			how = "copy"
 		}
 	}
 	sum, size, err := hashFile(kept)
 	if err != nil {
 		return "", fmt.Errorf("reading the kept copy %s: %w", kept, err)
 	}
-	rows, err := fileRows(ctx, kept)
-	if err != nil {
-		return "", fmt.Errorf("counting the kept copy %s: %w", kept, err)
+	if lsum, _, lerr := hashFile(live); lerr != nil || lsum != sum {
+		return "", fmt.Errorf("the kept copy %s does not hold the live file's bytes", kept)
+	}
+	// A copy that will not decompress is kept as it is, and the new one still replaces it: a
+	// re-fetch is how a damaged day is repaired.
+	var rowsp *int64
+	var rowsErr string
+	if rows, err := fileRows(ctx, kept); err == nil {
+		rowsp = &rows
+	} else if ctx.Err() != nil {
+		return "", ctx.Err()
+	} else {
+		rowsErr = err.Error()
 	}
 	rel := func(p string) string { r, _ := filepath.Rel(root, p); return filepath.ToSlash(r) }
 	m := keptMeta{
 		File: rel(kept), Day: d.Format(time.DateOnly), Was: rel(live),
 		Modified: fi.ModTime().UTC().Format(time.RFC3339), KeptAt: time.Now().UTC().Format(time.RFC3339),
-		Bytes: size, SHA256: sum, Rows: rows, Reason: reason,
+		Bytes: size, SHA256: sum, Rows: rowsp, RowsErr: rowsErr, How: how, Reason: reason,
 	}
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
@@ -120,4 +149,35 @@ func hashFile(p string) (string, int64, error) {
 		return "", 0, err
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
+}
+
+// copyExclusive copies src to a new file dst, which must not exist; dst is removed on any failure.
+func copyExclusive(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, cerr := io.Copy(out, in)
+	if cerr == nil {
+		cerr = out.Sync()
+	}
+	if err := out.Close(); cerr == nil {
+		cerr = err
+	}
+	if cerr != nil {
+		os.Remove(dst)
+	}
+	return cerr
+}
+
+// sameBytes reports whether two files hold the same bytes, by SHA-256.
+func sameBytes(a, b string) bool {
+	sa, _, ea := hashFile(a)
+	sb, _, eb := hashFile(b)
+	return ea == nil && eb == nil && sa == sb
 }

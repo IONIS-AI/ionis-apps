@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -665,7 +666,7 @@ func TestARefetchKeepsTheEarlierCopy(t *testing.T) {
 	}
 	fi, _ := os.Stat(kept)
 	if m.File != "history/2025/09/26.20250927T200300Z.jsonl.gz.kept" || m.Was != "2025/09/26.jsonl.gz" || m.Day != "2025-09-26" ||
-		m.SHA256 != before || m.Bytes != fi.Size() || m.Rows != 3 || m.Modified != "2025-09-27T20:03:00Z" ||
+		m.SHA256 != before || m.Bytes != fi.Size() || m.Rows == nil || *m.Rows != 3 || m.How != "hard link" || m.Modified != "2025-09-27T20:03:00Z" ||
 		!strings.Contains(m.Reason, "grew past this copy's 3 rows") || !strings.Contains(m.Reason, "12 rows") {
 		t.Errorf("meta %+v", m)
 	}
@@ -752,5 +753,57 @@ func TestKeepingTwiceIsAcceptedOnlyForTheSameFile(t *testing.T) {
 	os.Chtimes(dayPath(root, day), fi.ModTime(), fi.ModTime())
 	if _, err := keepEarlier(context.Background(), root, day, "test"); err == nil {
 		t.Error("a different file under the kept name was accepted")
+	}
+}
+
+// A copy that will not decompress is kept as it is, and the re-fetch still repairs the day: the
+// record says the rows could not be counted.
+func TestADamagedCopyIsKeptAndReplaced(t *testing.T) {
+	root := t.TempDir()
+	live := dayPath(root, day)
+	os.MkdirAll(filepath.Dir(live), 0o755)
+	if err := os.WriteFile(live, []byte("not gzip at all"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := sha(t, live)
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 0); err != nil {
+		t.Fatalf("a damaged day was not repaired: %v", err)
+	}
+	if got := readDay(t, live); len(got) != 12 {
+		t.Errorf("live file holds %d rows, want 12", len(got))
+	}
+	j, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.meta.json"))
+	if len(j) != 1 {
+		t.Fatalf("meta %v", j)
+	}
+	b, _ := os.ReadFile(j[0])
+	var m keptMeta
+	json.Unmarshal(b, &m)
+	if m.Rows != nil || m.RowsErr == "" || m.SHA256 != before {
+		t.Errorf("meta %s", b)
+	}
+}
+
+// Where a hard link is refused (protected hard links, another filesystem), the bytes are copied.
+func TestARefusedLinkFallsBackToACopy(t *testing.T) {
+	root := t.TempDir()
+	writeDay(t, root, day, 3)
+	before := sha(t, dayPath(root, day))
+	linkFile = func(string, string) error { return &os.LinkError{Op: "link", Err: syscall.EPERM} }
+	defer func() { linkFile = os.Link }()
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3); err != nil {
+		t.Fatal(err)
+	}
+	k, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.kept"))
+	if len(k) != 1 || sha(t, k[0]) != before {
+		t.Fatalf("kept %v: want one copy with the old bytes", k)
+	}
+	b, _ := os.ReadFile(strings.TrimSuffix(k[0], ".kept") + ".meta.json")
+	if !strings.Contains(string(b), `"how": "copy"`) {
+		t.Errorf("meta %s", b)
 	}
 }
