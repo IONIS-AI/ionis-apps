@@ -36,6 +36,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -276,12 +277,17 @@ func runFeed(ctx context.Context, conn *ch.Client, dir string, fd feed, done map
 	if err != nil {
 		return err
 	}
+	// The newest copy of this feed processed, from ingest_log, whether or not its file is
+	// still on disk.
 	var todo []kept
 	newestDone := ""
+	for rel := range done {
+		if strings.HasSuffix(rel, "-"+fd.file+".gz") && rel > newestDone {
+			newestDone = rel
+		}
+	}
 	for _, k := range copies {
-		if _, ok := done[k.rel]; ok {
-			newestDone = k.rel
-		} else {
+		if _, ok := done[k.rel]; !ok {
 			todo = append(todo, k)
 		}
 	}
@@ -428,8 +434,19 @@ func main() {
 	if *dry {
 		fmt.Println("  DRY RUN - nothing written")
 	}
+	// One writer at a time: two runs would read the same progress and append the same versions.
+	lock, err := os.OpenFile(filepath.Join(dir, "history", ".solar-versions-"+logDB+".lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lock: %v\n", err)
+		os.Exit(1)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		fmt.Fprintf(os.Stderr, "another solar-versions is writing to %s (lock %s): %v\n", logDB, lock.Name(), err)
+		os.Exit(1)
+	}
 	ctx := context.Background()
-	conn, err := ch.Dial(ctx, ch.Options{Address: chHost})
+	conn, err := ch.Dial(ctx, ch.Options{Address: chHost, Compression: ch.CompressionLZ4})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "dial %s: %v\n", chHost, err)
 		os.Exit(1)
