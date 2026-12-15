@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,11 +33,8 @@ const (
 	minBytes = 16 << 20
 )
 
-// coverage refuses a series that does not run from 1985-01-01 to within three days of the fetch:
-// a 200 that stops early passes every size and header test, and loaded it would replace bronze
-// with less and withdraw the rest from the versions.
-func coverage(body []byte, received time.Time) error {
-	var first, last string
+// lines returns the first and last data lines.
+func lines(body []byte) (first, last string) {
 	for _, line := range strings.Split(string(body), "\n") {
 		if line == "" || line[0] == '#' {
 			continue
@@ -46,23 +44,52 @@ func coverage(body []byte, received time.Time) error {
 		}
 		last = line
 	}
-	day := func(line string) (time.Time, error) {
-		f := strings.Fields(line)
-		if len(f) < 3 {
-			return time.Time{}, fmt.Errorf("not a data line: %q", line)
-		}
-		return time.Parse("2006 01 02", fmt.Sprintf("%s %02s %02s", f[0], f[1], f[2]))
+	return first, last
+}
+
+// halfHour reads a data line's start: date, then the hour (00.0, 00.5, ... 23.5).
+func halfHour(line string) (time.Time, error) {
+	f := strings.Fields(line)
+	if len(f) < 4 {
+		return time.Time{}, fmt.Errorf("not a data line: %q", line)
 	}
-	start, err := day(first)
+	d, err := time.Parse("2006 01 02", fmt.Sprintf("%s %02s %02s", f[0], f[1], f[2]))
+	if err != nil {
+		return time.Time{}, err
+	}
+	h, err := strconv.ParseFloat(f[3], 64)
+	if err != nil || h < 0 || h > 23.5 {
+		return time.Time{}, fmt.Errorf("hour %q", f[3])
+	}
+	return d.Add(time.Duration(h*60) * time.Minute), nil
+}
+
+// seriesEnd is the start of the last half-hour in the series.
+func seriesEnd(body []byte) (time.Time, error) {
+	_, last := lines(body)
+	return halfHour(last)
+}
+
+// coverage refuses a series that does not run from 1985-01-01 00:00 to the 23:30 of a day within
+// three days of the fetch:
+// a 200 that stops early passes every size and header test, and loaded it would replace bronze
+// with less and withdraw the rest from the versions.
+func coverage(body []byte, received time.Time) error {
+	first, last := lines(body)
+	start, err := halfHour(first)
 	if err != nil {
 		return fmt.Errorf("first line: %w", err)
 	}
-	end, err := day(last)
+	end, err := halfHour(last)
 	if err != nil {
 		return fmt.Errorf("last line (a truncated transfer?): %w", err)
 	}
 	if !start.Equal(time.Date(1985, 1, 1, 0, 0, 0, 0, time.UTC)) {
-		return fmt.Errorf("series starts %s, not 1985-01-01", start.Format("2006-01-02"))
+		return fmt.Errorf("series starts %s, not 1985-01-01 00:00", start.Format(time.RFC3339))
+	}
+	// GFZ publishes whole days; a series ending mid-day is a transfer cut short.
+	if end.Hour() != 23 || end.Minute() != 30 {
+		return fmt.Errorf("series ends %s, not a day's last half-hour: cut short", end.Format(time.RFC3339))
 	}
 	if received.UTC().Sub(end) > 3*24*time.Hour {
 		return fmt.Errorf("series ends %s, more than 3 days before the fetch: cut short", end.Format("2006-01-02"))
@@ -92,7 +119,24 @@ func main() {
 		return
 	}
 	fmt.Printf("  GET %s\n", *url)
-	n, err := common.FetchArchiveChecked(*url, out, "Hp30", minBytes, *timeout, userAgent, coverage)
+	// Never step back: the new series must end no earlier than the good copy on disk.
+	var prevEnd time.Time
+	if old, err := os.ReadFile(out); err == nil {
+		if e, err := seriesEnd(old); err == nil {
+			prevEnd = e
+		}
+	}
+	check := func(body []byte, received time.Time) error {
+		if err := coverage(body, received); err != nil {
+			return err
+		}
+		end, _ := seriesEnd(body)
+		if end.Before(prevEnd) {
+			return fmt.Errorf("series ends %s, before the copy on disk (%s)", end.Format(time.RFC3339), prevEnd.Format(time.RFC3339))
+		}
+		return nil
+	}
+	n, err := common.FetchArchiveChecked(*url, out, "Hp30", minBytes, *timeout, userAgent, check)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

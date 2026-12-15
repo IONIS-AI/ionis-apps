@@ -107,8 +107,12 @@ func checkBody(name string, body []byte) error {
 		}
 		// One bad element is kept and recorded (solar-versions reads around it); a last one
 		// that cannot be read is not, because solar-live-update reads the last.
-		if last := rows[len(rows)-1]; last.ParseErr != "" {
+		last := rows[len(rows)-1]
+		if last.ParseErr != "" {
 			return fmt.Errorf("%s: the last reading cannot be read: %s", name, last.ParseErr)
+		}
+		if last.Kp == nil || last.ARunning == nil {
+			return fmt.Errorf("%s: the last reading has no Kp or a_running", name)
 		}
 	}
 	return nil

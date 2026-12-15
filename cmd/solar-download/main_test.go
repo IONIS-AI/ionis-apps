@@ -11,8 +11,9 @@ func TestCheckBody(t *testing.T) {
 		{"noaa_kp_index.json", `<html>Service Unavailable</html>`, false},
 		{"noaa_kp_index.json", `{"error":"down"}`, false},
 		{"noaa_kp_index.json", `[]`, false},
-		{"noaa_kp_index.json", `[{}]`, false},                          // no usable reading
-		{"noaa_kp_index.json", `[["time_tag","Kp"],["x","2"]]`, false}, // the old array-of-arrays shape
+		{"noaa_kp_index.json", `[{}]`, false},
+		{"noaa_kp_index.json", `[{"time_tag":"2026-12-15T00:00:00","Kp":null,"a_running":9}]`, false}, // no usable reading
+		{"noaa_kp_index.json", `[["time_tag","Kp"],["x","2"]]`, false},                                // the old array-of-arrays shape
 		{"noaa_solar_flux.json", `{"Flux":"150"}`, true},
 		{"noaa_solar_flux.json", `<html>`, false},
 		{"penticton_flux.txt", `<html>`, true}, // not JSON: only the .json files are checked here
