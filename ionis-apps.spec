@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.19.0
+Version:        4.20.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -400,6 +400,21 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Tue Dec 15 2026 KI7MT <ki7mt@yahoo.com> - 4.20.0-1
+- solar-versions (new, hourly at :50): solar as-of history. Reads the kept copies in history/ in
+  fetch order and appends to solar.{kp,hp30,sfi,ssn,kp_noaa}_versions only what each changes,
+  withdrawals included; one solar.ingest_log row per copy. The backfill is the same program.
+  Refuses a copy older than one processed, and a whole-series copy that would withdraw more than
+  10 keys; loads a partial NOAA window without withdrawals; one writer at a time. Requires
+  ionis-core 4.14.0 (IONIS Data Spec 5.2.0).
+- solar-hp30-download, solar-hp30-ingest (new, daily 02:40 UTC): GFZ Hp30/ap30 since 1985 into
+  solar.hp30_bronze. The download must cover every half-hour from 1985-01-01 to a day's 23:30;
+  a retry after a good fetch does not fetch again. CC BY 4.0.
+- Downloads are stamped when the body arrives (fetched_at_kind receipt, milliseconds), not before
+  the request. solar-download does not keep in history a body that is not the data.
+- Solar parsers shared in internal/solarparse; the Kp, SFI and SSN ingesters' output is unchanged.
+- Every downloader is HTTPS only, the first request and every redirect (common.HTTPSClient, #82).
+- Upgrade presets and starts the two new timers; existing timers keep the operator's settings.
 * Mon Dec 14 2026 KI7MT <ki7mt@yahoo.com> - 4.19.0-1
 - wspr-live-ingest: writes the reloaded wspr.bronze (19 columns) by wspr-reload's own parser and
   converter: frequency in Hz, frequency_precision 'Hz', source 'wspr.live daily', signed code,
