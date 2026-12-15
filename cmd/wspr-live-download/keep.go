@@ -11,8 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // historyDir is where a day's earlier copy goes when a re-fetch replaces it:
@@ -153,7 +151,7 @@ func hashFile(p string) (string, int64, error) {
 }
 
 // copyExclusive copies src to dst, which must not exist, through a temporary file in dst's folder
-// published by a rename that never replaces (renameat2 RENAME_NOREPLACE, no hard link needed): dst
+// published by a rename that never replaces (renameNoReplace; on Linux no hard link is needed): dst
 // appears whole or not at all, and an existing dst is never replaced.
 func copyExclusive(src, dst string) error {
 	in, err := os.Open(src)
@@ -178,7 +176,7 @@ func copyExclusive(src, dst string) error {
 		cerr = os.Chmod(tmp, 0o644)
 	}
 	if cerr == nil {
-		cerr = unix.Renameat2(unix.AT_FDCWD, tmp, unix.AT_FDCWD, dst, unix.RENAME_NOREPLACE)
+		cerr = renameNoReplace(tmp, dst)
 	}
 	return cerr
 }
