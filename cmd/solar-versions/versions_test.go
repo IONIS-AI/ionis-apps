@@ -141,3 +141,19 @@ func TestTimes(t *testing.T) {
 func fetchRecord(at, kind string) common.FetchRecord {
 	return common.FetchRecord{FetchedAt: at, FetchedAtKind: kind}
 }
+
+// A copy whose insert landed but whose log row did not is run again. The keys it already stored
+// are counted as already stored, neither new nor skipped, and nothing is written twice.
+func TestRetryOfAnInterruptedCopy(t *testing.T) {
+	state := map[string]*version{}
+	c1 := copyInfo{rel: "c1", firstSeen: t0}
+	res, _ := diff(state, []rec{r(1, 1), r(2, 2)}, c1, true, all)
+	apply(state, res.rows, c1)
+	c2 := copyInfo{rel: "c2", firstSeen: t0.Add(time.Hour)}
+	res, _ = diff(state, []rec{r(1, 1), r(2, 5), r(3, 3)}, c2, true, all)
+	apply(state, res.rows, c2) // stored; the process stops before ingest_log
+	res, _ = diff(state, []rec{r(1, 1), r(2, 5), r(3, 3)}, c2, true, all)
+	if len(res.rows) != 0 || res.already != 2 || res.unchanged != 1 {
+		t.Fatalf("retry: want 0 rows, 2 already stored (keys 2, 3), 1 unchanged (key 1): %+v", res)
+	}
+}

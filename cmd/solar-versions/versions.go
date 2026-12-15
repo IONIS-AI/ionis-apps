@@ -31,6 +31,7 @@ type version struct {
 	vals      []*float64
 	withdrawn bool
 	firstSeen time.Time
+	src       string // the kept copy it came from
 }
 
 // copyInfo is what the loader knows about one kept copy before reading its rows.
@@ -57,6 +58,7 @@ type diffResult struct {
 	added     int
 	confirmed int
 	withdrawn int
+	already   int // keys an earlier, interrupted attempt at this same copy already stored
 }
 
 func sameVals(a, b []*float64) bool {
@@ -95,6 +97,10 @@ func diff(state map[string]*version, recs []rec, ci copyInfo, complete bool, cov
 		case cur.withdrawn || !sameVals(cur.vals, r.vals):
 			res.changed++
 			res.rows = append(res.rows, out{key: r.key, vals: r.vals})
+		case cur.src == ci.rel:
+			// Stored by an earlier attempt at this copy that stopped before logging it: neither
+			// new nor unchanged, so it is not counted as skipped.
+			res.already++
 		case ci.firstSeen.Before(cur.firstSeen):
 			// The same values, known earlier than the latest version says: only across the
 			// downloader fix, where a legacy copy's bound is fetched_at + legacyBound.
@@ -124,6 +130,6 @@ func diff(state map[string]*version, recs []rec, ci copyInfo, complete bool, cov
 // apply moves the in-memory latest versions on by one copy's rows.
 func apply(state map[string]*version, rows []out, ci copyInfo) {
 	for _, o := range rows {
-		state[keyString(o.key)] = &version{key: o.key, vals: o.vals, withdrawn: o.withdrawn, firstSeen: ci.firstSeen}
+		state[keyString(o.key)] = &version{key: o.key, vals: o.vals, withdrawn: o.withdrawn, firstSeen: ci.firstSeen, src: ci.rel}
 	}
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
+	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 	"github.com/IONIS-AI/ionis-apps/internal/stagedload"
@@ -111,6 +112,10 @@ func main() {
 		os.Exit(1)
 	}
 	defer f.Close()
+	if _, _, err := chparam.SplitTable(*table); err != nil {
+		fmt.Fprintf(os.Stderr, "-table: %v\n", err)
+		os.Exit(2)
+	}
 	fmt.Printf("solar-hp30-ingest v%s\n  %s -> %s\n", Version, path, *table)
 
 	rows, err := parseFile(f)

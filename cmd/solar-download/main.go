@@ -9,6 +9,7 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
@@ -16,7 +17,10 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/solarparse"
 )
 
 // Version can be overridden at build time via -ldflags
@@ -90,6 +94,20 @@ var sources = []DataSource{
 	},
 }
 
+// checkBody refuses a body that cannot be what the file holds: any .json must parse, and NOAA's
+// Kp must be the array solar-versions reads.
+func checkBody(name string, body []byte) error {
+	if strings.HasSuffix(name, ".json") && !json.Valid(body) {
+		return fmt.Errorf("%s: not valid JSON (%d bytes)", name, len(body))
+	}
+	if name == "noaa_kp_index.json" {
+		if _, err := solarparse.ParseNOAAKp(body); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 func downloadFile(url, destPath string, timeout time.Duration) error {
 	client := common.HTTPSClient(timeout)
 
@@ -130,6 +148,12 @@ func downloadFile(url, destPath string, timeout time.Duration) error {
 	if err != nil {
 		os.Remove(tmpPath)
 		return fmt.Errorf("re-read for history: %w", err)
+	}
+	// A 200 that is not the data (an error page, a changed shape) is neither kept nor made
+	// current: kept, it would be a copy every later reader has to step around.
+	if err := checkBody(filepath.Base(destPath), body); err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("not the data (the current copy is untouched): %w", err)
 	}
 	if _, err := common.KeepFetch(filepath.Dir(destPath), filepath.Base(destPath), url, resp, body, received); err != nil {
 		os.Remove(tmpPath)
