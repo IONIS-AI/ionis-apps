@@ -18,7 +18,9 @@ EnvironmentFile=-/etc/ionis-apps/paths.conf
 Type=oneshot
 User=ionis-ingest
 Group=ionis-data
-ExecStart=/usr/bin/wsprdaemon-download
+# At most 30 table-days a night (about 30 min of paced requests), so after an outage or on an
+# empty archive each night ends with a load of what it fetched; a night needs 2.
+ExecStart=/usr/bin/wsprdaemon-download -max-days 30
 ExecStart=/usr/bin/wsprdaemon-ingest -host ${IONIS_CH_HOST}
 StandardOutput=journal
 StandardError=journal

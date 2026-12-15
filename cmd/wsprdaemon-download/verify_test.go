@@ -60,8 +60,10 @@ func TestVerifyAsksOncePerMonthAndChangesNothing(t *testing.T) {
 	dest := t.TempDir()
 	dir := filepath.Join(dest, "spots")
 	os.MkdirAll(dir, 0o755)
-	for d, rows := range map[string]int64{"2024-04-29": 5, "2024-04-30": 5, "2024-05-01": 5, "2024-05-02": 5} {
-		writeRecord(filepath.Join(dir, d+".parquet.fetch.json"), FetchRecord{File: d + ".parquet", Table: "spots", Day: d, Rows: rows})
+	pq := fixture(t) // 25 rows
+	for _, d := range []string{"2024-04-29", "2024-04-30", "2024-05-01", "2024-05-02"} {
+		os.WriteFile(filepath.Join(dir, d+".parquet"), pq, 0o644)
+		writeRecord(filepath.Join(dir, d+".parquet.fetch.json"), FetchRecord{File: d + ".parquet", Table: "spots", Day: d, Rows: 25})
 	}
 	before, _ := os.ReadDir(dir)
 	var mu sync.Mutex
@@ -74,9 +76,9 @@ func TestVerifyAsksOncePerMonthAndChangesNothing(t *testing.T) {
 		asked = append(asked, m[1]+".."+m[2])
 		mu.Unlock()
 		if strings.HasPrefix(m[1], "2024-04") {
-			w.Write([]byte("2024-04-29\t5\n2024-04-30\t6\n"))
+			w.Write([]byte("2024-04-29\t25\n2024-04-30\t26\n"))
 		} else {
-			w.Write([]byte("2024-05-01\t5\n2024-05-02\t5\n"))
+			w.Write([]byte("2024-05-01\t25\n2024-05-02\t25\n"))
 		}
 	}))
 	defer srv.Close()
@@ -89,7 +91,7 @@ func TestVerifyAsksOncePerMonthAndChangesNothing(t *testing.T) {
 	if strings.Join(asked, "|") != strings.Join(want, "|") {
 		t.Errorf("asked %v, want %v", asked, want)
 	}
-	if !strings.Contains(out.String(), "2024-04-30: file 5, server 6 (+1)") || !strings.Contains(out.String(), "4 days compared, 3 equal; server more on 1 days (+1 rows)") {
+	if !strings.Contains(out.String(), "2024-04-30: file 25, server 26 (+1)") || !strings.Contains(out.String(), "4 days compared, 3 equal; server more on 1 days (+1 rows)") {
 		t.Errorf("report:\n%s", out.String())
 	}
 	if len(c.slept) == 0 {
@@ -98,5 +100,53 @@ func TestVerifyAsksOncePerMonthAndChangesNothing(t *testing.T) {
 	after, _ := os.ReadDir(dir)
 	if len(after) != len(before) {
 		t.Errorf("verify changed the folder: %d entries, was %d", len(after), len(before))
+	}
+}
+
+// A record alone (a run stopped before publishing its file), or one its file's footer disagrees
+// with, is reported and left out: it is never counted as a fetched day.
+func TestARecordWithoutItsFileIsNotCompared(t *testing.T) {
+	dir := t.TempDir()
+	pq := fixture(t)
+	os.WriteFile(filepath.Join(dir, "2024-05-01.parquet"), pq, 0o644)
+	writeRecord(filepath.Join(dir, "2024-05-01.parquet.fetch.json"), FetchRecord{Day: "2024-05-01", Rows: 25})
+	writeRecord(filepath.Join(dir, "2024-05-02.parquet.fetch.json"), FetchRecord{Day: "2024-05-02", Rows: 25})
+	os.WriteFile(filepath.Join(dir, "2024-05-03.parquet"), pq, 0o644)
+	writeRecord(filepath.Join(dir, "2024-05-03.parquet.fetch.json"), FetchRecord{Day: "2024-05-03", Rows: 30})
+	var w bytes.Buffer
+	got, err := recordedRows(&w, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got["2024-05-01"] != 25 {
+		t.Errorf("compared %v, want only 2024-05-01", got)
+	}
+	if !strings.Contains(w.String(), "2024-05-02.parquet: a fetch record with no file") || !strings.Contains(w.String(), "footer gives 25 rows, its record 30") {
+		t.Errorf("report:\n%s", w.String())
+	}
+}
+
+// A 200 answer that is not a month of counts rests that server and asks the next one.
+func TestABadMonthAnswerMovesToTheNextServer(t *testing.T) {
+	dest := t.TempDir()
+	dir := filepath.Join(dest, "spots")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "2024-05-01.parquet"), fixture(t), 0o644)
+	writeRecord(filepath.Join(dir, "2024-05-01.parquet.fetch.json"), FetchRecord{Day: "2024-05-01", Rows: 25})
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("2024-05-01\t25\nCode: 241. DB::Exception: memory limit\n"))
+	}))
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("2024-05-01\t25\n"))
+	}))
+	defer bad.Close()
+	defer good.Close()
+	f, _ := newFetcher(t, bad.URL, good.URL)
+	var out bytes.Buffer
+	if err := f.verify(context.Background(), &out, dest, []string{"spots"}); err != nil {
+		t.Fatal(err)
+	}
+	if f.servers[0].restUntil.IsZero() || !strings.Contains(out.String(), "1 days compared, 1 equal") {
+		t.Errorf("rest %v, report:\n%s", f.servers[0].restUntil, out.String())
 	}
 }
