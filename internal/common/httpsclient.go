@@ -38,6 +38,9 @@ type httpsOnly struct{ next http.RoundTripper }
 
 func (h httpsOnly) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Scheme != "https" {
+		if r.Body != nil {
+			_ = r.Body.Close() // a RoundTripper closes the body, even on error
+		}
 		return nil, fmt.Errorf("refusing %s://%s: HTTPS only", r.URL.Scheme, r.URL.Host)
 	}
 	return h.next.RoundTrip(r)
