@@ -78,7 +78,7 @@ func main() {
 		}
 		root = filepath.Join(sd, "dscovr")
 	}
-	client := &http.Client{Timeout: *timeout}
+	client := common.HTTPSClient(*timeout)
 	fmt.Printf("dscovr-archive-download v%s\n  mirror %s\n", Version, root)
 
 	failed := false

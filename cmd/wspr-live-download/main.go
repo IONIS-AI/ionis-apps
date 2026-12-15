@@ -898,7 +898,7 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	f := &fetcher{client: &http.Client{Timeout: *timeout}, endpoint: *endpoint, delay: *delay, chunkHours: *chunk, minBackoff: minBackoff}
+	f := &fetcher{client: common.HTTPSClient(*timeout), endpoint: *endpoint, delay: *delay, chunkHours: *chunk, minBackoff: minBackoff}
 	if !*dryRun {
 		// One run per destination. Two runs on the same root would share the staging files
 		// of a day (and double the requests to wspr.live); the second refuses instead. The

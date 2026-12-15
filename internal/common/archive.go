@@ -30,7 +30,7 @@ func FetchArchive(url, destPath, marker string, minBytes int, timeout time.Durat
 	req.Header.Set("User-Agent", ua)
 
 	fetched := time.Now()
-	resp, err := (&http.Client{Timeout: timeout}).Do(req)
+	resp, err := HTTPSClient(timeout).Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("fetch: %w", err)
 	}
