@@ -754,7 +754,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 			return 0, 0, fmt.Errorf("the answer lacks %d spots the file on disk holds: the file is kept", lost)
 		}
 	}
-	reason := fmt.Sprintf("settle window: re-fetched while spots still arrive; replaced by a copy of %d rows", rows)
+	reason := fmt.Sprintf("settle window (or -force): re-fetched while spots may still arrive; replaced by a copy of %d rows", rows)
 	if atLeast > 0 {
 		reason = fmt.Sprintf("verify: the server's count for the day grew past this copy's %d rows; replaced by a copy of %d rows", atLeast, rows)
 	}
