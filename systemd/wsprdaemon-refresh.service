@@ -1,0 +1,28 @@
+# WsprDaemon's spots and noise, one settled UTC day at a time: download, then load.
+#
+# wsprdaemon-download fetches each day once it is 8 days old (late spots reach WsprDaemon for
+# days), asking the same server for the day's count first and refusing a file with fewer rows.
+# wsprdaemon-ingest then loads the new files into wspr.wsprdaemon_raw and wspr.wsprdaemon_noise;
+# a file already in its table is passed over. The two run in order, and the load does not run
+# if the download failed (its files stay for the next night).
+#
+# Spot and noise data from WsprDaemon (https://wsprdaemon.org), CC BY 4.0.
+[Unit]
+Description=WsprDaemon spots and noise: settled days downloaded and loaded
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+# Site paths. The binaries ship none; see /etc/ionis-apps/paths.conf.
+EnvironmentFile=-/etc/ionis-apps/paths.conf
+Type=oneshot
+User=ionis-ingest
+Group=ionis-data
+ExecStart=/usr/bin/wsprdaemon-download
+ExecStart=/usr/bin/wsprdaemon-ingest -host ${IONIS_CH_HOST}
+StandardOutput=journal
+StandardError=journal
+# A night after an outage has more days to fetch, two requests each at 15 s or more, and a
+# Retry-After of up to an hour; the load of a day takes seconds.
+TimeoutStartSec=6h
+Restart=no

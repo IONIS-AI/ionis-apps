@@ -97,13 +97,13 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	body := fixture(t)
 	var mu sync.Mutex
 	var gotQuery, gotUA string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		gotQuery, gotUA = r.URL.Query().Get("query"), r.UserAgent()
 		mu.Unlock()
 		w.Header().Set("X-ClickHouse-Server-Display-Name", "wdtest")
 		w.Write(body)
-	}))
+	})))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL)
 	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
@@ -157,10 +157,10 @@ func TestBadAnswersAreNotKept(t *testing.T) {
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
-			bad := httptest.NewServer(h)
+			bad := httptest.NewServer(counted(h))
 			defer bad.Close()
 			var calls atomic.Int32
-			good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(body) }))
+			good := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(body) })))
 			defer good.Close()
 			f, c := newFetcher(t, bad.URL, good.URL)
 			final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
@@ -177,7 +177,7 @@ func TestBadAnswersAreNotKept(t *testing.T) {
 
 func TestEveryServerFailingStops(t *testing.T) {
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "down", 502) }))
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); http.Error(w, "down", 502) })))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL, srv.URL, srv.URL)
 	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
@@ -198,13 +198,13 @@ func TestEveryServerFailingStops(t *testing.T) {
 func TestRetryAfterRestsTheServer(t *testing.T) {
 	body := fixture(t)
 	var limited atomic.Int32
-	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	lim := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limited.Add(1)
 		w.Header().Set("Retry-After", "600")
 		http.Error(w, "slow down", http.StatusTooManyRequests)
-	}))
+	})))
 	defer lim.Close()
-	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	ok := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) })))
 	defer ok.Close()
 	f, c := newFetcher(t, lim.URL, ok.URL)
 	dir := t.TempDir()
@@ -237,7 +237,7 @@ func TestPaceIsTotalAcrossServers(t *testing.T) {
 		mu.Unlock()
 		w.Write(body)
 	})
-	a, b, d := httptest.NewServer(h), httptest.NewServer(h), httptest.NewServer(h)
+	a, b, d := httptest.NewServer(counted(h)), httptest.NewServer(counted(h)), httptest.NewServer(counted(h))
 	defer a.Close()
 	defer b.Close()
 	defer d.Close()
@@ -319,7 +319,7 @@ func TestLocalFailureStops(t *testing.T) {
 	body := fixture(t)
 	var calls atomic.Int32
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(body) })
-	a, b := httptest.NewServer(h), httptest.NewServer(h)
+	a, b := httptest.NewServer(counted(h)), httptest.NewServer(counted(h))
 	defer a.Close()
 	defer b.Close()
 	f, _ := newFetcher(t, a.URL, b.URL)
@@ -390,19 +390,19 @@ func TestRestIsSavedBeforeFailover(t *testing.T) {
 	body := fixture(t)
 	state := filepath.Join(t.TempDir(), "state.json")
 	var sawRest atomic.Bool
-	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	lim := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "900")
 		http.Error(w, "slow down", http.StatusTooManyRequests)
-	}))
+	})))
 	defer lim.Close()
-	ok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ok := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := os.ReadFile(state)
 		var st restState
 		if json.Unmarshal(b, &st) == nil && len(st.RestUntil) == 1 {
 			sawRest.Store(true)
 		}
 		w.Write(body)
-	}))
+	})))
 	defer ok.Close()
 	f, _ := newFetcher(t, lim.URL, ok.URL)
 	f.statePath = state
@@ -420,7 +420,7 @@ func TestLayoutMismatchStops(t *testing.T) {
 	wrong := fixtureFor(t, "noise")
 	var calls atomic.Int32
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.Write(wrong) })
-	a, b := httptest.NewServer(h), httptest.NewServer(h)
+	a, b := httptest.NewServer(counted(h)), httptest.NewServer(counted(h))
 	defer a.Close()
 	defer b.Close()
 	f, _ := newFetcher(t, a.URL, b.URL)
@@ -434,7 +434,7 @@ func TestLayoutMismatchStops(t *testing.T) {
 		t.Fatal("a file in the wrong layout was kept")
 	}
 	// The right layout for its own table is kept.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(wrong) }))
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(wrong) })))
 	defer srv.Close()
 	g, _ := newFetcher(t, srv.URL)
 	if _, err := g.fetchDay(context.Background(), "noise", "2024-01-01", final); err != nil {
@@ -447,7 +447,7 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state.json")
 	ctx, cancel := context.WithCancel(context.Background())
 	release := make(chan struct{})
-	lim := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	lim := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "1200")
 		w.WriteHeader(http.StatusTooManyRequests)
 		w.Write([]byte("slow"))
@@ -456,7 +456,7 @@ func TestRetryAfterKeptOnInterrupt(t *testing.T) {
 		case <-release:
 		case <-r.Context().Done():
 		}
-	}))
+	})))
 	defer lim.Close()
 	defer close(release)
 	go func() {
@@ -546,10 +546,10 @@ func TestStateDir(t *testing.T) {
 func TestPaceSavedCoversConnect(t *testing.T) {
 	saw := make(chan time.Time, 1)
 	var f *fetcher
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		saw <- f.lastStart
 		w.WriteHeader(http.StatusInternalServerError)
-	}))
+	})))
 	defer srv.Close()
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	f = &fetcher{client: srv.Client(), pace: 15 * time.Second, now: func() time.Time { return now }, sleep: sleepCtx}
@@ -566,7 +566,7 @@ func TestPaceSavedCoversConnect(t *testing.T) {
 // A file that appears at the day's path while it is being fetched is never replaced, nor its record.
 func TestNeverReplacesAnArchivedDay(t *testing.T) {
 	body := fixture(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) })))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL)
 	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
@@ -589,7 +589,7 @@ func TestNeverReplacesAnArchivedDay(t *testing.T) {
 // Rows timed outside the day asked for are a bad answer: not kept, and the next server is asked.
 func TestRowsOutsideTheDayRefused(t *testing.T) {
 	body := fixture(t) // timed 2024-01-01
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	srv := httptest.NewServer(counted(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) })))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL)
 	final := filepath.Join(t.TempDir(), "2024-01-02.parquet")
@@ -599,5 +599,140 @@ func TestRowsOutsideTheDayRefused(t *testing.T) {
 	}
 	if _, err := os.Stat(final); err == nil {
 		t.Fatal("kept")
+	}
+}
+
+// counted answers a day-count request with the fixture's 25 rows, and hands every other request
+// to h, so a test of the download sees only download requests.
+func counted(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Query().Get("query"), "SELECT count() ") {
+			w.Write([]byte("25\n"))
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// countServer answers the day count with count and the download with the 25-row fixture, and
+// records which request reached it.
+func countServer(t *testing.T, count string, log *[]string, mu *sync.Mutex) *httptest.Server {
+	body := fixture(t)
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("query")
+		mu.Lock()
+		*log = append(*log, q)
+		mu.Unlock()
+		if strings.HasPrefix(q, "SELECT count() ") {
+			w.Write([]byte(count))
+			return
+		}
+		w.Write(body)
+	}))
+}
+
+// A file with fewer rows than the server counted just before is not the whole day: not kept,
+// and the server rests like any failed answer.
+func TestAFileBelowTheCountIsRefused(t *testing.T) {
+	var mu sync.Mutex
+	var log []string
+	srv := countServer(t, "30\n", &log, &mu)
+	defer srv.Close()
+	f, _ := newFetcher(t, srv.URL)
+	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+	if err == nil || !errors.Is(err, errNoServer) || !strings.Contains(err.Error(), "holds 25 rows; the server counted 30") {
+		t.Fatalf("err %v", err)
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(final)); len(ents) != 0 {
+		t.Fatalf("left behind: %v", ents)
+	}
+	if f.servers[0].restUntil.IsZero() {
+		t.Error("the server was not rested")
+	}
+}
+
+// More rows than counted are spots that arrived between the two requests: the file is kept and
+// both numbers are recorded. Equal is recorded the same way.
+func TestAFileAboveOrAtTheCountIsKeptAndRecorded(t *testing.T) {
+	for count, want := range map[string]int64{"20\n": 20, "25\n": 25} {
+		var mu sync.Mutex
+		var log []string
+		srv := countServer(t, count, &log, &mu)
+		f, _ := newFetcher(t, srv.URL)
+		final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+		rec, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("count %q: %v", count, err)
+		}
+		var side FetchRecord
+		b, _ := os.ReadFile(final + ".fetch.json")
+		if json.Unmarshal(b, &side) != nil || side.Rows != 25 || side.ServerRows == nil || *side.ServerRows != want ||
+			rec.ServerRows == nil || *rec.ServerRows != want || side.CountedAt == "" {
+			t.Errorf("count %q: record %s", count, b)
+		}
+	}
+}
+
+// The count answer is a number and nothing else; anything else is a failed answer.
+func TestACountThatIsNotACountIsRefused(t *testing.T) {
+	for _, answer := range []string{"", "\n", "abc\n", "25\n26\n", "-1\n", "25 rows\n", strings.Repeat("9", 70) + "\n"} {
+		var mu sync.Mutex
+		var log []string
+		srv := countServer(t, answer, &log, &mu)
+		f, _ := newFetcher(t, srv.URL)
+		final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+		_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
+		srv.Close()
+		if err == nil || !strings.Contains(err.Error(), "counting the day") {
+			t.Errorf("count answer %q: %v", answer, err)
+		}
+		if _, err := os.Stat(final); err == nil {
+			t.Errorf("count answer %q: the file was kept", answer)
+		}
+		mu.Lock()
+		n := len(log)
+		mu.Unlock()
+		if n != 1 {
+			t.Errorf("count answer %q: %d requests, want the count alone (no download after a bad count)", answer, n)
+		}
+	}
+}
+
+// The count and the download go to the same server, the count first, the pace between them.
+func TestCountThenDownloadSameServerPaced(t *testing.T) {
+	var mu sync.Mutex
+	var logA, logB []string
+	a := countServer(t, "25\n", &logA, &mu)
+	b := countServer(t, "25\n", &logB, &mu)
+	defer a.Close()
+	defer b.Close()
+	f, c := newFetcher(t, a.URL, b.URL)
+	for i := 0; i < 2; i++ { // the fixture's day, once from each server in rotation
+		if _, err := f.fetchDay(context.Background(), "spots", "2024-01-01", filepath.Join(t.TempDir(), "2024-01-01.parquet")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for name, l := range map[string][]string{"a": logA, "b": logB} {
+		if len(l) != 2 || !strings.HasPrefix(l[0], "SELECT count() FROM wsprdaemon.spots") || !strings.HasPrefix(l[1], "SELECT * FROM wsprdaemon.spots") {
+			t.Errorf("server %s got %q, want one count then its download", name, l)
+		}
+		if len(l) == 2 && l[0][len("SELECT count() "):strings.Index(l[0], " FORMAT")] != l[1][len("SELECT * "):strings.Index(l[1], " FORMAT")] {
+			t.Errorf("server %s: the count and the download ask about different rows:\n%s\n%s", name, l[0], l[1])
+		}
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var paced int
+	for _, d := range c.slept {
+		if d >= minPace-stateSlack-connectBound {
+			paced++
+		}
+	}
+	if paced < 3 {
+		t.Errorf("slept %v: want the pace before each of the 3 requests after the first", c.slept)
 	}
 }

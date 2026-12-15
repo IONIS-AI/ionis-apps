@@ -74,6 +74,7 @@ Every data source follows a paired **download → ingest** pattern. Downloaders 
 | Source | Downloader | Ingester | Watermark Table |
 |--------|-----------|----------|-----------------|
 | WSPR | `wspr-live-download` | `wspr-live-ingest` | `wspr.ingest_log` |
+| WsprDaemon | `wsprdaemon-download` | `wsprdaemon-ingest` | `wspr.wsprdaemon_ingest_log` (run together by `wsprdaemon-refresh.timer`) |
 | RBN | `rbn-download` | `rbn-ingest` | `rbn.ingest_log` |
 | Contest | `contest-download` | `contest-ingest` | `contest.ingest_log` |
 | PSKR | `pskr-capture` | `pskr-capture-ingest` | `pskr.capture_ingest_log` |
