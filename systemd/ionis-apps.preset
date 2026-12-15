@@ -19,6 +19,7 @@ enable solar-versions.timer
 enable goes-xrs-refresh.timer
 enable wspr-live-download.timer
 enable wspr-live-ingest.timer
+enable wsprdaemon-refresh.timer
 enable rbn-download.timer
 enable rbn-ingest.timer
 enable pskr-capture.service
