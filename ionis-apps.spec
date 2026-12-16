@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.23.0
+Version:        4.24.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,16 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.24.0-1
+- pskr-capture-ingest -standby <folder beside the capture root> (#78:C13): loads a standby
+  capture's files, only messages whose sq the table lacks, under file_path ../<folder>/<path>;
+  the rest counted in the load log's rejects (in_capture_already, standby_event, no_sq), so
+  rows_read balances. A file loads once the main capture is loaded 30 minutes past it and no
+  unloaded main file could overlap it; one at a time, in path order. A standby file cut short
+  fails the run. pskr-capture-ingest.service runs the standby pass after the normal one, on
+  ${IONIS_PSKR_DATA_DIR}/capture-standby ("nothing to load" when it is absent)
+- pskr-capture-ingest: one load per table at a time (flock in /tmp); a capture root that is a
+  link is resolved, no longer walked as empty
 * Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.23.0-1
 - contest-download fetches only what the CQ/ARRL public-log listings added (#78:C10): years from
   the sites' own links, the newest two published years' listings re-read each run (-refresh for
