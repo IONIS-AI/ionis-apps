@@ -164,8 +164,9 @@ func TestStandbyAllHeld(t *testing.T) {
 	}
 }
 
-// A main capture file not yet loaded holds back a standby file reaching its start, whatever later
-// rows the table has (a crashed .partial waits two hours while later hours load).
+// A main capture file not yet loaded holds back a standby file it could overlap, whatever later
+// rows the table has (a crashed .partial waits two hours while later hours load); one that can't
+// overlap doesn't.
 func TestUnloadedMainFileHoldsStandbyBack(t *testing.T) {
 	if got := captureStart("2026/12/10/capture-112635.jsonl.gz.partial"); !got.Equal(time.Date(2026, 12, 10, 11, 26, 35, 0, time.UTC)) {
 		t.Fatalf("start %v", got)
@@ -173,16 +174,42 @@ func TestUnloadedMainFileHoldsStandbyBack(t *testing.T) {
 	if !captureStart("odd-name.jsonl.gz").IsZero() {
 		t.Error("an unparsed name has a start")
 	}
+	at := func(h, m int) time.Time { return time.Date(2026, 12, 10, h, m, 0, 0, time.UTC) }
 	unloaded := []string{"2026/12/10/capture-112635.jsonl.gz.partial", "2026/12/10/capture-122635.jsonl.gz.partial"}
-	end := time.Date(2026, 12, 10, 11, 28, 0, 0, time.UTC)
-	if u, ok := unloadedBefore(unloaded, end); !ok || u != unloaded[0] {
+	if u, ok := unloadedOverlapping(unloaded, at(11, 20), at(11, 28)); !ok || u != unloaded[0] {
 		t.Errorf("not held back: %v %v", u, ok)
 	}
-	if _, ok := unloadedBefore(unloaded, time.Date(2026, 12, 10, 11, 20, 0, 0, time.UTC)); ok {
+	if _, ok := unloadedOverlapping(unloaded, at(11, 0), at(11, 20)); ok {
 		t.Error("held back by a file starting after it")
 	}
-	if _, ok := unloadedBefore([]string{"odd-name.jsonl.gz"}, end); !ok {
+	if _, ok := unloadedOverlapping([]string{"2026/11/20/capture-010000.jsonl.gz.partial"}, at(11, 20), at(11, 28)); ok {
+		t.Error("held back by a file weeks earlier")
+	}
+	if _, ok := unloadedOverlapping([]string{"2026/12/10/capture-093000.jsonl.gz.partial"}, at(11, 20), at(11, 28)); !ok {
+		t.Error("not held back by a file that can run into it")
+	}
+	if _, ok := unloadedOverlapping([]string{"odd-name.jsonl.gz"}, at(11, 20), at(11, 28)); !ok {
 		t.Error("an unparsed name doesn't hold back")
+	}
+}
+
+// A message with no rx widens the span to its whole file; with no time in the name, no span.
+func TestNoRxWidensToTheFile(t *testing.T) {
+	q, r := uint64(1), time.Date(2026, 12, 10, 11, 5, 0, 0, time.UTC)
+	q2 := uint64(2)
+	s := spanOf([]row{{sq: &q, rx: &r}, {sq: &q2}})
+	if s.noRx != 1 {
+		t.Fatalf("%+v", s)
+	}
+	w, ok := widenForNoRx(s, "../capture-standby/m/2026/12/10/capture-110000.jsonl.gz")
+	if !ok || !w.firstRx.Equal(time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)) || !w.lastRx.Equal(time.Date(2026, 12, 10, 13, 0, 0, 0, time.UTC)) {
+		t.Errorf("%v %+v", ok, w)
+	}
+	if _, ok := widenForNoRx(s, "../capture-standby/odd.jsonl.gz"); ok {
+		t.Error("a span with no time")
+	}
+	if w, ok := widenForNoRx(spanOf([]row{{sq: &q, rx: &r}}), "x"); !ok || !w.lastRx.Equal(r) {
+		t.Error("widened with every rx readable")
 	}
 }
 
@@ -230,14 +257,6 @@ func TestLoadLockIsExclusive(t *testing.T) {
 		t.Fatalf("not released: %v", err)
 	}
 	again()
-}
-
-func TestSpanWithoutRx(t *testing.T) {
-	q := uint64(7)
-	s := spanOf([]row{{sq: &q}})
-	if s.messages != 1 || !s.lastRx.IsZero() {
-		t.Errorf("%+v", s)
-	}
 }
 
 // The lock in /tmp works across accounts: a lock file made by one account (a hand run) is taken
