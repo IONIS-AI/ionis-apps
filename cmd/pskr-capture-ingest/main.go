@@ -371,6 +371,14 @@ func main() {
 		}
 		root = filepath.Join(d, "capture")
 	}
+	// The capture root as a real folder: a walk does not enter a root that is a link, so a linked
+	// root would read as no files at all, and with -standby as no unloaded main file.
+	if r, err := filepath.EvalSymlinks(root); err != nil {
+		fmt.Fprintf(os.Stderr, "capture root %s: %v -- nothing loaded\n", root, err)
+		os.Exit(1)
+	} else {
+		root = r
+	}
 	chHost, err := common.ResolvePath(*host, "IONIS_CH_HOST", "host", "ClickHouse endpoint")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

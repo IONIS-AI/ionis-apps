@@ -311,3 +311,13 @@ func TestLoadLockAcrossAccounts(t *testing.T) {
 		t.Fatalf("PSKR_LOCK_ROLE=%q: make or take", role)
 	}
 }
+
+// Only the key "sq" exactly, as ClickHouse reads it.
+func TestSqKeyIsExact(t *testing.T) {
+	if _, ok := sqOf(row{payloadText: `{ "SQ": 5 }`}); ok {
+		t.Error("read SQ as sq")
+	}
+	if _, ok := sqOf(row{payloadText: `{ "sq": "5" }`}); ok {
+		t.Error("read a string as sq")
+	}
+}

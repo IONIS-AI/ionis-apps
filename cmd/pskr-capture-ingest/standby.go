@@ -50,11 +50,12 @@ func lockLoad(table string) (func(), error) {
 	return func() { f.Close() }, nil
 }
 
-// skew widens "past the standby file's end" for the two machines' clocks and for writes queued
-// behind a file's rotation: the main capture must be loaded this far beyond the last standby
-// message. Both clocks are NTP-set, so seconds apart; ten minutes is far more than that, and only
-// delays a standby load.
-const skew = 10 * time.Minute
+// skew is how far apart the two machines' receive times for one message may be (their clocks, and
+// writes queued behind a file's rotation). One bound for every time comparison of a standby file:
+// the main capture must be loaded this far past it, an unloaded main file this close to it holds
+// it back, and the table's sq are looked up this far either side. Both clocks are NTP-set, so
+// seconds apart; 30 minutes is far more, and only delays a standby load.
+const skew = 30 * time.Minute
 
 // captureFile reports whether a file name is a capture hour, closed or being written: the one
 // rule for both walks, so a stray name neither loads nor holds a standby file back.
@@ -81,13 +82,15 @@ func sqOf(r row) (uint64, bool) {
 	if r.payloadText == "" {
 		return 0, false
 	}
-	var p struct {
-		Sq *uint64 `json:"sq"`
-	}
-	if json.Unmarshal([]byte(r.payloadText), &p) != nil || p.Sq == nil {
+	// The key "sq" exactly, as ClickHouse's JSONExtract and the payload parser read it (a struct
+	// tag would also take "SQ"), and only a whole number. JSONExtract also takes "5" or 5.0; where
+	// they differ this finds no sq, and the line is left out (no_sq), never loaded twice.
+	var p map[string]json.RawMessage
+	var q uint64
+	if json.Unmarshal([]byte(r.payloadText), &p) != nil || p["sq"] == nil || json.Unmarshal(p["sq"], &q) != nil {
 		return 0, false
 	}
-	return *p.Sq, true
+	return q, true
 }
 
 // standbySpan is what a standby file covers: its messages' sq range and receive times.
@@ -218,10 +221,10 @@ func mainCaptureReaches(ctx context.Context, conn *ch.Client, table string, t ti
 }
 
 // sqsHeld returns the sq values the table holds in [lo, hi] (from the column, or for a payload
-// kept as text, from inside it, as sqOf reads it), among rows received within a day of
-// [from, to] or with no rx (an unreadable time, sq still read): the table is partitioned by month of rx and not ordered by sq, so the time bound is
-// what keeps this from reading the whole archive's sq column. A day is far wider than any delay
-// between a message's sq and its receipt.
+// kept as text, from inside it, as sqOf reads it), among rows received within skew of [from, to]
+// or with no rx (an unreadable time, sq still read): the table is partitioned by month of rx and
+// not ordered by sq, so the time bound is what keeps this from reading the whole archive's sq
+// column.
 func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, from, to time.Time) (map[uint64]bool, error) {
 	have := map[uint64]bool{}
 	var col proto.ColUInt64
@@ -229,7 +232,7 @@ func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, 
 	err := conn.Do(ctx, ch.Query{
 		Body: fmt.Sprintf("SELECT assumeNotNull(q) AS sq FROM (SELECT ifNull(sq, if(payload_text = '', NULL, JSONExtract(payload_text, 'sq', 'Nullable(UInt64)'))) AS q FROM %s WHERE rx IS NULL OR rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')}) WHERE q BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
 		Parameters: []proto.Parameter{chparam.String("lo", fmt.Sprint(lo)), chparam.String("hi", fmt.Sprint(hi)),
-			chparam.String("from", ts(from.Add(-24*time.Hour))), chparam.String("to", ts(to.Add(24*time.Hour)))},
+			chparam.String("from", ts(from.Add(-skew))), chparam.String("to", ts(to.Add(skew)))},
 		Result: proto.Results{{Name: "sq", Data: &col}},
 		OnResult: func(ctx context.Context, b proto.Block) error {
 			for i := 0; i < col.Rows(); i++ {
