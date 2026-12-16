@@ -329,7 +329,7 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "Download and parse only, skip insert")
 	httpTimeout := flag.Int("timeout", 60, "HTTP timeout in seconds")
 	rawFlag := flag.String("raw-dir", "", "Directory that keeps every response as received (default $IONIS_SOLAR_DATA_DIR/dscovr-rtsw)")
-	repairF := flag.Bool("null-false-zeros", false, "One-off (#78:C6): report rows written before 4.4.0 that hold a null stored as 0; with -apply, back them up to <raw-dir>/history/ and restore NULL. Downloads nothing")
+	repairF := flag.Bool("null-false-zeros", false, "One-off (#78:C6): report rows written before 4.4.0 that hold a null stored as 0; with -apply, back them up to <raw-dir>/history/false-zeros-<run>/ and restore NULL. Downloads nothing")
 	applyF := flag.Bool("apply", false, "With -null-false-zeros: write the backup and the corrected rows")
 	dbF := flag.String("db", "solar", "With -null-false-zeros: the database holding dscovr (a scratch copy for a proof)")
 
