@@ -149,7 +149,11 @@ func reconcileFolder(d string, r *reconRow, loaded, onDisk map[string]bool) erro
 	disk := map[string]bool{} // lower-case call
 	for _, e := range ents {
 		n := e.Name()
-		if !e.Type().IsRegular() || !strings.HasSuffix(strings.ToLower(n), ".log") || strings.EqualFold(n, "download.log") {
+		if !strings.HasSuffix(strings.ToLower(n), ".log") || strings.EqualFold(n, "download.log") {
+			continue
+		}
+		// What the loader takes: a regular file, or a link to one (discoverFiles follows it).
+		if fi, err := os.Stat(filepath.Join(d, n)); err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
 		call := strings.ToLower(strings.TrimSuffix(n, filepath.Ext(n)))
@@ -212,7 +216,8 @@ func arrivedFiles(path string) (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	for i, ln := range strings.Split(string(b), "\n") {
+	lines := strings.Split(string(b), "\n")
+	for i, ln := range lines[:len(lines)-1] { // the last is unterminated, or empty
 		f := strings.Split(ln, "\t")
 		// A whole line only (six fields, a 64-digit hash), as contest-download reads it.
 		if i > 0 && len(f) == 6 && f[0] != "" && len(f[2]) == 64 && strings.Trim(f[2], "0123456789abcdef") == "" {

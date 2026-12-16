@@ -64,7 +64,7 @@ func TestOnlyTheNewestTwoPublishedYearsAreReadEveryRun(t *testing.T) {
 	}
 }
 
-// Every request through the client is spaced, a redirect hop included.
+// Every request through the client is spaced; a redirect is answered, not followed.
 func TestEveryRequestIsPaced(t *testing.T) {
 	var at []time.Time
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -86,8 +86,8 @@ func TestEveryRequestIsPaced(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
-	if len(at) != 3 {
-		t.Fatalf("%d requests", len(at))
+	if len(at) != 2 {
+		t.Fatalf("%d requests: the redirect was followed", len(at))
 	}
 	for i := 1; i < len(at); i++ {
 		if gap := at[i].Sub(at[i-1]); gap < 45*time.Millisecond {
@@ -256,14 +256,10 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 	}
 }
 
-// A redirect is followed only within the host first asked: another host's wait and spacing are
-// not tracked by this run.
-func TestRedirectsStayOnTheHost(t *testing.T) {
+// No redirect is followed, and none puts its Location in an error.
+func TestNoRedirectIsFollowed(t *testing.T) {
 	via := []*http.Request{httptest.NewRequest("GET", "https://cqww.com/publiclogs/", nil)}
-	if err := sameHostRedirects(httptest.NewRequest("GET", "https://cqww.com/publiclogs/x/", nil), via); err != nil {
-		t.Errorf("same host: %v", err)
-	}
-	for _, to := range []string{"https://mirror.example/publiclogs/", "http://cqww.com/publiclogs/"} {
+	for _, to := range []string{"https://cqww.com/publiclogs/x/", "https://mirror.example/publiclogs/", "http://cqww.com/publiclogs/"} {
 		if err := sameHostRedirects(httptest.NewRequest("GET", to, nil), via); !errors.Is(err, http.ErrUseLastResponse) {
 			t.Errorf("%s: %v", to, err)
 		}
@@ -300,13 +296,35 @@ func TestAWaitIsSavedAtOnce(t *testing.T) {
 // A line cut short is ended before the next is appended, and is not read as a record.
 func TestACutShortLineIsNotARecord(t *testing.T) {
 	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, arrivalFile), []byte(arrivalHeader+"k1abc.log\t83\t1c13"), 0o664)
+	// Cut inside the note: six fields and a whole hash, but no line end.
+	os.WriteFile(filepath.Join(dir, arrivalFile), []byte(arrivalHeader+"k1abc.log\t83\t"+strings.Repeat("a", 64)+"\t\tu\trecorded 2026"), 0o664)
+	if rec, _ := recorded(dir); rec["k1abc.log"] {
+		t.Error("an unterminated line read as a record")
+	}
 	if err := recordArrival(dir, arrival{File: "w1aw.log", Bytes: 1, SHA256: strings.Repeat("c", 64), FetchedAt: time.Now(), URL: "u"}); err != nil {
 		t.Fatal(err)
 	}
 	rec, _ := recorded(dir)
 	if rec["k1abc.log"] || !rec["w1aw.log"] {
 		t.Errorf("%v", rec)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, arrivalFile)); strings.Contains(string(b), "k1abc") {
+		t.Errorf("the fragment was kept:\n%s", b)
+	}
+}
+
+// A 404 is not asked again until the folder's listing is read again.
+func TestA404IsRememberedUntilTheListingIsReadAgain(t *testing.T) {
+	dir := t.TempDir()
+	noteNotServed(dir, "gone.log")
+	if k, _ := notServedNames(dir, false); !k["gone.log"] {
+		t.Error("forgotten while the listing is unchanged")
+	}
+	if k, _ := notServedNames(dir, true); len(k) != 0 {
+		t.Error("kept after the listing was read again")
+	}
+	if k, _ := notServedNames(dir, false); len(k) != 0 {
+		t.Error("not forgotten for good")
 	}
 }
 
