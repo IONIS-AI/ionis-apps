@@ -354,6 +354,9 @@ func main() {
 
 	// -apply and -db belong to -null-false-zeros: alone they would be ignored, and a command meant
 	// for a scratch copy would ingest into the live table.
+	if flag.NArg() > 0 { // the flag parser stops at the first: any after it would be ignored
+		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
+	}
 	if !*repairF {
 		flag.Visit(func(f *flag.Flag) {
 			if f.Name == "apply" || f.Name == "db" {
