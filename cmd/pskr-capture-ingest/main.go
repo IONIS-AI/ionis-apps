@@ -389,10 +389,15 @@ func main() {
 			os.Exit(1)
 		}
 		// No standby folder is the usual state: no shift has happened. Anything else unreadable is
-		// an error, as for the capture root.
-		if _, err := os.Stat(walkRoot); errors.Is(err, fs.ErrNotExist) {
+		// an error, as for the capture root. A link is refused: the walk would not enter it.
+		fi, err := os.Lstat(walkRoot)
+		if errors.Is(err, fs.ErrNotExist) {
 			fmt.Printf("pskr-capture-ingest v%s\n  no standby folder %s: nothing to load\n", Version, walkRoot)
 			return
+		}
+		if err != nil || !fi.IsDir() {
+			fmt.Fprintf(os.Stderr, "-standby %s must be a folder, not a link or a file (%v)\n", walkRoot, err)
+			os.Exit(1)
 		}
 		// A sibling of the capture root, so the two walks never meet and every standby path is
 		// "../<folder>/...".
@@ -401,6 +406,14 @@ func main() {
 			os.Exit(1)
 		}
 	}
+	// One load at a time per table, a standby load or not: two runs could each find a file (or a
+	// standby message) missing and both load it.
+	unlock, err := lockLoad(*table)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer unlock()
 	fmt.Printf("pskr-capture-ingest v%s\n  %s -> %s\n", Version, walkRoot, *table)
 	ctx := context.Background()
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)

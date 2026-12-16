@@ -20,13 +20,35 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
 	"github.com/ClickHouse/ch-go/proto"
 
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
+	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
+
+// lockLoad takes the load lock for a table, without waiting. In /tmp, as the other loaders' are,
+// keyed by the table name alone.
+func lockLoad(table string) (func(), error) {
+	p := filepath.Join("/tmp", "pskr-capture-ingest-"+strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' {
+			return r
+		}
+		return '-'
+	}, table)+".lock")
+	f, err := common.OpenLock(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another pskr-capture-ingest run holds %s -- nothing loaded", p)
+	}
+	return func() { f.Close() }, nil
+}
 
 // skew widens "past the standby file's end" for the two machines' clocks and for writes queued
 // behind a file's rotation: the main capture must be loaded this far beyond the last standby
@@ -163,7 +185,7 @@ func mainCaptureReaches(ctx context.Context, conn *ch.Client, table string, t ti
 
 // sqsHeld returns the sq values the table holds in [lo, hi] (from the column, or for a payload
 // kept as text, from inside it, as sqOf reads it), among rows received within a day of
-// [from, to]: the table is partitioned by month of rx and not ordered by sq, so the time bound is
+// [from, to] or with no rx (an unreadable time, sq still read): the table is partitioned by month of rx and not ordered by sq, so the time bound is
 // what keeps this from reading the whole archive's sq column. A day is far wider than any delay
 // between a message's sq and its receipt.
 func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, from, to time.Time) (map[uint64]bool, error) {
@@ -171,7 +193,7 @@ func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, 
 	var col proto.ColUInt64
 	ts := func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05.000000000") }
 	err := conn.Do(ctx, ch.Query{
-		Body: fmt.Sprintf("SELECT assumeNotNull(q) AS sq FROM (SELECT ifNull(sq, if(payload_text = '', NULL, JSONExtract(payload_text, 'sq', 'Nullable(UInt64)'))) AS q FROM %s WHERE rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')}) WHERE q BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
+		Body: fmt.Sprintf("SELECT assumeNotNull(q) AS sq FROM (SELECT ifNull(sq, if(payload_text = '', NULL, JSONExtract(payload_text, 'sq', 'Nullable(UInt64)'))) AS q FROM %s WHERE rx IS NULL OR rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')}) WHERE q BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
 		Parameters: []proto.Parameter{chparam.String("lo", fmt.Sprint(lo)), chparam.String("hi", fmt.Sprint(hi)),
 			chparam.String("from", ts(from.Add(-24*time.Hour))), chparam.String("to", ts(to.Add(24*time.Hour)))},
 		Result: proto.Results{{Name: "sq", Data: &col}},
