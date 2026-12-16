@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // A real message line as pskr-capture wrote it on 2026-09-26.
@@ -108,5 +110,56 @@ func TestTimeOutOfRangeKept(t *testing.T) {
 	r = parseLine(1, []byte(`{"rx":"2026-11-20T13:34:02Z","topic":"x","payload":{"t":4294967296}}`))
 	if r.t != nil || r.extra["t"] != "4294967296" {
 		t.Errorf("t %v extra %v, want NULL and the value in extra", r.t, r.extra)
+	}
+}
+
+func msg(sq uint64, rx time.Time) row {
+	return row{sq: &sq, rx: &rx}
+}
+
+// A standby file loads only messages the table lacks; its events, lines without sq, and repeats
+// within it are counted, so read = loaded + rejected.
+func TestStandbySelection(t *testing.T) {
+	at := time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC)
+	rows := []row{
+		{event: "connected"},
+		msg(100, at), msg(101, at.Add(time.Second)), msg(102, at.Add(2*time.Second)),
+		msg(101, at.Add(3*time.Second)), // a repeat within the file
+		{parseErr: "bad json"},          // no sq
+		msg(105, at.Add(9*time.Second)),
+		{event: "stopped"},
+	}
+	span := spanOf(rows)
+	if span.minSq != 100 || span.maxSq != 105 || span.messages != 5 || !span.lastRx.Equal(at.Add(9*time.Second)) {
+		t.Fatalf("span %+v", span)
+	}
+	keep, rejects := selectStandby(rows, map[uint64]bool{100: true, 105: true})
+	var got []uint64
+	for _, k := range keep {
+		got = append(got, *k.sq)
+	}
+	if fmt.Sprint(got) != "[101 102]" {
+		t.Errorf("kept %v", got)
+	}
+	if rejects[rejectInCapture] != 3 || rejects[rejectEvent] != 2 || rejects[rejectNoSq] != 1 {
+		t.Errorf("rejects %v", rejects)
+	}
+	var n uint64
+	for _, v := range rejects {
+		n += v
+	}
+	if int(n)+len(keep) != len(rows) {
+		t.Errorf("read %d != loaded %d + rejected %d", len(rows), len(keep), n)
+	}
+}
+
+func TestStandbyAllHeld(t *testing.T) {
+	at := time.Now()
+	keep, rejects := selectStandby([]row{msg(1, at), msg(2, at)}, map[uint64]bool{1: true, 2: true})
+	if len(keep) != 0 || rejects[rejectInCapture] != 2 {
+		t.Errorf("%v %v", keep, rejects)
+	}
+	if s := spanOf([]row{{event: "connected"}}); s.messages != 0 {
+		t.Errorf("events make a span: %+v", s)
 	}
 }
