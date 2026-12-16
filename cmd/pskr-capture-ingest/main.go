@@ -591,6 +591,17 @@ func main() {
 		keep, rejects := r.rows, map[string]uint64{} // one row per line, nothing rejected: read = loaded
 		if *standby != "" {
 			span := spanOf(r.rows)
+			if span.messages > 0 && span.lastRx.IsZero() {
+				// No message with a readable rx: the window comes from the file's name, an hour's
+				// file given two hours. A name that doesn't say leaves no window to check in.
+				start := captureStart(r.rel)
+				if start.IsZero() {
+					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: no rx in it and no time in its name -- no window to check for duplicates\n", r.rel)
+					unchecked++
+					continue
+				}
+				span.firstRx, span.lastRx = start, start.Add(2*time.Hour)
+			}
 			if span.messages > 0 {
 				reached, err := mainCaptureReaches(ctx, conn, *table, span.lastRx.Add(skew))
 				if err != nil {

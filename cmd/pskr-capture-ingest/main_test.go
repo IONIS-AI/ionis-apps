@@ -231,3 +231,11 @@ func TestLoadLockIsExclusive(t *testing.T) {
 	}
 	again()
 }
+
+func TestSpanWithoutRx(t *testing.T) {
+	q := uint64(7)
+	s := spanOf([]row{{sq: &q}})
+	if s.messages != 1 || !s.lastRx.IsZero() {
+		t.Errorf("%+v", s)
+	}
+}
