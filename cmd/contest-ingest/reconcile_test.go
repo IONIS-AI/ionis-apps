@@ -32,7 +32,7 @@ func TestReconcileShowsEveryGap(t *testing.T) {
 		t.Fatal(rows, err)
 	}
 	arrl, wpx, cq := rows[0], rows[1], rows[2] // sorted: arrl-dx-cw, cq-wpx, cq-ww
-	if wpx.Folder != "2010ph" || wpx.Loaded != 1 || wpx.LoadedGone != 1 || wpx.OnDisk != 0 {
+	if wpx.Folder != "2010ph" || wpx.Loaded != 1 || wpx.LoadedGone != 1 || wpx.OnDisk != 0 || !wpx.NoListing {
 		t.Errorf("a loaded folder gone from disk: %+v", wpx)
 	}
 	if arrl.Listed != 1 || arrl.OnDisk != 1 || arrl.Loaded != 1 || arrl.NotDownloaded+arrl.NotLoaded+arrl.NotListed != 0 {
@@ -77,7 +77,7 @@ func TestOneLoaderAtATime(t *testing.T) {
 
 func TestTheLoadLockIsPerTable(t *testing.T) {
 	a := ingestLockPath("contest.bronze")
-	if a != filepath.Join(os.TempDir(), "contest-ingest-contest.bronze.lock") {
+	if a != "/tmp/contest-ingest-contest.bronze.lock" {
 		t.Error(a)
 	}
 	if a == ingestLockPath("contest.bronze_reload") {
@@ -85,5 +85,22 @@ func TestTheLoadLockIsPerTable(t *testing.T) {
 	}
 	if strings.Contains(ingestLockPath("../../etc/x"), "/../") {
 		t.Error("a name made a path")
+	}
+}
+
+// A folder with no saved listing shows "?", not zero, and its logs aren't called unlisted.
+func TestNoListingIsUnknownNotEmpty(t *testing.T) {
+	root := t.TempDir()
+	d := filepath.Join(root, "cq-ww", "2027cw")
+	os.MkdirAll(d, 0o755)
+	os.WriteFile(filepath.Join(d, "k1abc.log"), []byte("x"), 0o644)
+	rows, err := reconcileTree(root, nil)
+	if err != nil || len(rows) != 1 || !rows[0].NoListing || rows[0].NotListed != 0 {
+		t.Fatal(rows, err)
+	}
+	var out bytes.Buffer
+	printReconcile(&out, rows, 10)
+	if !strings.Contains(out.String(), "no listing saved") || strings.Contains(out.String(), "not listed:") {
+		t.Errorf("%s", out.String())
 	}
 }

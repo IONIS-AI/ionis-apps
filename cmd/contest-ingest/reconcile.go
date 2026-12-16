@@ -31,7 +31,8 @@ func ingestLockPath(table string) string {
 		}
 		return '_'
 	}, table)
-	return filepath.Join(os.TempDir(), "contest-ingest-"+key+".lock")
+	// /tmp itself, not os.TempDir(): TMPDIR differs between accounts and would split the lock.
+	return filepath.Join("/tmp", "contest-ingest-"+key+".lock")
 }
 
 // lockIngest takes the load lock at p, without waiting.
@@ -49,6 +50,7 @@ func lockIngest(p string) (func(), error) {
 
 type reconRow struct {
 	Contest, Folder                     string
+	NoListing                           bool // no manifest.txt: listing unknown, not empty
 	Listed, OnDisk, Loaded              int
 	NotDownloaded, NotLoaded, NotListed int
 	LoadedGone                          int // in the load log, no longer on disk
@@ -104,7 +106,12 @@ func reconcileTree(root string, loaded map[string]bool) ([]reconRow, error) {
 		}
 		dir, file := path.Split(p)
 		contest, folder := path.Split(strings.TrimSuffix(dir, "/"))
+		k := strings.TrimSuffix(contest, "/") + "/" + folder
+		fresh := rows[k] == nil
 		r := get(strings.TrimSuffix(contest, "/"), folder)
+		if fresh {
+			r.NoListing = true // the folder itself is gone, its listing with it
+		}
 		r.loadedGone = append(r.loadedGone, file)
 	}
 	var out []reconRow
@@ -127,6 +134,9 @@ func reconcileFolder(d string, r *reconRow, loaded, onDisk map[string]bool) erro
 	listed, err := listedCalls(filepath.Join(d, "manifest.txt"))
 	if err != nil {
 		return err
+	}
+	if _, err := os.Stat(filepath.Join(d, "manifest.txt")); os.IsNotExist(err) {
+		r.NoListing = true
 	}
 	arrived, err := arrivedFiles(filepath.Join(d, "fetched.tsv"))
 	if err != nil {
@@ -152,7 +162,7 @@ func reconcileFolder(d string, r *reconRow, loaded, onDisk map[string]bool) erro
 		} else {
 			r.notLoaded = append(r.notLoaded, n)
 		}
-		if !listed[call] {
+		if !r.NoListing && !listed[call] {
 			r.notListed = append(r.notListed, n)
 		}
 		if !arrived[n] {
@@ -219,10 +229,14 @@ func printReconcile(w io.Writer, rows []reconRow, names int) {
 	var t reconRow
 	for _, r := range rows {
 		mark := ""
-		if r.NotDownloaded+r.NotLoaded+r.NotListed+r.LoadedGone > 0 {
+		if r.NotDownloaded+r.NotLoaded+r.NotListed+r.LoadedGone > 0 || r.NoListing {
 			mark = "  <"
 		}
-		fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d %8d%s\n", r.Contest, r.Folder, r.Listed, r.OnDisk, r.Loaded, r.NotDownloaded, r.NotLoaded, r.NotListed, r.LoadedGone, r.NoArrival, mark)
+		listed, notDL, unlisted := fmt.Sprint(r.Listed), fmt.Sprint(r.NotDownloaded), fmt.Sprint(r.NotListed)
+		if r.NoListing {
+			listed, notDL, unlisted, mark = "?", "?", "?", "  < no listing saved"
+		}
+		fmt.Fprintf(w, "%-12s %-8s %8s %8d %8d %8s %8d %8s %8d %8d%s\n", r.Contest, r.Folder, listed, r.OnDisk, r.Loaded, notDL, r.NotLoaded, unlisted, r.LoadedGone, r.NoArrival, mark)
 		t.Listed += r.Listed
 		t.OnDisk += r.OnDisk
 		t.Loaded += r.Loaded
@@ -233,7 +247,8 @@ func printReconcile(w io.Writer, rows []reconRow, names int) {
 		t.NoArrival += r.NoArrival
 	}
 	fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d %8d\n", "total", "", t.Listed, t.OnDisk, t.Loaded, t.NotDownloaded, t.NotLoaded, t.NotListed, t.LoadedGone, t.NoArrival)
-	fmt.Fprintln(w, "\nnot_dl: listed by the site, not on disk · not_ld: on disk, not in the load log · unlisted: on disk, not in the listing · ld_gone: in the load log, not on disk · no_rec: no fetched.tsv line")
+	fmt.Fprintln(w, "\n?: no listing saved for that folder, so what the site lists is unknown (not counted in the totals)")
+	fmt.Fprintln(w, "not_dl: listed by the site, not on disk · not_ld: on disk, not in the load log · unlisted: on disk, not in the listing · ld_gone: in the load log, not on disk · no_rec: no fetched.tsv line")
 	for _, r := range rows {
 		for _, g := range []struct {
 			what  string

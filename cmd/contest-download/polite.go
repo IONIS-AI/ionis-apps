@@ -56,17 +56,37 @@ const recentYears = 2
 // Year discovery from the site's own links
 // ---------------------------------------------------------------------------------------------
 
-var yearLinkRe = regexp.MustCompile(`href=['"]([0-9]{4})(ph|cw)?/['"]`)
+var (
+	hrefRe     = regexp.MustCompile(`href=['"]([^'"]+)['"]`)
+	yearPathRe = regexp.MustCompile(`^([0-9]{4})(ph|cw)?/$`)
+)
 
-// cqFolders reads the year folders a CQ public-logs page links: <yyyy><mode>/ for a series with
-// modes, <yyyy>/ for one without. Links of the other shape, or of a mode the series doesn't have,
-// are ignored. Sorted, newest last.
+// cqFolders reads the year folders a CQ public-logs page (at c.BaseURL) links: <yyyy><mode>/ for
+// a series with modes, <yyyy>/ for one without, however the link is spelled, so long as it
+// resolves to a folder directly under the page on the same site. Links of another shape, or of a
+// mode the series doesn't have, are ignored. Sorted, newest last.
 func cqFolders(page []byte, c Contest) []workDir {
+	base, err := url.Parse(c.BaseURL)
+	if err != nil {
+		return nil
+	}
 	seen := map[string]bool{}
 	var out []workDir
-	for _, m := range yearLinkRe.FindAllSubmatch(page, -1) {
-		y, _ := strconv.Atoi(string(m[1]))
-		mode := string(m[2])
+	for _, h := range hrefRe.FindAllSubmatch(page, -1) {
+		ref, err := url.Parse(string(h[1]))
+		if err != nil {
+			continue
+		}
+		u := base.ResolveReference(ref)
+		if u.Host != base.Host || u.RawQuery != "" || !strings.HasPrefix(u.Path, base.Path) {
+			continue
+		}
+		m := yearPathRe.FindStringSubmatch(strings.TrimPrefix(u.Path, base.Path))
+		if m == nil {
+			continue
+		}
+		y, _ := strconv.Atoi(m[1])
+		mode := m[2]
 		if len(c.Modes) == 0 {
 			if mode != "" {
 				continue
@@ -74,7 +94,7 @@ func cqFolders(page []byte, c Contest) []workDir {
 		} else if !contains(c.Modes, mode) {
 			continue
 		}
-		sub := string(m[1]) + mode
+		sub := m[1] + mode
 		if y < c.YearMin || seen[sub] {
 			continue
 		}
