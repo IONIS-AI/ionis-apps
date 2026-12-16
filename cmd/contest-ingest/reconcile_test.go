@@ -14,10 +14,13 @@ func TestReconcileShowsEveryGap(t *testing.T) {
 	d := filepath.Join(root, "cq-ww", "2026cw")
 	os.MkdirAll(d, 0o755)
 	os.WriteFile(filepath.Join(d, "manifest.txt"), []byte("k1abc\nw1aw\nn0call\n"), 0o644)
-	for _, f := range []string{"k1abc.log", "w1aw.log", "extra.log", "download.log"} {
+	for _, f := range []string{"k1abc.log", "extra.log", "download.log"} {
 		os.WriteFile(filepath.Join(d, f), []byte("x"), 0o644)
 	}
-	os.WriteFile(filepath.Join(d, "fetched.tsv"), []byte(arrivalHeaderForTest+"k1abc.log\t1\t"+strings.Repeat("a", 64)+"\t\t\t\nw1aw.log\t1\t12"), 0o644)
+	// A link to a log counts, as the loader takes it.
+	os.WriteFile(filepath.Join(root, "w1aw-real"), []byte("x"), 0o644)
+	os.Symlink(filepath.Join(root, "w1aw-real"), filepath.Join(d, "w1aw.log"))
+	os.WriteFile(filepath.Join(d, "fetched.tsv"), []byte(arrivalHeaderForTest+"k1abc.log\t1\t"+strings.Repeat("a", 64)+"\t\t\t\nw1aw.log\t1\t"+strings.Repeat("b", 64)+"\t\t\tcut"), 0o644)
 	a := filepath.Join(root, "arrl-dx-cw", "2025")
 	os.MkdirAll(a, 0o755)
 	os.WriteFile(filepath.Join(a, "manifest.txt"), []byte("K1ABC\tcn=dxcw&yr=2025&call=K1ABC\n"), 0o644)

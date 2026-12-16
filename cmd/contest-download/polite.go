@@ -301,18 +301,12 @@ func (w waits) note(dest string, e *waitError) {
 	}
 }
 
-// sameHostRedirects follows a redirect only within the host first asked, over HTTPS: a hop to
-// another host would be a request to a site whose wait and spacing this run does not track.
+// sameHostRedirects is the client's redirect policy: none followed.
 func sameHostRedirects(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return errors.New("more than 5 redirects")
-	}
-	if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
-		// Not followed: the caller gets the redirect itself and fails on its status. An error
-		// here would carry the Location, which can hold a token, into every log line.
-		return http.ErrUseLastResponse
-	}
-	return nil
+	// No redirect is followed. The caller gets the redirect itself and fails on its status, naming
+	// no Location (which can hold a token). A listing that moved is a site that changed, to be
+	// looked at, not a path to follow while resolving links and logs against the old one.
+	return http.ErrUseLastResponse
 }
 
 func hostOf(raw string) string {
@@ -380,14 +374,14 @@ func recordArrival(dir string, a arrival) error {
 	}
 	fi, err := f.Stat()
 	if err == nil && fi.Size() > 0 {
-		// A line cut short (a full disk, a crash) is ended first, so this one starts clean; the
-		// readers skip the fragment, which hasn't every field.
-		var last [1]byte
-		if r, rerr := os.Open(path); rerr == nil {
-			if _, rerr = r.ReadAt(last[:], fi.Size()-1); rerr == nil && last[0] != '\n' {
-				_, err = f.WriteString("\n")
+		// A line cut short (a full disk, a crash) is cut off, so this one starts clean and the
+		// fragment is never mistaken for a record.
+		var b []byte
+		if b, err = os.ReadFile(path); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
+			err = f.Truncate(int64(strings.LastIndexByte(string(b), '\n') + 1))
+			if err == nil {
+				fi, err = f.Stat()
 			}
-			r.Close()
 		}
 	}
 	if err == nil && fi.Size() == 0 {
@@ -419,12 +413,54 @@ func recorded(dir string) (map[string]bool, error) {
 		return nil, err
 	}
 	out := map[string]bool{}
-	for i, ln := range strings.Split(string(b), "\n") {
+	lines := strings.Split(string(b), "\n")
+	for i, ln := range lines[:len(lines)-1] { // the last is unterminated, or empty
 		if name, ok := arrivalName(ln); i > 0 && ok {
 			out[name] = true
 		}
 	}
 	return out, nil
+}
+
+// notServedFile, in a folder, names the logs its listing names that the site answered 404 for.
+const notServedFile = "not-served.txt"
+
+// notServedNames returns the folder's known 404s, or none (and forgets them) when its listing was
+// read again this run.
+func notServedNames(dir string, listingRead bool) (map[string]bool, error) {
+	p := filepath.Join(dir, notServedFile)
+	if listingRead {
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		return map[string]bool{}, nil
+	}
+	b, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, ln := range strings.Split(string(b), "\n") {
+		if ln != "" {
+			out[ln] = true
+		}
+	}
+	return out, nil
+}
+
+func noteNotServed(dir, name string) error {
+	f, err := os.OpenFile(filepath.Join(dir, notServedFile), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o664)
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(name + "\n")
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
 }
 
 // arrivalName is a fetched.tsv line's file name, if the line is whole: six fields and a

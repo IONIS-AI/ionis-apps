@@ -497,7 +497,8 @@ func main() {
 		var entries []logEntry
 
 		existing, merr := readManifest(manifestPath)
-		if !readListing(w.year, recentFrom[w.contest.Key], merr == nil && len(existing) > 0, *refresh) {
+		listingRead := readListing(w.year, recentFrom[w.contest.Key], merr == nil && len(existing) > 0, *refresh)
+		if !listingRead {
 			entries = existing
 			fmt.Printf("  Listing saved: %d logs (older than the newest %d years; -refresh reads it again)\n", len(entries), recentYears)
 		}
@@ -565,6 +566,14 @@ func main() {
 		}
 
 		// Phase 2: Download logs
+		// A log the site answered 404 for isn't asked again until its listing is read again: an
+		// unchanged listing can't have changed the answer.
+		knownNotServed, err := notServedNames(contestDir, listingRead)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  Error: %v\n", err)
+			totalFailed++
+			continue
+		}
 		downloaded, skipped, failed := 0, 0, 0
 		for i, e := range entries {
 			if ctx.Err() != nil {
@@ -580,6 +589,10 @@ func main() {
 			// Resume: skip if file already exists
 			if _, err := os.Stat(logFile); err == nil {
 				skipped++
+				continue
+			}
+			if knownNotServed[e.Callsign+".log"] {
+				totalNotServed++
 				continue
 			}
 
@@ -603,6 +616,10 @@ func main() {
 			if errors.Is(err, errNotServed) {
 				fmt.Printf("  [%*d/%d] %s: %v\n", countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
 				totalNotServed++
+				if err := noteNotServed(contestDir, e.Callsign+".log"); err != nil {
+					fmt.Fprintf(os.Stderr, "  Error: %v\n", err)
+					failed++
+				}
 			} else if err != nil {
 				fmt.Printf("  [%*d/%d] %s FAILED: %v\n",
 					countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
