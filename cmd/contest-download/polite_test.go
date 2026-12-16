@@ -438,3 +438,15 @@ func TestTheOldArchivesParentIsRefused(t *testing.T) {
 		t.Error("the parent of _v2 accepted")
 	}
 }
+
+func TestAListingIsSharedWhateverTheUmask(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
+	p := filepath.Join(t.TempDir(), "manifest.txt")
+	if err := writeManifest(p, []logEntry{{Callsign: "k1abc"}}); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(p); fi.Mode().Perm() != 0o664 {
+		t.Errorf("manifest.txt %v", fi.Mode().Perm())
+	}
+}
