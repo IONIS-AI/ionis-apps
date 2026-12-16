@@ -142,39 +142,43 @@ func captureStart(path string) time.Time {
 	return t
 }
 
-// fileSpan is how long a capture file can cover from its start: it rotates hourly, so two hours
-// is a safe bound.
-const fileSpan = 2 * time.Hour
+// A capture file's time is from its start (its name) to its last write (its mtime): nothing in it
+// was received after it was last written, whatever the rotation interval. A file being written
+// has an mtime of about now. A copy that didn't keep the mtime only widens this.
+
+// mainFile is an unloaded main capture file and its time.
+type mainFile struct {
+	rel          string
+	start, mtime time.Time
+}
 
 // unloadedOverlapping returns an unloaded main capture file that could hold messages from
-// [from, to]: one starting at or before to, and not ending (start + fileSpan) before from. A name
-// that doesn't say when it started could hold anything.
-func unloadedOverlapping(unloaded []string, from, to time.Time) (string, bool) {
+// [from, to]. A file whose start or mtime isn't known could hold anything.
+func unloadedOverlapping(unloaded []mainFile, from, to time.Time) (string, bool) {
 	for _, u := range unloaded {
-		start := captureStart(u)
-		if start.IsZero() || (!start.After(to) && !start.Add(fileSpan).Before(from)) {
-			return u, true
+		if u.start.IsZero() || u.mtime.IsZero() || (!u.start.After(to) && !u.mtime.Before(from)) {
+			return u.rel, true
 		}
 	}
 	return "", false
 }
 
-// widenForNoRx extends a span to the whole of its file when any message has no readable rx (it
-// could have been received any time the file was open). ok is false when the file's name doesn't
-// say when that was.
-func widenForNoRx(s standbySpan, rel string) (standbySpan, bool) {
+// widenForNoRx extends a span to the whole of its file, start to mtime, when any message has no
+// readable rx (it could have been received any time the file was open). ok is false when the
+// file's name or mtime doesn't say when that was.
+func widenForNoRx(s standbySpan, rel string, mtime time.Time) (standbySpan, bool) {
 	if s.noRx == 0 {
 		return s, true
 	}
 	start := captureStart(rel)
-	if start.IsZero() {
+	if start.IsZero() || mtime.IsZero() {
 		return s, false
 	}
 	if s.firstRx.IsZero() || start.Before(s.firstRx) {
 		s.firstRx = start
 	}
-	if end := start.Add(fileSpan); end.After(s.lastRx) {
-		s.lastRx = end
+	if mtime.After(s.lastRx) {
+		s.lastRx = mtime
 	}
 	return s, true
 }
