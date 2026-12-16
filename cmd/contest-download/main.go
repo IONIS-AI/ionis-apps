@@ -303,6 +303,10 @@ func main() {
 	defer unlock()
 
 	if *recordHeldF {
+		if *contestKey != "all" || *year != 0 || *mode != "" {
+			fmt.Fprintln(os.Stderr, "Error: -record-held covers the whole archive; -contest, -year and -mode don't apply")
+			os.Exit(1)
+		}
 		os.Exit(recordAllHeld(*destDir))
 	}
 

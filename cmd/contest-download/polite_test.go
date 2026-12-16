@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,13 +24,15 @@ func TestFoldersComeFromTheSitesOwnLinks(t *testing.T) {
 		<a href='2026/'>odd</a><a href='2026rtty/'>odd</a><a href='2004ph/'>too old</a><a href='2026ph/'>dup</a>
 		<a href='/publiclogs/2024cw/'>absolute path, same folder</a><a href='https://cqww.com/publiclogs/2023ph/'>full URL</a>
 		<a href='https://elsewhere.example/publiclogs/2022cw/'>other site</a><a href='/other/2021cw/'>other folder</a>
-		<a href='2020cw/x.log'>a file</a><a href='2019cw/?sort=1'>query</a>`)
+		<a href='2020cw/x.log'>a file</a><a href='2019cw/?sort=1'>query</a>
+		<A class=x HREF = "2018cw/">upper case, spaced</A><a href=2017ph/>unquoted</a>
+		<a data-href='2016cw/'>not an href</a><!-- <a href='2015cw/'>commented out</a> -->`)
 	got := cqFolders(page, Contest{Modes: []string{"ph", "cw"}, YearMin: 2005, BaseURL: "https://cqww.com/publiclogs/"})
 	var subs []string
 	for _, f := range got {
 		subs = append(subs, f.subdir)
 	}
-	if strings.Join(subs, ",") != "2023ph,2024cw,2025ph,2026cw,2026ph" {
+	if strings.Join(subs, ",") != "2017ph,2018cw,2023ph,2024cw,2025ph,2026cw,2026ph" {
 		t.Errorf("moded series: %v", subs)
 	}
 	single := cqFolders([]byte(`<a href='2026/'>a</a><a href='2025cw/'>b</a><a href='2019/'>c</a>`), Contest{YearMin: 2019, BaseURL: "https://ww-digi.com/publiclogs/"})
@@ -66,9 +69,12 @@ func TestOnlyTheNewestTwoPublishedYearsAreReadEveryRun(t *testing.T) {
 
 // Every request through the client is spaced; a redirect is answered, not followed.
 func TestEveryRequestIsPaced(t *testing.T) {
+	var mu sync.Mutex
 	var at []time.Time
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		at = append(at, time.Now())
+		mu.Unlock()
 		if r.URL.Path == "/a" {
 			http.Redirect(w, r, "/b", http.StatusFound)
 			return
@@ -86,6 +92,8 @@ func TestEveryRequestIsPaced(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if len(at) != 2 {
 		t.Fatalf("%d requests: the redirect was followed", len(at))
 	}
@@ -131,6 +139,8 @@ func TestBeingToldToWait(t *testing.T) {
 }
 
 func TestWaitsSurviveTheRun(t *testing.T) {
+	old := syscall.Umask(0o077)
+	defer syscall.Umask(old)
 	dir := t.TempDir()
 	until := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
 	if err := (waits{"cqww.com": until}).save(dir); err != nil {
@@ -139,6 +149,9 @@ func TestWaitsSurviveTheRun(t *testing.T) {
 	w, err := loadWaits(dir)
 	if err != nil || !w["cqww.com"].Equal(until) {
 		t.Fatalf("%v %v", w, err)
+	}
+	if fi, _ := os.Stat(filepath.Join(dir, waitsFile)); fi.Mode().Perm() != 0o664 {
+		t.Errorf("%s %v: the other account can't read it", waitsFile, fi.Mode().Perm())
 	}
 	if w, err := loadWaits(t.TempDir()); err != nil || len(w) != 0 {
 		t.Fatalf("no file: %v %v", w, err)
@@ -385,10 +398,14 @@ func TestAnUnreadableSeriesIsAnError(t *testing.T) {
 
 // The gap runs from the end of an answer: a slow answer doesn't shorten the wait after it.
 func TestTheGapRunsFromTheAnswer(t *testing.T) {
+	var mu sync.Mutex
 	var at []time.Time
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		at = append(at, time.Now())
-		if len(at) == 1 {
+		first := len(at) == 1
+		mu.Unlock()
+		if first {
 			time.Sleep(80 * time.Millisecond) // slower than the gap
 		}
 		w.Write([]byte("ok"))
@@ -404,6 +421,8 @@ func TestTheGapRunsFromTheAnswer(t *testing.T) {
 		io.ReadAll(resp.Body)
 		resp.Body.Close()
 	}
+	mu.Lock()
+	defer mu.Unlock()
 	if gap := at[1].Sub(at[0]); gap < 135*time.Millisecond {
 		t.Errorf("second request %v after the first: the slow answer ate the gap", gap)
 	}

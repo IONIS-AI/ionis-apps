@@ -57,7 +57,10 @@ const recentYears = 2
 // ---------------------------------------------------------------------------------------------
 
 var (
-	hrefRe     = regexp.MustCompile(`href=['"]([^'"]+)['"]`)
+	// An anchor's href, any case, spaced or not, quoted or not; not data-href or another attribute
+	// ending in href. HTML comments are removed first.
+	anchorRe   = regexp.MustCompile(`(?is)<a\b[^>]*?\shref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))`)
+	commentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
 	yearPathRe = regexp.MustCompile(`^([0-9]{4})(ph|cw)?/$`)
 )
 
@@ -72,8 +75,9 @@ func cqFolders(page []byte, c Contest) []workDir {
 	}
 	seen := map[string]bool{}
 	var out []workDir
-	for _, h := range hrefRe.FindAllSubmatch(page, -1) {
-		ref, err := url.Parse(string(h[1]))
+	page = commentRe.ReplaceAll(page, nil)
+	for _, h := range anchorRe.FindAllSubmatch(page, -1) {
+		ref, err := url.Parse(string(h[1]) + string(h[2]) + string(h[3]))
 		if err != nil {
 			continue
 		}
@@ -305,6 +309,10 @@ func (w waits) save(dest string) error {
 	b, _ := json.MarshalIndent(w, "", "  ")
 	tmp := filepath.Join(dest, "."+waitsFile+".tmp")
 	if err := os.WriteFile(tmp, append(b, '\n'), 0o664); err != nil {
+		return err
+	}
+	// Readable and writable by both accounts whatever this one's umask.
+	if err := os.Chmod(tmp, 0o664); err != nil {
 		return err
 	}
 	return os.Rename(tmp, filepath.Join(dest, waitsFile))
