@@ -19,6 +19,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
@@ -37,8 +38,6 @@ import (
 
 // Version can be overridden at build time via -ldflags
 var Version = "dev"
-
-var userAgent = fmt.Sprintf("contest-download/%s (ionis-apps)", Version)
 
 // Contest defines a contest data source.
 type Contest struct {
@@ -243,9 +242,10 @@ func main() {
 	contestKey := flag.String("contest", "all", "Contest key (use --list to see options, or 'all')")
 	year := flag.Int("year", 0, "Download only this year (0 = all years)")
 	mode := flag.String("mode", "", "Download only this mode: ph, cw (empty = all modes)")
-	delay := flag.Duration("delay", 3*time.Second, "Delay between HTTP requests")
+	delay := flag.Duration("delay", spacedBy, "Delay between HTTP requests (see spacedBy for why 3s)")
 	timeout := flag.Duration("timeout", 60*time.Second, "HTTP request timeout")
-	refresh := flag.Bool("refresh", false, "Re-fetch index pages even if manifest exists")
+	refresh := flag.Bool("refresh", false, "Read every year's listing again, not only the newest two (by hand, about quarterly)")
+	recordHeldF := flag.Bool("record-held", false, "Write fetched.tsv lines, without a fetch time, for logs on disk that have none (#78:A); no network")
 	dryRun := flag.Bool("dry-run", false, "Fetch indexes and build manifests only, no log downloads")
 	listContests := flag.Bool("list", false, "List available contests and exit")
 
@@ -279,6 +279,41 @@ func main() {
 		fmt.Printf("Available contests:\n\n")
 		printContestTable(os.Stdout)
 		return
+	}
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q: every option is a flag\n", flag.Arg(0))
+		os.Exit(1)
+	}
+
+	// The archive root must already exist: made here, a missing mount would become an empty
+	// archive on the root filesystem and a full download into it. Folders under it are made.
+	if fi, err := os.Stat(*destDir); err != nil || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "Error: %s is not a directory (not mounted? a new archive is made by hand, once)\n", *destDir)
+		os.Exit(1)
+	}
+	if err := checkArchive(*destDir); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+	unlock, err := lockRun(*destDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+	defer unlock()
+
+	if *recordHeldF {
+		if *contestKey != "all" || *year != 0 || *mode != "" {
+			fmt.Fprintln(os.Stderr, "Error: -record-held covers the whole archive; -contest, -year and -mode don't apply")
+			os.Exit(1)
+		}
+		os.Exit(recordAllHeld(*destDir))
+	}
+
+	held, err := loadWaits(*destDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
 	}
 
 	// Validate --contest flag
@@ -316,6 +351,12 @@ func main() {
 
 	// HTTP client
 	client := common.HTTPSClient(*timeout)
+	client.CheckRedirect = sameHostRedirects
+	// Every request, redirect hops included, goes through the pacer: spacing is kept where the
+	// requests are made, not by sleeps at each call site. The pacer applies -timeout itself, after
+	// its wait, so the wait never eats the time the server has to answer.
+	client.Transport = &pacer{next: client.Transport, gap: *delay, timeout: *timeout}
+	client.Timeout = 0
 
 	// Banner
 	fmt.Printf("contest-download v%s\n", Version)
@@ -337,15 +378,29 @@ func main() {
 
 	var work []workItem
 	discoveryFailed := 0
+	waited := 0
+	recentFrom := map[string]int{} // series -> the oldest of its newest recentYears published years
 	for _, c := range contests {
 		if *contestKey != "all" && c.Key != *contestKey {
+			continue
+		}
+		if until, ok := held[hostOf(c.BaseURL)]; ok && time.Now().Before(until) {
+			fmt.Printf("  %s: %s asked us to wait until %s; not asked this run\n", c.Name, hostOf(c.BaseURL), until.Format(time.RFC3339))
+			waited++
 			continue
 		}
 		// Ask the site what it publishes rather than trusting a hardcoded ceiling.
 		// c is a range copy, so reassigning YearIIDs here is local to this pass.
 		var years []int
+		var folders []workDir
 		if c.IndexType == "arrl" {
 			discovered, derr := discoverARRLYears(ctx, client, c)
+			if w := (*waitError)(nil); errors.As(derr, &w) {
+				held.note(*destDir, w)
+				fmt.Printf("  %s: %v\n", c.Name, w)
+				waited++
+				continue
+			}
 			if derr != nil {
 				fmt.Printf("  WARNING: %s: instance-ID discovery failed (%v) - using the built-in map\n", c.Name, derr)
 				discovered = c.YearIIDs
@@ -356,10 +411,34 @@ func main() {
 				years = append(years, y)
 			}
 			sort.Ints(years)
+			for _, y := range years {
+				folders = append(folders, workDir{year: y, subdir: fmt.Sprintf("%d", y)})
+			}
 		} else {
-			var probeFailures int
-			years, probeFailures = discoverCQYears(ctx, client, c, time.Now().UTC().Year()+1, *delay)
-			discoveryFailed += probeFailures
+			// The site's public-logs page links each year it publishes; nothing is guessed.
+			page, err := httpGet(ctx, client, c.BaseURL)
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held.note(*destDir, w)
+				fmt.Printf("  %s: %v\n", c.Name, w)
+				waited++
+				continue
+			}
+			if err != nil {
+				fmt.Printf("  WARNING: %s: %s: %v\n", c.Name, c.BaseURL, err)
+				discoveryFailed++
+			} else {
+				folders = cqFolders(page, c)
+				if len(folders) == 0 {
+					// A page that links no year is a page that changed, not a series with none.
+					fmt.Printf("  WARNING: %s: %s links no year folders - the page has changed\n", c.Name, c.BaseURL)
+					discoveryFailed++
+				}
+				for _, f := range folders {
+					if len(years) == 0 || years[len(years)-1] != f.year {
+						years = append(years, f.year)
+					}
+				}
+			}
 		}
 		if len(years) > 0 {
 			fmt.Printf("  %s: site publishes %d-%d (%d years)\n", c.Name, years[0], years[len(years)-1], len(years))
@@ -368,38 +447,28 @@ func main() {
 			discoveryFailed++
 		}
 
-		for _, y := range years {
-			if *year != 0 && y != *year {
+		recentFrom[c.Key] = oldestRecent(years)
+		for _, f := range folders {
+			if *year != 0 && f.year != *year {
 				continue
 			}
-			if len(c.Modes) > 0 {
-				for _, m := range c.Modes {
-					if *mode != "" && m != *mode {
-						continue
-					}
-					work = append(work, workItem{
-						contest: c,
-						year:    y,
-						mode:    m,
-						subdir:  fmt.Sprintf("%d%s", y, m),
-					})
-				}
-			} else {
-				if *mode != "" {
-					continue
-				}
-				work = append(work, workItem{
-					contest: c,
-					year:    y,
-					mode:    "",
-					subdir:  fmt.Sprintf("%d", y),
-				})
+			if *mode != "" && f.mode != *mode {
+				continue
 			}
+			work = append(work, workItem{contest: c, year: f.year, mode: f.mode, subdir: f.subdir})
 		}
 	}
 
 	if len(work) == 0 {
 		fmt.Println("No matching contest/year/mode combinations found.")
+		if err := held.save(*destDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: saving %s: %v\n", waitsFile, err)
+			os.Exit(1)
+		}
+		if waited > 0 {
+			fmt.Printf("  Told to wait: %d time(s): nothing was asked of that site, so this is not \"up to date\"\n", waited)
+			os.Exit(1)
+		}
 		// Returning here used to skip the summary and exit 0. If discovery failed
 		// for every source, "nothing to do" and "we could not find out what to do"
 		// looked identical to a scheduler, which is the failure this whole exercise
@@ -412,16 +481,20 @@ func main() {
 	}
 
 	// Totals across all work items
-	var totalDownloaded, totalSkipped, totalFailed, totalRemaining int
+	var totalDownloaded, totalSkipped, totalFailed, totalRemaining, totalNotServed int
 
 	for _, w := range work {
 		if ctx.Err() != nil {
 			break
 		}
+		if until, ok := held[hostOf(w.contest.BaseURL)]; ok && time.Now().Before(until) {
+			continue // told to wait during this run
+		}
 
 		contestDir := filepath.Join(*destDir, w.contest.Key, w.subdir)
-		if err := os.MkdirAll(contestDir, 0755); err != nil {
+		if err := mkdirShared(contestDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: cannot create %s: %v\n", contestDir, err)
+			totalFailed++
 			continue
 		}
 
@@ -431,11 +504,17 @@ func main() {
 		manifestPath := filepath.Join(contestDir, "manifest.txt")
 		var entries []logEntry
 
-		if !*refresh {
-			if existing, err := readManifest(manifestPath); err == nil && len(existing) > 0 {
-				entries = existing
-				fmt.Printf("  Manifest cached: %d logs\n", len(entries))
-			}
+		existing, merr := readManifest(manifestPath)
+		if errors.Is(merr, os.ErrPermission) {
+			// Unreadable is not missing: re-asking the site for an old listing would hide it.
+			fmt.Fprintf(os.Stderr, "  ERROR: %v\n", merr)
+			totalFailed++
+			continue
+		}
+		listingRead := readListing(w.year, recentFrom[w.contest.Key], merr == nil && len(existing) > 0, *refresh)
+		if !listingRead {
+			entries = existing
+			fmt.Printf("  Listing saved: %d logs (older than the newest %d years; -refresh reads it again)\n", len(entries), recentYears)
 		}
 
 		if entries == nil {
@@ -454,11 +533,16 @@ func main() {
 				fetched, err = fetchCQIndex(ctx, client, indexURL)
 			}
 
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held.note(*destDir, w)
+				fmt.Printf("  %v\n", w)
+				waited++
+				continue
+			}
 			if err != nil {
 				fmt.Printf("  WARNING: index fetch failed: %v (skipping)\n", err)
 				fmt.Println()
 				totalFailed++
-				sleepWithContext(ctx, *delay)
 				continue
 			}
 
@@ -470,18 +554,23 @@ func main() {
 				fmt.Printf("  ERROR: index returned 200 but parsed 0 log links - parser likely stale for this site\n")
 				fmt.Println()
 				totalFailed++
-				sleepWithContext(ctx, *delay)
 				continue
 			}
 
 			entries = fetched
 			fmt.Printf("  %d logs found\n", len(entries))
 
+			// A new listing makes the folder's known 404s stale, dry run or not.
+			if err := os.Remove(filepath.Join(contestDir, notServedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "  ERROR: %v\n", err)
+				totalFailed++
+			}
 			if err := writeManifest(manifestPath, entries); err != nil {
-				fmt.Fprintf(os.Stderr, "  WARNING: cannot write manifest: %v\n", err)
+				// The reconcile table would show the old listing as the latest: a failure.
+				fmt.Fprintf(os.Stderr, "  ERROR: cannot save the listing: %v\n", err)
+				totalFailed++
 			}
 
-			sleepWithContext(ctx, *delay)
 		}
 
 		if len(entries) == 0 {
@@ -496,6 +585,14 @@ func main() {
 		}
 
 		// Phase 2: Download logs
+		// A log the site answered 404 for isn't asked again until its listing is read again: an
+		// unchanged listing can't have changed the answer.
+		knownNotServed, err := notServedNames(contestDir, listingRead)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "  Error: %v\n", err)
+			totalFailed++
+			continue
+		}
 		downloaded, skipped, failed := 0, 0, 0
 		for i, e := range entries {
 			if ctx.Err() != nil {
@@ -513,6 +610,10 @@ func main() {
 				skipped++
 				continue
 			}
+			if knownNotServed[e.Callsign+".log"] {
+				totalNotServed++
+				continue
+			}
 
 			// Construct download URL based on index type
 			var logURL string
@@ -523,8 +624,22 @@ func main() {
 				logURL = w.contest.BaseURL + w.subdir + "/" + e.Callsign + ".log"
 			}
 
-			size, err := downloadFile(ctx, client, logURL, logFile)
-			if err != nil {
+			size, err := fetchLog(ctx, client, logURL, logFile, time.Now)
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held.note(*destDir, w)
+				fmt.Printf("  %v; the rest of this folder waits\n", w)
+				waited++
+				totalRemaining += len(entries) - i
+				break
+			}
+			if errors.Is(err, errNotServed) {
+				fmt.Printf("  [%*d/%d] %s: %v\n", countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
+				totalNotServed++
+				if err := noteNotServed(contestDir, e.Callsign+".log"); err != nil {
+					fmt.Fprintf(os.Stderr, "  Error: %v\n", err)
+					failed++
+				}
+			} else if err != nil {
 				fmt.Printf("  [%*d/%d] %s FAILED: %v\n",
 					countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
 				failed++
@@ -534,7 +649,6 @@ func main() {
 				downloaded++
 			}
 
-			sleepWithContext(ctx, *delay)
 		}
 
 		totalDownloaded += downloaded
@@ -549,6 +663,7 @@ func main() {
 	fmt.Printf("  Downloaded: %d logs\n", totalDownloaded)
 	fmt.Printf("  Skipped:    %d (already on disk)\n", totalSkipped)
 	fmt.Printf("  Failed:     %d\n", totalFailed)
+	fmt.Printf("  Not served: %d (listed, but the site answers 404: its state, not a failure)\n", totalNotServed)
 	if totalRemaining > 0 {
 		fmt.Printf("  Remaining:  %d\n", totalRemaining)
 		fmt.Println("  Run again to resume.")
@@ -557,9 +672,36 @@ func main() {
 	if discoveryFailed > 0 {
 		fmt.Printf("  Discovery failures: %d (a series fell back to the built-in map or found nothing)\n", discoveryFailed)
 	}
-	if totalFailed > 0 || discoveryFailed > 0 {
+	if waited > 0 {
+		fmt.Printf("  Told to wait: %d time(s); saved in %s, so the next run honours it\n", waited, waitsFile)
+	}
+	if err := held.save(*destDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: saving %s: %v\n", waitsFile, err)
 		os.Exit(1)
 	}
+	if totalFailed > 0 || discoveryFailed > 0 || waited > 0 {
+		os.Exit(1)
+	}
+}
+
+// recordAllHeld runs recordHeld on every <series>/<folder> under dest.
+func recordAllHeld(dest string) int {
+	dirs, err := logFolders(dest)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 1
+	}
+	total := 0
+	for _, d := range dirs {
+		n, err := recordHeld(d, time.Now())
+		total += n
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s: %v\n", d, err)
+			return 1
+		}
+	}
+	fmt.Printf("Recorded %d logs held before arrivals were recorded\n", total)
+	return 0
 }
 
 // fetchCQIndex fetches a CQ-style directory listing and extracts .log links.
@@ -602,40 +744,6 @@ func discoverARRLYears(ctx context.Context, client *http.Client, c Contest) (map
 		return nil, fmt.Errorf("%s: no instance IDs found", url)
 	}
 	return out, nil
-}
-
-// discoverCQYears probes the site for the year directories it actually serves.
-// discoverCQYears probes the site for the year directories it actually serves.
-// It returns the years found and the number of probes that failed for a reason
-// other than 404. That distinction is the whole point: a 404 means the site does
-// not publish that year, while a timeout or a 500 means we could not find out.
-// Collapsing them made a site outage look identical to a site with no archive,
-// and the run reported success either way.
-func discoverCQYears(ctx context.Context, client *http.Client, c Contest, ceiling int, delay time.Duration) ([]int, int) {
-	var years []int
-	probeFailures := 0
-	for y := c.YearMin; y <= ceiling; y++ {
-		subdirs := []string{fmt.Sprintf("%d", y)}
-		if len(c.Modes) > 0 {
-			subdirs = nil
-			for _, m := range c.Modes {
-				subdirs = append(subdirs, fmt.Sprintf("%d%s", y, m))
-			}
-		}
-		for _, sd := range subdirs {
-			_, err := httpGet(ctx, client, c.BaseURL+sd+"/")
-			if err == nil {
-				years = append(years, y)
-				break
-			}
-			if !strings.Contains(err.Error(), "HTTP 404") {
-				fmt.Printf("  WARNING: %s %s: probe failed (%v) - cannot tell if this year is published\n", c.Name, sd, err)
-				probeFailures++
-			}
-			sleepWithContext(ctx, delay)
-		}
-	}
-	return years, probeFailures
 }
 
 func fetchCQIndex(ctx context.Context, client *http.Client, url string) ([]logEntry, error) {
@@ -734,6 +842,9 @@ func httpGet(ctx context.Context, client *http.Client, url string) ([]byte, erro
 	}
 	defer resp.Body.Close()
 
+	if w := askedToWait(resp, time.Now()); w != nil {
+		return nil, w
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 	}
@@ -744,46 +855,6 @@ func httpGet(ctx context.Context, client *http.Client, url string) ([]byte, erro
 	}
 
 	return body, nil
-}
-
-// downloadFile GETs a URL and writes it atomically via tmp+rename.
-func downloadFile(ctx context.Context, client *http.Client, url, destPath string) (int64, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return 0, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("HTTP GET: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
-	}
-
-	tmpPath := destPath + ".tmp"
-	f, err := os.Create(tmpPath)
-	if err != nil {
-		return 0, fmt.Errorf("create file: %w", err)
-	}
-
-	n, err := io.Copy(f, resp.Body)
-	f.Close()
-
-	if err != nil {
-		os.Remove(tmpPath)
-		return 0, fmt.Errorf("write: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		os.Remove(tmpPath)
-		return 0, fmt.Errorf("rename: %w", err)
-	}
-
-	return n, nil
 }
 
 // writeManifest writes log entries to a manifest file.
@@ -804,12 +875,19 @@ func writeManifest(path string, entries []logEntry) error {
 			fmt.Fprintln(w, e.Callsign)
 		}
 	}
-	if err := w.Flush(); err != nil {
-		f.Close()
+	err = w.Flush()
+	if err == nil {
+		// Readable by both accounts whatever this one's umask: the weekly run and a run by hand
+		// read each other's listings, and the reconciliation reads them all.
+		err = f.Chmod(0o664)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		os.Remove(tmpPath)
 		return err
 	}
-	f.Close()
 
 	return os.Rename(tmpPath, path)
 }
@@ -863,14 +941,6 @@ func printContestTable(w io.Writer) {
 		}
 		fmt.Fprintf(w, "  %-16s %-14s %-6s modes: %-14s years: %d–%d\n",
 			c.Key, c.Name, src, modes, c.YearMin, c.YearMax)
-	}
-}
-
-// sleepWithContext sleeps for the given duration, returning early if ctx is cancelled.
-func sleepWithContext(ctx context.Context, d time.Duration) {
-	select {
-	case <-time.After(d):
-	case <-ctx.Done():
 	}
 }
 

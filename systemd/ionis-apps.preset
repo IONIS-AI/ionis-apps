@@ -25,3 +25,7 @@ enable rbn-ingest.timer
 enable pskr-capture.service
 enable pskr-capture-ingest.timer
 enable pota-spots.timer
+
+# contest-refresh.timer is left out on purpose: the service account needs write access to the
+# contest-log tree first, and the first full fetch runs by hand. Enable it after that:
+#   systemctl enable --now contest-refresh.timer
