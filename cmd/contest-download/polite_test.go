@@ -21,20 +21,22 @@ import (
 func TestFoldersComeFromTheSitesOwnLinks(t *testing.T) {
 	page := []byte(`<a href='2026ph/'>SSB</a><a href='2026cw/'>CW</a><a href="2025ph/">x</a>
 		<a href='2026/'>odd</a><a href='2026rtty/'>odd</a><a href='2004ph/'>too old</a><a href='2026ph/'>dup</a>
-		<a href='/publiclogs/2024cw/'>not relative</a>`)
-	got := cqFolders(page, Contest{Modes: []string{"ph", "cw"}, YearMin: 2005})
+		<a href='/publiclogs/2024cw/'>absolute path, same folder</a><a href='https://cqww.com/publiclogs/2023ph/'>full URL</a>
+		<a href='https://elsewhere.example/publiclogs/2022cw/'>other site</a><a href='/other/2021cw/'>other folder</a>
+		<a href='2020cw/x.log'>a file</a><a href='2019cw/?sort=1'>query</a>`)
+	got := cqFolders(page, Contest{Modes: []string{"ph", "cw"}, YearMin: 2005, BaseURL: "https://cqww.com/publiclogs/"})
 	var subs []string
 	for _, f := range got {
 		subs = append(subs, f.subdir)
 	}
-	if strings.Join(subs, ",") != "2025ph,2026cw,2026ph" {
+	if strings.Join(subs, ",") != "2023ph,2024cw,2025ph,2026cw,2026ph" {
 		t.Errorf("moded series: %v", subs)
 	}
-	single := cqFolders([]byte(`<a href='2026/'>a</a><a href='2025cw/'>b</a><a href='2019/'>c</a>`), Contest{YearMin: 2019})
+	single := cqFolders([]byte(`<a href='2026/'>a</a><a href='2025cw/'>b</a><a href='2019/'>c</a>`), Contest{YearMin: 2019, BaseURL: "https://ww-digi.com/publiclogs/"})
 	if len(single) != 2 || single[0].subdir != "2019" || single[1].subdir != "2026" || single[1].mode != "" {
 		t.Errorf("single-mode series: %+v", single)
 	}
-	if len(cqFolders([]byte("<html>changed</html>"), Contest{})) != 0 {
+	if len(cqFolders([]byte("<html>changed</html>"), Contest{BaseURL: "https://cqww.com/publiclogs/"})) != 0 {
 		t.Error("a page without year links yielded folders")
 	}
 }

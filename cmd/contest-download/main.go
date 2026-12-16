@@ -420,6 +420,11 @@ func main() {
 				discoveryFailed++
 			} else {
 				folders = cqFolders(page, c)
+				if len(folders) == 0 {
+					// A page that links no year is a page that changed, not a series with none.
+					fmt.Printf("  WARNING: %s: %s links no year folders - the page has changed\n", c.Name, c.BaseURL)
+					discoveryFailed++
+				}
 				for _, f := range folders {
 					if len(years) == 0 || years[len(years)-1] != f.year {
 						years = append(years, f.year)
@@ -481,6 +486,7 @@ func main() {
 		contestDir := filepath.Join(*destDir, w.contest.Key, w.subdir)
 		if err := mkdirShared(contestDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: cannot create %s: %v\n", contestDir, err)
+			totalFailed++
 			continue
 		}
 
