@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -26,6 +27,21 @@ import (
 
 	"github.com/IONIS-AI/ionis-apps/internal/chparam"
 )
+
+// skew widens "past the standby file's end" for the two machines' clocks and for writes queued
+// behind a file's rotation: the main capture must be loaded this far beyond the last standby
+// message. Both clocks are NTP-set, so seconds apart; ten minutes is far more than that, and only
+// delays a standby load.
+const skew = 10 * time.Minute
+
+// captureFile reports whether a file name is a capture hour, closed or being written: the one
+// rule for both walks, so a stray name neither loads nor holds a standby file back.
+func captureFile(name string) (complete, partial bool) {
+	if !strings.HasPrefix(name, "capture-") {
+		return false, false
+	}
+	return strings.HasSuffix(name, ".jsonl.gz"), strings.HasSuffix(name, ".jsonl.gz.partial")
+}
 
 // Rejection reasons a standby file's load-log row can carry.
 const (
@@ -145,7 +161,8 @@ func mainCaptureReaches(ctx context.Context, conn *ch.Client, table string, t ti
 	return n.Rows() > 0, err
 }
 
-// sqsHeld returns the sq values the table holds in [lo, hi], among rows received within a day of
+// sqsHeld returns the sq values the table holds in [lo, hi] (from the column, or for a payload
+// kept as text, from inside it, as sqOf reads it), among rows received within a day of
 // [from, to]: the table is partitioned by month of rx and not ordered by sq, so the time bound is
 // what keeps this from reading the whole archive's sq column. A day is far wider than any delay
 // between a message's sq and its receipt.
@@ -154,7 +171,7 @@ func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, 
 	var col proto.ColUInt64
 	ts := func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05.000000000") }
 	err := conn.Do(ctx, ch.Query{
-		Body: fmt.Sprintf("SELECT assumeNotNull(sq) AS sq FROM %s WHERE rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')} AND sq BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
+		Body: fmt.Sprintf("SELECT assumeNotNull(q) AS sq FROM (SELECT ifNull(sq, if(payload_text = '', NULL, JSONExtract(payload_text, 'sq', 'Nullable(UInt64)'))) AS q FROM %s WHERE rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')}) WHERE q BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
 		Parameters: []proto.Parameter{chparam.String("lo", fmt.Sprint(lo)), chparam.String("hi", fmt.Sprint(hi)),
 			chparam.String("from", ts(from.Add(-24*time.Hour))), chparam.String("to", ts(to.Add(24*time.Hour)))},
 		Result: proto.Results{{Name: "sq", Data: &col}},
