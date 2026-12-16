@@ -394,8 +394,10 @@ func main() {
 			fmt.Printf("pskr-capture-ingest v%s\n  no standby folder %s: nothing to load\n", Version, walkRoot)
 			return
 		}
-		if rel, err := filepath.Rel(root, walkRoot); err != nil || !strings.HasPrefix(rel, "..") {
-			fmt.Fprintf(os.Stderr, "-standby %s must be outside the capture root %s, beside it\n", walkRoot, root)
+		// A sibling of the capture root, so the two walks never meet and every standby path is
+		// "../<folder>/...".
+		if filepath.Dir(walkRoot) != filepath.Dir(root) || walkRoot == root {
+			fmt.Fprintf(os.Stderr, "-standby %s must be a folder beside the capture root %s\n", walkRoot, root)
 			os.Exit(1)
 		}
 	}
@@ -474,6 +476,30 @@ func main() {
 	}
 	sort.Strings(todo)
 
+	// With -standby: the main capture's files not yet loaded (being written, or a crashed hour not
+	// yet old enough), which hold back any standby file reaching their start.
+	var mainUnloaded []string
+	if *standby != "" {
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") || !strings.Contains(d.Name(), ".jsonl.gz") {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			if _, ok := wm[rel]; !ok {
+				mainUnloaded = append(mainUnloaded, rel)
+			}
+			return nil
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", root, err)
+			os.Exit(1)
+		}
+		sort.Slice(mainUnloaded, func(i, j int) bool { return captureStart(mainUnloaded[i]).Before(captureStart(mainUnloaded[j])) })
+	}
+
 	// A file not in the load log must not already be in the table: that is a load whose record
 	// was lost, and loading it again would hold its lines twice. (A --full run has an empty table.)
 	if !*full {
@@ -539,6 +565,13 @@ func main() {
 			failed++
 			continue
 		}
+		if r.truncated && *standby != "" {
+			// A standby file cut short is a copy not yet complete, not a crashed hour: loading
+			// its prefix would mark the whole file loaded. Left for a run after the copy.
+			fmt.Printf("  %s: gzip stream cut short -- a copy not yet complete? not loaded\n", r.rel)
+			deferred++
+			continue
+		}
 		if r.truncated {
 			truncated++
 			fmt.Printf("  %s: gzip stream cut short (crashed hour) -- %d lines readable, loaded as such\n", r.rel, len(r.rows))
@@ -558,11 +591,16 @@ func main() {
 					deferred++
 					continue
 				}
+				if u, ok := unloadedBefore(mainUnloaded, span.lastRx); ok {
+					fmt.Printf("  %s: waits for the main capture's %s, not yet loaded\n", r.rel, u)
+					deferred++
+					continue
+				}
 			}
 			have := map[uint64]bool{}
 			if span.messages > 0 {
 				var err error
-				if have, err = sqsHeld(ctx, conn, *table, span.minSq, span.maxSq); err != nil {
+				if have, err = sqsHeld(ctx, conn, *table, span.minSq, span.maxSq, span.firstRx, span.lastRx); err != nil {
 					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: %v\n", r.rel, err)
 					unchecked++
 					continue
@@ -573,7 +611,9 @@ func main() {
 			}
 			keep, rejects = selectStandby(r.rows, have)
 			for _, k := range keep {
-				standbyLoaded[*k.sq] = true
+				if q, ok := sqOf(k); ok {
+					standbyLoaded[q] = true
+				}
 			}
 			fmt.Printf("  %s: %d read, %d loaded, rejected %v\n", r.rel, len(r.rows), len(keep), rejects)
 		}
@@ -589,6 +629,7 @@ func main() {
 				os.Exit(1)
 			}
 			b = newBatch()
+			clear(standbyLoaded) // committed: the table answers for these now
 		}
 	}
 	if err := b.commit(ctx, conn, *table, *logTable); err != nil {

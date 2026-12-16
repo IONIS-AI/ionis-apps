@@ -163,3 +163,40 @@ func TestStandbyAllHeld(t *testing.T) {
 		t.Errorf("events make a span: %+v", s)
 	}
 }
+
+// A main capture file not yet loaded holds back a standby file reaching its start, whatever later
+// rows the table has (a crashed .partial waits two hours while later hours load).
+func TestUnloadedMainFileHoldsStandbyBack(t *testing.T) {
+	if got := captureStart("2026/12/10/capture-112635.jsonl.gz.partial"); !got.Equal(time.Date(2026, 12, 10, 11, 26, 35, 0, time.UTC)) {
+		t.Fatalf("start %v", got)
+	}
+	if !captureStart("odd-name.jsonl.gz").IsZero() {
+		t.Error("an unparsed name has a start")
+	}
+	unloaded := []string{"2026/12/10/capture-112635.jsonl.gz.partial", "2026/12/10/capture-122635.jsonl.gz.partial"}
+	end := time.Date(2026, 12, 10, 11, 28, 0, 0, time.UTC)
+	if u, ok := unloadedBefore(unloaded, end); !ok || u != unloaded[0] {
+		t.Errorf("not held back: %v %v", u, ok)
+	}
+	if _, ok := unloadedBefore(unloaded, time.Date(2026, 12, 10, 11, 20, 0, 0, time.UTC)); ok {
+		t.Error("held back by a file starting after it")
+	}
+	if _, ok := unloadedBefore([]string{"odd-name.jsonl.gz"}, end); !ok {
+		t.Error("an unparsed name doesn't hold back")
+	}
+}
+
+// A payload kept as text still gives its sq, for the choice of what to load.
+func TestSqFromPayloadText(t *testing.T) {
+	r := row{payloadText: `{ "sq" : 42, "f": 1 }`}
+	if q, ok := sqOf(r); !ok || q != 42 {
+		t.Errorf("%v %v", q, ok)
+	}
+	if _, ok := sqOf(row{payloadText: "not json"}); ok {
+		t.Error("sq from garbage")
+	}
+	keep, rejects := selectStandby([]row{r}, map[uint64]bool{})
+	if len(keep) != 1 || len(rejects) != 0 {
+		t.Errorf("%v %v", keep, rejects)
+	}
+}
