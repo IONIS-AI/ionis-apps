@@ -8,13 +8,17 @@ package main
 // events (they describe its connection, not the feed). What is loaded, and why each other line
 // wasn't, is the file's load-log row, so rows_read still balances.
 //
-// A standby file is loaded only once the main capture's own rows reach past its last message:
-// until then the main capture's file for the overlap may still be being written, and the check
-// against the table would let the overlap in twice. Such a file is left for a later run.
+// A standby file is loaded only once the main capture is loaded past its last message: its rows
+// reach past it, and no main capture file that starts at or before it is still unloaded (being
+// written, or a crashed hour not yet old enough to load). Until then the check against the table
+// could let the overlap in twice. Such a file is left for a later run.
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -30,31 +34,81 @@ const (
 	rejectNoSq      = "no_sq"              // a line with no sq (unreadable, or none sent): can't be told from a duplicate
 )
 
-// standbySpan is what a standby file covers: its messages' sq range and last receive time.
+// sqOf is a message's sq: its column, or for a payload kept as text (valid JSON pskr-capture
+// didn't compact) the sq inside it. Only the choice of what to load uses the latter.
+func sqOf(r row) (uint64, bool) {
+	if r.sq != nil {
+		return *r.sq, true
+	}
+	if r.payloadText == "" {
+		return 0, false
+	}
+	var p struct {
+		Sq *uint64 `json:"sq"`
+	}
+	if json.Unmarshal([]byte(r.payloadText), &p) != nil || p.Sq == nil {
+		return 0, false
+	}
+	return *p.Sq, true
+}
+
+// standbySpan is what a standby file covers: its messages' sq range and receive times.
 type standbySpan struct {
-	minSq, maxSq uint64
-	lastRx       time.Time
-	messages     int
+	minSq, maxSq    uint64
+	firstRx, lastRx time.Time
+	messages        int
 }
 
 func spanOf(rows []row) standbySpan {
 	var s standbySpan
 	for _, r := range rows {
-		if r.event != "" || r.sq == nil {
+		q, ok := sqOf(r)
+		if r.event != "" || !ok {
 			continue
 		}
-		if s.messages == 0 || *r.sq < s.minSq {
-			s.minSq = *r.sq
+		if s.messages == 0 || q < s.minSq {
+			s.minSq = q
 		}
-		if *r.sq > s.maxSq {
-			s.maxSq = *r.sq
+		if q > s.maxSq {
+			s.maxSq = q
 		}
-		if r.rx != nil && r.rx.After(s.lastRx) {
-			s.lastRx = *r.rx
+		if r.rx != nil {
+			if s.firstRx.IsZero() || r.rx.Before(s.firstRx) {
+				s.firstRx = *r.rx
+			}
+			if r.rx.After(s.lastRx) {
+				s.lastRx = *r.rx
+			}
 		}
 		s.messages++
 	}
 	return s
+}
+
+var captureNameRe = regexp.MustCompile(`([0-9]{4})/([0-9]{2})/([0-9]{2})/capture-([0-9]{6})\.jsonl\.gz(\.partial)?$`)
+
+// captureStart is when a capture file began, from its path (YYYY/MM/DD/capture-HHMMSS...). A
+// name that doesn't say is the zero time, so it holds every standby file back until it is loaded.
+func captureStart(path string) time.Time {
+	m := captureNameRe.FindStringSubmatch(filepath.ToSlash(path))
+	if m == nil {
+		return time.Time{}
+	}
+	t, err := time.Parse("2006/01/02 150405", m[1]+"/"+m[2]+"/"+m[3]+" "+m[4])
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// unloadedBefore returns the first unloaded main capture file (by start) that starts at or before t.
+func unloadedBefore(unloaded []string, t time.Time) (string, bool) {
+	for _, u := range unloaded {
+		if !captureStart(u).After(t) {
+			return u, true
+		}
+	}
+	return "", false
 }
 
 // selectStandby returns the rows to load from a standby file, and the rest counted by reason.
@@ -63,15 +117,16 @@ func selectStandby(rows []row, have map[uint64]bool) ([]row, map[string]uint64) 
 	var keep []row
 	seen := map[uint64]bool{}
 	for _, r := range rows {
+		q, ok := sqOf(r)
 		switch {
 		case r.event != "":
 			rejects[rejectEvent]++
-		case r.sq == nil:
+		case !ok:
 			rejects[rejectNoSq]++
-		case have[*r.sq] || seen[*r.sq]:
+		case have[q] || seen[q]:
 			rejects[rejectInCapture]++
 		default:
-			seen[*r.sq] = true
+			seen[q] = true
 			keep = append(keep, r)
 		}
 	}
@@ -90,14 +145,19 @@ func mainCaptureReaches(ctx context.Context, conn *ch.Client, table string, t ti
 	return n.Rows() > 0, err
 }
 
-// sqsHeld returns the sq values the table holds in [lo, hi].
-func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64) (map[uint64]bool, error) {
+// sqsHeld returns the sq values the table holds in [lo, hi], among rows received within a day of
+// [from, to]: the table is partitioned by month of rx and not ordered by sq, so the time bound is
+// what keeps this from reading the whole archive's sq column. A day is far wider than any delay
+// between a message's sq and its receipt.
+func sqsHeld(ctx context.Context, conn *ch.Client, table string, lo, hi uint64, from, to time.Time) (map[uint64]bool, error) {
 	have := map[uint64]bool{}
 	var col proto.ColUInt64
+	ts := func(t time.Time) string { return t.UTC().Format("2006-01-02 15:04:05.000000000") }
 	err := conn.Do(ctx, ch.Query{
-		Body:       fmt.Sprintf("SELECT assumeNotNull(sq) AS sq FROM %s WHERE sq BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
-		Parameters: []proto.Parameter{chparam.String("lo", fmt.Sprint(lo)), chparam.String("hi", fmt.Sprint(hi))},
-		Result:     proto.Results{{Name: "sq", Data: &col}},
+		Body: fmt.Sprintf("SELECT assumeNotNull(sq) AS sq FROM %s WHERE rx BETWEEN {from:DateTime64(9, 'UTC')} AND {to:DateTime64(9, 'UTC')} AND sq BETWEEN {lo:UInt64} AND {hi:UInt64}", table),
+		Parameters: []proto.Parameter{chparam.String("lo", fmt.Sprint(lo)), chparam.String("hi", fmt.Sprint(hi)),
+			chparam.String("from", ts(from.Add(-24*time.Hour))), chparam.String("to", ts(to.Add(24*time.Hour)))},
+		Result: proto.Results{{Name: "sq", Data: &col}},
 		OnResult: func(ctx context.Context, b proto.Block) error {
 			for i := 0; i < col.Rows(); i++ {
 				have[col.Row(i)] = true
