@@ -1422,6 +1422,8 @@ func main() {
 	rejectLog := flag.String("reject-log", "", "Append failed files to this reject log (empty = disabled)")
 	fullMode := flag.Bool("full", false, "Load every file; only into an empty table and load log (a reload)")
 	dryRun := flag.Bool("dry-run", false, "List files that would be processed, then exit")
+	reconcileF := flag.Bool("reconcile", false, "Report, per contest/year/mode, the site's listing as last read, the logs on disk and the logs loaded; loads nothing (#78:C10, E3)")
+	namesF := flag.Int("names", 10, "With -reconcile: how many names of each gap to print per folder")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "contest-ingest v%s — Parse Cabrillo contest logs into ClickHouse\n\n", Version)
@@ -1455,6 +1457,27 @@ func main() {
 		log.Fatal(err)
 	} else {
 		*src = v
+	}
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
+	}
+
+	if *reconcileF {
+		wm, err := watermark.LoadWatermarkTable(context.Background(), *host, *db+"."+*logTable)
+		if err != nil {
+			log.Fatalf("Load log: %v", err)
+		}
+		loaded := make(map[string]bool, len(wm))
+		for p := range wm {
+			loaded[p] = true
+		}
+		rows, err := reconcileTree(*src, loaded)
+		if err != nil {
+			log.Fatalf("Reconcile: %v", err)
+		}
+		fmt.Printf("contest-ingest v%s: %s against %s.%s @ %s\n\n", Version, *src, *db, *logTable, *host)
+		printReconcile(os.Stdout, rows, *namesF)
+		return
 	}
 
 	log.Println("=========================================================")

@@ -1,0 +1,10 @@
+[Unit]
+Description=Contest logs, weekly: what the public-log listings added (Sunday 05:00 UTC)
+
+[Timer]
+OnCalendar=Sun *-*-* 05:00:00 UTC
+RandomizedDelaySec=3600
+Persistent=true
+
+[Install]
+WantedBy=timers.target

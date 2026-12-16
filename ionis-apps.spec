@@ -101,7 +101,7 @@ Provides:       ki7mt-ai-lab-apps-contest = %{version}-%{release}
 
 %description contest
 Contest log and Reverse Beacon Network data processing applications:
-- contest-download:  CQ/ARRL Cabrillo log downloader (rate-limited, hash-based)
+- contest-download:  CQ/ARRL public Cabrillo logs, what the listings added (weekly, one request per 3 s)
 - contest-ingest:    Cabrillo V2/V3 parser → ClickHouse (225.7M QSOs from 475K files)
 - rbn-download:      RBN daily ZIP archive downloader (2009-present)
 - rbn-ingest:        RBN ZIP→CSV→ClickHouse ingester (2.18B rows in 3m32s)
@@ -197,6 +197,8 @@ install -p -m 0644 systemd/dscovr-ingest.timer            %{buildroot}%{_unitdir
 install -p -m 0644 systemd/solar-live-update.service      %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/solar-live-update.timer        %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/rbn-download.service           %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/contest-refresh.service        %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/contest-refresh.timer          %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/rbn-download.timer             %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/rbn-ingest.service             %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/rbn-ingest.timer               %{buildroot}%{_unitdir}/
@@ -390,6 +392,8 @@ done
 %files contest
 %{_bindir}/contest-download
 %{_bindir}/contest-ingest
+%{_unitdir}/contest-refresh.service
+%{_unitdir}/contest-refresh.timer
 %{_unitdir}/rbn-download.service
 %{_unitdir}/rbn-download.timer
 %{_unitdir}/rbn-ingest.service
@@ -400,22 +404,36 @@ done
 %pre contest
 # A first install: %%posttrans applies the presets (see %%posttrans wspr).
 [ $1 -eq 1 ] && touch /run/ionis-apps-contest-fresh || :
+# A timer an upgrade adds (see %%pre wspr).
+if [ $1 -gt 1 ]; then
+    for t in contest-refresh.timer; do
+        [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-contest-new-$t
+    done
+fi
 
 %post contest
-%systemd_post rbn-download.timer rbn-ingest.timer
+%systemd_post rbn-download.timer rbn-ingest.timer contest-refresh.timer
 
 %posttrans contest
 if [ -e /run/ionis-apps-contest-fresh ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
-    systemctl preset rbn-download.timer rbn-ingest.timer >/dev/null 2>&1 || :
+    systemctl preset rbn-download.timer rbn-ingest.timer contest-refresh.timer >/dev/null 2>&1 || :
     rm -f /run/ionis-apps-contest-fresh
 fi
+for t in contest-refresh.timer; do
+    if [ -e /run/ionis-apps-contest-new-$t ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || :
+        systemctl preset $t >/dev/null 2>&1 || :
+        if systemctl -q is-enabled $t 2>/dev/null; then systemctl start $t >/dev/null 2>&1 || :; fi
+        rm -f /run/ionis-apps-contest-new-$t
+    fi
+done
 
 %preun contest
-%systemd_preun rbn-download.timer rbn-ingest.timer
+%systemd_preun rbn-download.timer rbn-ingest.timer contest-refresh.timer contest-refresh.service
 
 %postun contest
-%systemd_postun_with_restart rbn-download.timer rbn-ingest.timer
+%systemd_postun_with_restart rbn-download.timer rbn-ingest.timer contest-refresh.timer
 
 %files pskr
 %{_bindir}/pskr-capture

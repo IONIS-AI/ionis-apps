@@ -20,7 +20,7 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 
 | Command | Description |
 |---------|-------------|
-| `contest-download` | Downloads public Cabrillo logs (CQ WW, WPX, ARRL DX, and 12 other contests) |
+| `contest-download` | Downloads public Cabrillo logs (CQ WW, WPX, ARRL DX, and 12 other contests): only what the listings added, one request every 3 s, each arrival recorded with its SHA-256 |
 | `contest-ingest` | Parses and ingests Cabrillo v1/v2/v3 into ClickHouse (258K rps, watermark) |
 
 ### RBN Tools
@@ -76,7 +76,7 @@ Every data source follows a paired **download → ingest** pattern. Downloaders 
 | WSPR | `wspr-live-download` | `wspr-live-ingest` | `wspr.ingest_log` |
 | WsprDaemon | `wsprdaemon-download` | `wsprdaemon-ingest` | `wspr.wsprdaemon_ingest_log` (run together by `wsprdaemon-refresh.timer`) |
 | RBN | `rbn-download` | `rbn-ingest` | `rbn.ingest_log` |
-| Contest | `contest-download` | `contest-ingest` | `contest.ingest_log` |
+| Contest | `contest-download` | `contest-ingest` | `contest.ingest_log` (run together weekly by `contest-refresh.timer`; `contest-ingest -reconcile` reports listing vs disk vs loaded) |
 | PSKR | `pskr-capture` | `pskr-capture-ingest` | `pskr.capture_ingest_log` |
 | Solar (per source) | `solar-{kp,sfi,ssn,xray}-download` | `solar-{kp,sfi,ssn,xray}-ingest` | — (run together by `solar-*-refresh.timer`) |
 

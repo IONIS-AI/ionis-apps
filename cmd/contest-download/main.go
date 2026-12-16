@@ -19,6 +19,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
@@ -37,8 +38,6 @@ import (
 
 // Version can be overridden at build time via -ldflags
 var Version = "dev"
-
-var userAgent = fmt.Sprintf("contest-download/%s (ionis-apps)", Version)
 
 // Contest defines a contest data source.
 type Contest struct {
@@ -243,9 +242,10 @@ func main() {
 	contestKey := flag.String("contest", "all", "Contest key (use --list to see options, or 'all')")
 	year := flag.Int("year", 0, "Download only this year (0 = all years)")
 	mode := flag.String("mode", "", "Download only this mode: ph, cw (empty = all modes)")
-	delay := flag.Duration("delay", 3*time.Second, "Delay between HTTP requests")
+	delay := flag.Duration("delay", spacedBy, "Delay between HTTP requests (see spacedBy for why 3s)")
 	timeout := flag.Duration("timeout", 60*time.Second, "HTTP request timeout")
-	refresh := flag.Bool("refresh", false, "Re-fetch index pages even if manifest exists")
+	refresh := flag.Bool("refresh", false, "Read every year's listing again, not only the newest two (by hand, about quarterly)")
+	recordHeldF := flag.Bool("record-held", false, "Write fetched.tsv lines, without a fetch time, for logs on disk that have none (#78:A); no network")
 	dryRun := flag.Bool("dry-run", false, "Fetch indexes and build manifests only, no log downloads")
 	listContests := flag.Bool("list", false, "List available contests and exit")
 
@@ -279,6 +279,27 @@ func main() {
 		fmt.Printf("Available contests:\n\n")
 		printContestTable(os.Stdout)
 		return
+	}
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "Error: unexpected argument %q: every option is a flag\n", flag.Arg(0))
+		os.Exit(1)
+	}
+
+	unlock, err := lockRun(*destDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
+	}
+	defer unlock()
+
+	if *recordHeldF {
+		os.Exit(recordAllHeld(*destDir))
+	}
+
+	held, err := loadWaits(*destDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
 	}
 
 	// Validate --contest flag
@@ -337,15 +358,30 @@ func main() {
 
 	var work []workItem
 	discoveryFailed := 0
+	waited := 0
+	newest := map[string]int{} // series -> its newest published year
 	for _, c := range contests {
 		if *contestKey != "all" && c.Key != *contestKey {
+			continue
+		}
+		if until, ok := held[hostOf(c.BaseURL)]; ok && time.Now().Before(until) {
+			fmt.Printf("  %s: %s asked us to wait until %s; not asked this run\n", c.Name, hostOf(c.BaseURL), until.Format(time.RFC3339))
+			waited++
 			continue
 		}
 		// Ask the site what it publishes rather than trusting a hardcoded ceiling.
 		// c is a range copy, so reassigning YearIIDs here is local to this pass.
 		var years []int
+		var folders []workDir
 		if c.IndexType == "arrl" {
 			discovered, derr := discoverARRLYears(ctx, client, c)
+			sleepWithContext(ctx, *delay) // every request is spaced, discovery's too
+			if w := (*waitError)(nil); errors.As(derr, &w) {
+				held[w.host] = w.until
+				fmt.Printf("  %s: %v\n", c.Name, w)
+				waited++
+				continue
+			}
 			if derr != nil {
 				fmt.Printf("  WARNING: %s: instance-ID discovery failed (%v) - using the built-in map\n", c.Name, derr)
 				discovered = c.YearIIDs
@@ -356,10 +392,31 @@ func main() {
 				years = append(years, y)
 			}
 			sort.Ints(years)
+			for _, y := range years {
+				folders = append(folders, workDir{year: y, subdir: fmt.Sprintf("%d", y)})
+			}
 		} else {
-			var probeFailures int
-			years, probeFailures = discoverCQYears(ctx, client, c, time.Now().UTC().Year()+1, *delay)
-			discoveryFailed += probeFailures
+			// The site's public-logs page links each year it publishes; nothing is guessed.
+			page, err := httpGet(ctx, client, c.BaseURL)
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held[w.host] = w.until
+				fmt.Printf("  %s: %v\n", c.Name, w)
+				waited++
+				sleepWithContext(ctx, *delay)
+				continue
+			}
+			if err != nil {
+				fmt.Printf("  WARNING: %s: %s: %v\n", c.Name, c.BaseURL, err)
+				discoveryFailed++
+			} else {
+				folders = cqFolders(page, c)
+				for _, f := range folders {
+					if len(years) == 0 || years[len(years)-1] != f.year {
+						years = append(years, f.year)
+					}
+				}
+			}
+			sleepWithContext(ctx, *delay)
 		}
 		if len(years) > 0 {
 			fmt.Printf("  %s: site publishes %d-%d (%d years)\n", c.Name, years[0], years[len(years)-1], len(years))
@@ -368,33 +425,17 @@ func main() {
 			discoveryFailed++
 		}
 
-		for _, y := range years {
-			if *year != 0 && y != *year {
+		if len(years) > 0 {
+			newest[c.Key] = years[len(years)-1]
+		}
+		for _, f := range folders {
+			if *year != 0 && f.year != *year {
 				continue
 			}
-			if len(c.Modes) > 0 {
-				for _, m := range c.Modes {
-					if *mode != "" && m != *mode {
-						continue
-					}
-					work = append(work, workItem{
-						contest: c,
-						year:    y,
-						mode:    m,
-						subdir:  fmt.Sprintf("%d%s", y, m),
-					})
-				}
-			} else {
-				if *mode != "" {
-					continue
-				}
-				work = append(work, workItem{
-					contest: c,
-					year:    y,
-					mode:    "",
-					subdir:  fmt.Sprintf("%d", y),
-				})
+			if *mode != "" && f.mode != *mode {
+				continue
 			}
+			work = append(work, workItem{contest: c, year: f.year, mode: f.mode, subdir: f.subdir})
 		}
 	}
 
@@ -412,15 +453,18 @@ func main() {
 	}
 
 	// Totals across all work items
-	var totalDownloaded, totalSkipped, totalFailed, totalRemaining int
+	var totalDownloaded, totalSkipped, totalFailed, totalRemaining, totalNotServed int
 
 	for _, w := range work {
 		if ctx.Err() != nil {
 			break
 		}
+		if until, ok := held[hostOf(w.contest.BaseURL)]; ok && time.Now().Before(until) {
+			continue // told to wait during this run
+		}
 
 		contestDir := filepath.Join(*destDir, w.contest.Key, w.subdir)
-		if err := os.MkdirAll(contestDir, 0755); err != nil {
+		if err := os.MkdirAll(contestDir, 0o2775); err != nil { // group ionis-data writes here too
 			fmt.Fprintf(os.Stderr, "Error: cannot create %s: %v\n", contestDir, err)
 			continue
 		}
@@ -431,11 +475,10 @@ func main() {
 		manifestPath := filepath.Join(contestDir, "manifest.txt")
 		var entries []logEntry
 
-		if !*refresh {
-			if existing, err := readManifest(manifestPath); err == nil && len(existing) > 0 {
-				entries = existing
-				fmt.Printf("  Manifest cached: %d logs\n", len(entries))
-			}
+		existing, merr := readManifest(manifestPath)
+		if !readListing(w.year, newest[w.contest.Key], merr == nil && len(existing) > 0, *refresh) {
+			entries = existing
+			fmt.Printf("  Listing saved: %d logs (older than the newest %d years; -refresh reads it again)\n", len(entries), recentYears)
 		}
 
 		if entries == nil {
@@ -454,6 +497,12 @@ func main() {
 				fetched, err = fetchCQIndex(ctx, client, indexURL)
 			}
 
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held[w.host] = w.until
+				fmt.Printf("  %v\n", w)
+				waited++
+				continue
+			}
 			if err != nil {
 				fmt.Printf("  WARNING: index fetch failed: %v (skipping)\n", err)
 				fmt.Println()
@@ -523,8 +572,18 @@ func main() {
 				logURL = w.contest.BaseURL + w.subdir + "/" + e.Callsign + ".log"
 			}
 
-			size, err := downloadFile(ctx, client, logURL, logFile)
-			if err != nil {
+			size, err := fetchLog(ctx, client, logURL, logFile, time.Now)
+			if w := (*waitError)(nil); errors.As(err, &w) {
+				held[w.host] = w.until
+				fmt.Printf("  %v; the rest of this folder waits\n", w)
+				waited++
+				totalRemaining += len(entries) - i
+				break
+			}
+			if errors.Is(err, errNotServed) {
+				fmt.Printf("  [%*d/%d] %s: %v\n", countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
+				totalNotServed++
+			} else if err != nil {
 				fmt.Printf("  [%*d/%d] %s FAILED: %v\n",
 					countWidth(len(entries)), i+1, len(entries), e.Callsign+".log", err)
 				failed++
@@ -549,6 +608,7 @@ func main() {
 	fmt.Printf("  Downloaded: %d logs\n", totalDownloaded)
 	fmt.Printf("  Skipped:    %d (already on disk)\n", totalSkipped)
 	fmt.Printf("  Failed:     %d\n", totalFailed)
+	fmt.Printf("  Not served: %d (listed, but the site answers 404: its state, not a failure)\n", totalNotServed)
 	if totalRemaining > 0 {
 		fmt.Printf("  Remaining:  %d\n", totalRemaining)
 		fmt.Println("  Run again to resume.")
@@ -557,9 +617,35 @@ func main() {
 	if discoveryFailed > 0 {
 		fmt.Printf("  Discovery failures: %d (a series fell back to the built-in map or found nothing)\n", discoveryFailed)
 	}
-	if totalFailed > 0 || discoveryFailed > 0 {
+	if waited > 0 {
+		fmt.Printf("  Told to wait: %d time(s); saved in %s, so the next run honours it\n", waited, waitsFile)
+	}
+	if err := held.save(*destDir); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: saving %s: %v\n", waitsFile, err)
 		os.Exit(1)
 	}
+	if totalFailed > 0 || discoveryFailed > 0 || waited > 0 {
+		os.Exit(1)
+	}
+}
+
+// recordAllHeld runs recordHeld on every <series>/<folder> under dest.
+func recordAllHeld(dest string) int {
+	dirs, _ := filepath.Glob(filepath.Join(dest, "*", "*"))
+	total := 0
+	for _, d := range dirs {
+		if fi, err := os.Stat(d); err != nil || !fi.IsDir() {
+			continue
+		}
+		n, err := recordHeld(d, time.Now())
+		total += n
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %s: %v\n", d, err)
+			return 1
+		}
+	}
+	fmt.Printf("Recorded %d logs held before arrivals were recorded\n", total)
+	return 0
 }
 
 // fetchCQIndex fetches a CQ-style directory listing and extracts .log links.
@@ -602,40 +688,6 @@ func discoverARRLYears(ctx context.Context, client *http.Client, c Contest) (map
 		return nil, fmt.Errorf("%s: no instance IDs found", url)
 	}
 	return out, nil
-}
-
-// discoverCQYears probes the site for the year directories it actually serves.
-// discoverCQYears probes the site for the year directories it actually serves.
-// It returns the years found and the number of probes that failed for a reason
-// other than 404. That distinction is the whole point: a 404 means the site does
-// not publish that year, while a timeout or a 500 means we could not find out.
-// Collapsing them made a site outage look identical to a site with no archive,
-// and the run reported success either way.
-func discoverCQYears(ctx context.Context, client *http.Client, c Contest, ceiling int, delay time.Duration) ([]int, int) {
-	var years []int
-	probeFailures := 0
-	for y := c.YearMin; y <= ceiling; y++ {
-		subdirs := []string{fmt.Sprintf("%d", y)}
-		if len(c.Modes) > 0 {
-			subdirs = nil
-			for _, m := range c.Modes {
-				subdirs = append(subdirs, fmt.Sprintf("%d%s", y, m))
-			}
-		}
-		for _, sd := range subdirs {
-			_, err := httpGet(ctx, client, c.BaseURL+sd+"/")
-			if err == nil {
-				years = append(years, y)
-				break
-			}
-			if !strings.Contains(err.Error(), "HTTP 404") {
-				fmt.Printf("  WARNING: %s %s: probe failed (%v) - cannot tell if this year is published\n", c.Name, sd, err)
-				probeFailures++
-			}
-			sleepWithContext(ctx, delay)
-		}
-	}
-	return years, probeFailures
 }
 
 func fetchCQIndex(ctx context.Context, client *http.Client, url string) ([]logEntry, error) {
@@ -734,6 +786,9 @@ func httpGet(ctx context.Context, client *http.Client, url string) ([]byte, erro
 	}
 	defer resp.Body.Close()
 
+	if w := askedToWait(resp, time.Now()); w != nil {
+		return nil, w
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
 	}
@@ -744,46 +799,6 @@ func httpGet(ctx context.Context, client *http.Client, url string) ([]byte, erro
 	}
 
 	return body, nil
-}
-
-// downloadFile GETs a URL and writes it atomically via tmp+rename.
-func downloadFile(ctx context.Context, client *http.Client, url, destPath string) (int64, error) {
-	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
-	if err != nil {
-		return 0, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("User-Agent", userAgent)
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return 0, fmt.Errorf("HTTP GET: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("HTTP %d: %s", resp.StatusCode, resp.Status)
-	}
-
-	tmpPath := destPath + ".tmp"
-	f, err := os.Create(tmpPath)
-	if err != nil {
-		return 0, fmt.Errorf("create file: %w", err)
-	}
-
-	n, err := io.Copy(f, resp.Body)
-	f.Close()
-
-	if err != nil {
-		os.Remove(tmpPath)
-		return 0, fmt.Errorf("write: %w", err)
-	}
-
-	if err := os.Rename(tmpPath, destPath); err != nil {
-		os.Remove(tmpPath)
-		return 0, fmt.Errorf("rename: %w", err)
-	}
-
-	return n, nil
 }
 
 // writeManifest writes log entries to a manifest file.
