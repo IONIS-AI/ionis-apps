@@ -9,4 +9,9 @@ Type=oneshot
 User=ionis-ingest
 Group=ionis-data
 EnvironmentFile=-/etc/ionis-apps/paths.conf
-ExecStart=/usr/bin/pskr-capture-ingest --host ${IONIS_CH_HOST}
+# Then a standby capture's files, copied beside the capture root after a planned shift
+# (#78:C13): only messages the table lacks, and only once the main capture is loaded past them,
+# so a file can wait an hour or two. No folder (no shift yet) is nothing to load. The standby
+# pass runs even when the main pass fails (one bad file must not hold it back), and the unit
+# fails if either does, the main pass's status first.
+ExecStart=/bin/sh -c '/usr/bin/pskr-capture-ingest --host "$IONIS_CH_HOST"; m=$$?; /usr/bin/pskr-capture-ingest --host "$IONIS_CH_HOST" --standby "$IONIS_PSKR_DATA_DIR/capture-standby"; s=$$?; [ "$$m" -ne 0 ] && exit "$$m"; exit "$$s"'
