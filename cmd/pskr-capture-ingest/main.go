@@ -372,7 +372,13 @@ func main() {
 		root = filepath.Join(d, "capture")
 	}
 	// The capture root as a real folder: a walk does not enter a root that is a link, so a linked
-	// root would read as no files at all, and with -standby as no unloaded main file.
+	// root would read as no files at all, and with -standby as no unloaded main file. rootGiven is
+	// it as configured, which -standby's folder sits beside.
+	rootGiven, err := filepath.Abs(root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	if r, err := filepath.EvalSymlinks(root); err != nil {
 		fmt.Fprintf(os.Stderr, "capture root %s: %v -- nothing loaded\n", root, err)
 		os.Exit(1)
@@ -389,8 +395,10 @@ func main() {
 	walkRoot := root
 	if *standby != "" {
 		var err error
+		var given string
 		if root, err = filepath.Abs(root); err == nil {
 			walkRoot, err = filepath.Abs(*standby)
+			given = walkRoot
 		}
 		// Its parent resolved as the capture root was (the data folder may be reached through a
 		// link), the folder itself not: a link there is refused below.
@@ -415,9 +423,13 @@ func main() {
 			fmt.Fprintf(os.Stderr, "-standby %s must be a folder, not a link or a file (%v)\n", walkRoot, err)
 			os.Exit(1)
 		}
-		// A sibling of the capture root, so the two walks never meet and every standby path is
-		// "../<folder>/...".
-		if filepath.Dir(walkRoot) != filepath.Dir(root) || walkRoot == root {
+		// A sibling of the capture root as configured (or of the folder it links to), so the two
+		// walks never meet; every standby path is "../<folder>/..." either way.
+		beside := filepath.Dir(given) == filepath.Dir(rootGiven) || filepath.Dir(walkRoot) == filepath.Dir(root)
+		if p, err := filepath.EvalSymlinks(filepath.Dir(rootGiven)); err == nil && p == filepath.Dir(walkRoot) {
+			beside = true
+		}
+		if !beside || walkRoot == root || filepath.Base(walkRoot) == filepath.Base(rootGiven) {
 			fmt.Fprintf(os.Stderr, "-standby %s must be a folder beside the capture root %s\n", walkRoot, root)
 			os.Exit(1)
 		}
@@ -430,6 +442,16 @@ func main() {
 		os.Exit(1)
 	}
 	defer unlock()
+	// A loaded file's file_path: relative to the capture root, so a standby file's is
+	// "../<standby folder>/<its path there>".
+	relOf := func(path string) string {
+		if *standby == "" {
+			rel, _ := filepath.Rel(root, path)
+			return rel
+		}
+		rel, _ := filepath.Rel(walkRoot, path)
+		return "../" + filepath.Base(walkRoot) + "/" + filepath.ToSlash(rel)
+	}
 	fmt.Printf("pskr-capture-ingest v%s\n  %s -> %s\n", Version, walkRoot, *table)
 	ctx := context.Background()
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
@@ -486,7 +508,7 @@ func main() {
 				return nil
 			}
 		}
-		rel, _ := filepath.Rel(root, path)
+		rel := relOf(path)
 		if _, ok := wm[rel]; ok {
 			done++
 			return nil
@@ -537,7 +559,7 @@ func main() {
 	if !*full {
 		kept := todo[:0]
 		for _, path := range todo {
-			rel, _ := filepath.Rel(root, path)
+			rel := relOf(path)
 			n, err := chparam.Count(ctx, conn, *table, "file_path = {p:String}", chparam.String("p", rel))
 			switch {
 			case err != nil:
@@ -564,13 +586,18 @@ func main() {
 	}
 	jobs, results := make(chan string), make(chan result)
 	var wg sync.WaitGroup
+	// With -standby, one file at a time, in path order: where two standby files hold one message,
+	// the first by path is the row, whatever order parsing would finish in (a reload gives the same).
+	if *standby != "" {
+		*workers = 1
+	}
 	for i := 0; i < *workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for path := range jobs {
 				start := time.Now()
-				rel, _ := filepath.Rel(root, path)
+				rel := relOf(path)
 				rows, trunc, err := parseFile(path)
 				var size int64
 				var mtime time.Time
@@ -600,10 +627,11 @@ func main() {
 			continue
 		}
 		if r.truncated && *standby != "" {
-			// A standby file cut short is a copy not yet complete, not a crashed hour: loading
-			// its prefix would mark the whole file loaded. Left for a run after the copy.
-			fmt.Printf("  %s: gzip stream cut short -- a copy not yet complete? not loaded\n", r.rel)
-			deferred++
+			// Standby files are put in place whole, by a rename, so one cut short is damaged, not
+			// a copy in progress: loading its prefix would mark the whole file loaded. Not loaded,
+			// and the run fails, so it is replaced (docs: the standby runbook).
+			fmt.Fprintf(os.Stderr, "  FAIL %s: gzip stream cut short -- replace it from the standby's copy; not loaded\n", r.rel)
+			failed++
 			continue
 		}
 		if r.truncated {
