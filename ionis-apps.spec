@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.24.0
+Version:        4.25.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,15 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.25.0-1
+- pskr-capture writes a "silent" event after -silent (default 5 min) with no message and
+  "resumed", naming the first message back, when they return (#78:A4). Covers a running
+  capture only: while pskr-capture is not running nothing is written (missing hours)
+- rbn-download, wspr-download, wspr-live-download, goes-xrs-download and
+  dscovr-archive-download record each file's bytes, SHA-256, fetch time and URL in its
+  folder's fetched.tsv, before it is renamed into place (#78:A3); the writer is shared
+  with contest-download (internal/common)
+
 * Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.24.0-1
 - pskr-capture-ingest -standby <folder beside the capture root> (#78:C13): loads a standby
   capture's files, only messages whose sq the table lacks, under file_path ../<folder>/<path>;
