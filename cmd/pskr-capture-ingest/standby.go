@@ -86,11 +86,11 @@ func sqOf(r row) (uint64, bool) {
 	// tag would also take "SQ"), and only a whole number. JSONExtract also takes "5" or 5.0; where
 	// they differ this finds no sq, and the line is left out (no_sq), never loaded twice.
 	var p map[string]json.RawMessage
-	var q uint64
-	if json.Unmarshal([]byte(r.payloadText), &p) != nil || p["sq"] == nil || json.Unmarshal(p["sq"], &q) != nil {
+	var q *uint64 // a pointer: "sq": null is no sq, not 0
+	if json.Unmarshal([]byte(r.payloadText), &p) != nil || p["sq"] == nil || json.Unmarshal(p["sq"], &q) != nil || q == nil {
 		return 0, false
 	}
-	return q, true
+	return *q, true
 }
 
 // standbySpan is what a standby file covers: its messages' sq range and receive times.
