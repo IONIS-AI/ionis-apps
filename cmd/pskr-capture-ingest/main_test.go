@@ -213,3 +213,21 @@ func TestCaptureFileNames(t *testing.T) {
 		}
 	}
 }
+
+func TestLoadLockIsExclusive(t *testing.T) {
+	table := fmt.Sprintf("test_%d.lock_check", os.Getpid())
+	unlock, err := lockLoad(table)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove("/tmp/pskr-capture-ingest-" + table + ".lock")
+	if _, err := lockLoad(table); err == nil {
+		t.Error("a second run took the lock")
+	}
+	unlock()
+	again, err := lockLoad(table)
+	if err != nil {
+		t.Fatalf("not released: %v", err)
+	}
+	again()
+}
