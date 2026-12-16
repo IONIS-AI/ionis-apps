@@ -30,7 +30,7 @@ func TestReconcileShowsEveryGap(t *testing.T) {
 	os.WriteFile(filepath.Join(d, "manifest.txt"), []byte("k1abc\nw1aw\nn0call\nupper\n"), 0o644)
 	loaded := map[string]bool{"cq-ww/2026cw/k1abc.log": true, "arrl-dx-cw/2025/k1abc.log": true, "cq-ww/2026cw/UPPER.LOG": true,
 		"cq-ww/2026cw/removed.log": true, "cq-wpx/2010ph/gone.log": true}
-	rows, err := reconcileTree(root, loaded)
+	rows, err := reconcileTree(root, "", loaded)
 	if err != nil || len(rows) != 3 {
 		t.Fatal(rows, err)
 	}
@@ -61,7 +61,7 @@ func TestReconcileShowsEveryGap(t *testing.T) {
 const arrivalHeaderForTest = "file\tbytes\tsha256\tfetched_at\turl\tnote\n"
 
 func TestReconcileRefusesAnUnreadableArchive(t *testing.T) {
-	if _, err := reconcileTree(filepath.Join(t.TempDir(), "not-mounted"), nil); err == nil {
+	if _, err := reconcileTree(filepath.Join(t.TempDir(), "not-mounted"), "", nil); err == nil {
 		t.Error("a missing archive reported as empty")
 	}
 }
@@ -97,7 +97,7 @@ func TestNoListingIsUnknownNotEmpty(t *testing.T) {
 	d := filepath.Join(root, "cq-ww", "2027cw")
 	os.MkdirAll(d, 0o755)
 	os.WriteFile(filepath.Join(d, "k1abc.log"), []byte("x"), 0o644)
-	rows, err := reconcileTree(root, nil)
+	rows, err := reconcileTree(root, "", nil)
 	if err != nil || len(rows) != 1 || !rows[0].NoListing || rows[0].NotListed != 0 {
 		t.Fatal(rows, err)
 	}
@@ -105,5 +105,26 @@ func TestNoListingIsUnknownNotEmpty(t *testing.T) {
 	printReconcile(&out, rows, 10)
 	if !strings.Contains(out.String(), "no listing saved") || strings.Contains(out.String(), "not listed:") {
 		t.Errorf("%s", out.String())
+	}
+}
+
+func TestReconcileRefusesTheOldArchivesParent(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "_v2", "cq-ww", "2026cw"), 0o755)
+	if _, err := reconcileTree(root, "", nil); err == nil || !strings.Contains(err.Error(), "_v2") {
+		t.Errorf("%v", err)
+	}
+}
+
+// -contest limits the scan, so another series' unreadable folder doesn't stop the report.
+func TestReconcileOneContestScansOnlyIt(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(filepath.Join(root, "cq-ww", "2026cw"), 0o755)
+	os.MkdirAll(filepath.Join(root, "arrl-10m", "2025"), 0o755)
+	os.Chmod(filepath.Join(root, "arrl-10m"), 0o000)
+	defer os.Chmod(filepath.Join(root, "arrl-10m"), 0o755)
+	rows, err := reconcileTree(root, "cq-ww", map[string]bool{"arrl-10m/2025/x.log": true, "cq-ww/2026cw/y.log": true})
+	if err != nil || len(rows) != 1 || rows[0].Contest != "cq-ww" || rows[0].LoadedGone != 1 {
+		t.Fatal(rows, err)
 	}
 }

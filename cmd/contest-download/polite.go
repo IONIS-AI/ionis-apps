@@ -368,19 +368,21 @@ func (a arrival) line() string {
 // recordArrival appends a's line to dir's fetched.tsv (the header first, for a new file) and syncs it.
 func recordArrival(dir string, a arrival) error {
 	path := filepath.Join(dir, arrivalFile)
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o664)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o664)
 	if err != nil {
 		return err
 	}
 	fi, err := f.Stat()
 	if err == nil && fi.Size() > 0 {
 		// A line cut short (a full disk, a crash) is cut off, so this one starts clean and the
-		// fragment is never mistaken for a record.
-		var b []byte
-		if b, err = os.ReadFile(path); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
-			err = f.Truncate(int64(strings.LastIndexByte(string(b), '\n') + 1))
-			if err == nil {
-				fi, err = f.Stat()
+		// fragment is never mistaken for a record. Only the last byte is read, unless it's cut.
+		var last [1]byte
+		if _, err = f.ReadAt(last[:], fi.Size()-1); err == nil && last[0] != '\n' {
+			var b []byte
+			if b, err = os.ReadFile(path); err == nil {
+				if err = f.Truncate(int64(strings.LastIndexByte(string(b), '\n') + 1)); err == nil {
+					fi, err = f.Stat()
+				}
 			}
 		}
 	}
@@ -456,7 +458,13 @@ func noteNotServed(dir, name string) error {
 	if err != nil {
 		return err
 	}
-	_, err = f.WriteString(name + "\n")
+	// Group-writable whatever the umask, as fetched.tsv is: both accounts append here.
+	if fi, serr := f.Stat(); serr == nil && fi.Size() == 0 {
+		err = f.Chmod(0o664)
+	}
+	if err == nil {
+		_, err = f.WriteString(name + "\n")
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -486,7 +494,11 @@ func recordHeld(dir string, today time.Time) (int, error) {
 	}
 	n := 0
 	for _, e := range ents {
-		if !e.Type().IsRegular() || !isLog(e.Name()) || have[e.Name()] {
+		if !isLog(e.Name()) || have[e.Name()] {
+			continue
+		}
+		// A regular file, or a link to one, as the loader takes it.
+		if fi, err := os.Stat(filepath.Join(dir, e.Name())); err != nil || !fi.Mode().IsRegular() {
 			continue
 		}
 		sum, size, err := hashFile(filepath.Join(dir, e.Name()))

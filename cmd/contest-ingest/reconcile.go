@@ -59,14 +59,20 @@ type reconRow struct {
 	loadedGone                          []string
 }
 
-// reconcileTree builds one row per <contest>/<folder> found on disk or in the load log. loaded
-// holds the load log's file paths, relative to root. An unreadable root or folder is an error,
-// never an empty row.
-func reconcileTree(root string, loaded map[string]bool) ([]reconRow, error) {
+// reconcileTree builds one row per <contest>/<folder> found on disk or in the load log, for one
+// contest or (contest "") all. loaded holds the load log's file paths, relative to root. An
+// unreadable root or folder is an error, never an empty row.
+func reconcileTree(root, contest string, loaded map[string]bool) ([]reconRow, error) {
 	if fi, err := os.Stat(root); err != nil {
 		return nil, err
 	} else if !fi.IsDir() {
 		return nil, fmt.Errorf("%s is not a directory", root)
+	}
+	// The parent of the archive holds the first-generation download, which stops years early;
+	// counted against the load log it reports a third of the corpus missing (fleet-ops
+	// STORAGE-DICTIONARY, 2026-09-22). A root with _v2 in it is that parent.
+	if fi, err := os.Stat(filepath.Join(root, "_v2")); err == nil && fi.IsDir() {
+		return nil, fmt.Errorf("%s holds _v2: it is the old archive's parent; use -src %s", root, filepath.Join(root, "_v2"))
 	}
 	rows := map[string]*reconRow{}
 	get := func(contest, folder string) *reconRow {
@@ -82,7 +88,7 @@ func reconcileTree(root string, loaded map[string]bool) ([]reconRow, error) {
 	}
 	onDisk := map[string]bool{} // contest/folder/file, as the load log writes it
 	for _, s := range series {
-		if !s.IsDir() || strings.HasPrefix(s.Name(), ".") || strings.HasPrefix(s.Name(), "_") {
+		if !s.IsDir() || strings.HasPrefix(s.Name(), ".") || strings.HasPrefix(s.Name(), "_") || contest != "" && s.Name() != contest {
 			continue
 		}
 		folders, err := os.ReadDir(filepath.Join(root, s.Name()))
@@ -101,7 +107,7 @@ func reconcileTree(root string, loaded map[string]bool) ([]reconRow, error) {
 	}
 	// Loaded logs no longer on disk, folders included.
 	for p := range loaded {
-		if onDisk[p] {
+		if onDisk[p] || contest != "" && !strings.HasPrefix(p, contest+"/") {
 			continue
 		}
 		dir, file := path.Split(p)

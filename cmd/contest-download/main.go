@@ -546,6 +546,11 @@ func main() {
 			entries = fetched
 			fmt.Printf("  %d logs found\n", len(entries))
 
+			// A new listing makes the folder's known 404s stale, dry run or not.
+			if err := os.Remove(filepath.Join(contestDir, notServedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "  ERROR: %v\n", err)
+				totalFailed++
+			}
 			if err := writeManifest(manifestPath, entries); err != nil {
 				// The reconcile table would show the old listing as the latest: a failure.
 				fmt.Fprintf(os.Stderr, "  ERROR: cannot save the listing: %v\n", err)

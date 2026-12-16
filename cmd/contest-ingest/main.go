@@ -1474,18 +1474,9 @@ func main() {
 		for p := range wm {
 			loaded[p] = true
 		}
-		rows, err := reconcileTree(*src, loaded)
+		rows, err := reconcileTree(*src, *contest, loaded)
 		if err != nil {
 			log.Fatalf("Reconcile: %v", err)
-		}
-		if *contest != "" {
-			kept := rows[:0]
-			for _, r := range rows {
-				if r.Contest == *contest {
-					kept = append(kept, r)
-				}
-			}
-			rows = kept
 		}
 		fmt.Printf("contest-ingest v%s: %s against %s.%s @ %s\n\n", Version, *src, *db, *logTable, *host)
 		printReconcile(os.Stdout, rows, *namesF)
