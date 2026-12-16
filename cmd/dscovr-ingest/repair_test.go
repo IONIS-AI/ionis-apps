@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,6 +34,10 @@ func TestTheRuleRestoresOnlyNullsStoredAsZero(t *testing.T) {
 			func(r zeroRow) bool { return r.Temperature == nil && *r.Speed == 400 && *r.Density == 5 && *r.Bt == 5 }},
 		{row(2, f32(0), f32(4), f32(0), f32(2), f32(400), f32(5), f32(9e4)), false, nil},
 		{row(3, nil, nil, nil, nil, nil, nil, nil), false, nil},
+		{row(4, f32(-2), f32(0), f32(0), f32(1), f32(400), f32(5), f32(9e4)), true,
+			func(r zeroRow) bool {
+				return r.Bt == nil && r.BxGSM != nil && *r.BxGSM == 0 && *r.ByGSM == 1 && *r.BzGSM == -2
+			}},
 	}
 	for i, c := range cases {
 		if falseZero(c.in) != c.match {
@@ -43,7 +48,7 @@ func TestTheRuleRestoresOnlyNullsStoredAsZero(t *testing.T) {
 			t.Errorf("case %d: corrected wrong: %+v", i, correct(c.in, nulled{}))
 		}
 	}
-	want := nulled{"speed": 1, "density": 1, "temperature": 2, "bt": 1, "bx_gsm": 1, "by_gsm": 1, "bz_gsm": 1}
+	want := nulled{"speed": 1, "density": 1, "temperature": 2, "bt": 2, "bx_gsm": 1, "by_gsm": 1, "bz_gsm": 1}
 	for k, v := range want {
 		if n[k] != v {
 			t.Errorf("%s nulled %d, want %d", k, n[k], v)
@@ -97,6 +102,7 @@ func TestSameRowsCatchesAnyDifference(t *testing.T) {
 		"null":    func(r *zeroRow) { r.BxGSM = f32(0) },
 		"source":  func(r *zeroRow) { r.SourceFile = "x" },
 		"version": func(r *zeroRow) { r.UpdatedAt = r.UpdatedAt.Add(time.Second) },
+		"-0":      func(r *zeroRow) { r.Temperature = f32(float32(math.Copysign(0, -1))) },
 	} {
 		b := []zeroRow{a[0]}
 		change(&b[0])
@@ -111,8 +117,17 @@ func TestSameRowsCatchesAnyDifference(t *testing.T) {
 
 func TestExpectAfter(t *testing.T) {
 	before := counts{Rows: 10, Matching: 3, Speed: 1, Bt: 2}
-	got := expectAfter(before, nulled{"speed": 2, "bt": 1, "bz_gsm": 1})
-	if got != (counts{Rows: 10, Matching: 0, Speed: 3, Bt: 3, BzGSM: 1}) {
+	got := expectAfter(before, nulled{"speed": 2, "bt": 1, "bz_gsm": 1}, 3)
+	if got != (counts{Rows: 10, Matching: 0, Speed: 3, Bt: 3, BzGSM: 1, Run: 3}) {
 		t.Errorf("%+v", got)
+	}
+}
+
+// A NaN stored in a row reads back equal to itself, so it does not block the backup check.
+func TestANaNReadsBackEqual(t *testing.T) {
+	nan := float32(math.NaN())
+	a := []zeroRow{row(1, &nan, f32(5), nil, f32(2), f32(0), f32(5), f32(9e4))}
+	if err := sameRows([]zeroRow{a[0]}, a); err != nil {
+		t.Fatal(err)
 	}
 }

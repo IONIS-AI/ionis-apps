@@ -365,6 +365,9 @@ func main() {
 	defer cancel()
 
 	if *repairF {
+		if *dryRun {
+			log.Fatal("-null-false-zeros is a dry run without -apply; -dry-run does not combine with it")
+		}
 		conn, err := ch.Dial(ctx, ch.Options{Address: *chHost, Compression: ch.CompressionLZ4})
 		if err != nil {
 			log.Fatalf("ClickHouse connection failed: %v", err)
