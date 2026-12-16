@@ -10,10 +10,11 @@ package main
 // sent null: field by field for the plasma values (each null became its own 0), and for the field
 // components only where Bt is 0 too (a single component of 0 with Bt above 0 is a real reading).
 //
-// Before anything is re-inserted, the affected rows as they stand are written to a Parquet file in
-// <raw-dir>/history/ with a .meta.json (rows, SHA-256): those rows predate the raw layer, so the file
-// is their only other copy. The run refuses to insert if the file does not read back as exactly
-// those rows. The corrected rows are inserted with a later updated_at, the table's
+// Before anything is re-inserted, the affected rows as they stand are written to
+// <raw-dir>/history/false-zeros-<run>/dscovr.parquet with a meta.json (rows, SHA-256): those rows
+// predate the raw layer, so the file is their only other copy. The run refuses to insert unless the
+// file reads back as exactly those rows and is durable. The corrected rows are inserted with a
+// later updated_at, the table's
 // ReplacingMergeTree version, so nothing is deleted or updated in place.
 
 import (
@@ -160,10 +161,13 @@ type backupMeta struct {
 	Reason    string    `json:"reason"`
 }
 
-// writeBackup writes rows to dir/history/<name>.parquet and its .meta.json, both whole or not at
-// all, never over an existing file; it reads the file back and refuses unless it holds exactly rows.
+// writeBackup writes rows and their meta to dir/history/<name>/{dscovr.parquet,meta.json}. Both
+// are written and synced in a staging folder beside it, read back (refused unless the file holds
+// exactly rows), and published together by renaming the folder; an existing backup of that name
+// is never replaced. Every directory entry on the way is synced before it returns, since the
+// caller re-inserts only after a durable backup.
 func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, error) {
-	// The raw folder must already exist: one made here would need its own parents synced too.
+	// The raw folder is provisioned by the package; it is not made here.
 	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 		return "", fmt.Errorf("the raw folder %s is not there: %v", dir, err)
 	}
@@ -171,70 +175,74 @@ func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, err
 	if err := os.Mkdir(hist, 0o775); err != nil && !errors.Is(err, os.ErrExist) { // as the raw folders: ionis-data writes there
 		return "", err
 	}
-	path := filepath.Join(hist, name+".parquet")
-	tmp, err := os.CreateTemp(hist, "."+name+"-*.tmp")
+	final := filepath.Join(hist, name)
+	if _, err := os.Lstat(final); !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("%s is there already (%v): not replaced", final, err)
+	}
+	stage, err := os.MkdirTemp(hist, "."+name+"-*")
 	if err != nil {
 		return "", err
 	}
-	defer os.Remove(tmp.Name())
-	w := parquet.NewGenericWriter[zeroRow](tmp)
-	_, werr := w.Write(rows)
-	if werr == nil {
-		werr = w.Close()
+	defer os.RemoveAll(stage) // gone once renamed; what is left of a failed run otherwise
+	pq := filepath.Join(stage, "dscovr.parquet")
+	if err := writeSynced(pq, func(f *os.File) error {
+		w := parquet.NewGenericWriter[zeroRow](f)
+		if _, err := w.Write(rows); err != nil {
+			return err
+		}
+		return w.Close()
+	}); err != nil {
+		return "", err
 	}
-	if werr == nil {
-		werr = tmp.Sync()
-	}
-	if err := tmp.Close(); werr == nil {
-		werr = err
-	}
-	if werr != nil {
-		return "", werr
-	}
-	back, sum, size, err := readBackup(tmp.Name())
+	back, sum, size, err := readBackup(pq)
 	if err != nil {
 		return "", fmt.Errorf("reading the backup back: %w", err)
 	}
 	if err := sameRows(back, rows); err != nil {
 		return "", fmt.Errorf("the backup does not hold the rows to be replaced: %w", err)
 	}
-	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
-		return "", err
-	}
-	meta.File, meta.Rows, meta.Bytes, meta.SHA256 = filepath.Base(path), len(back), size, sum
+	meta.File, meta.Rows, meta.Bytes, meta.SHA256 = "dscovr.parquet", len(back), size, sum
 	b, _ := json.MarshalIndent(meta, "", "  ")
-	mt, err := os.CreateTemp(hist, "."+name+"-meta-*.tmp")
-	if err != nil {
+	if err := writeSynced(filepath.Join(stage, "meta.json"), func(f *os.File) error {
+		_, err := f.Write(append(b, '\n'))
+		return err
+	}); err != nil {
 		return "", err
 	}
-	defer os.Remove(mt.Name())
-	_, werr = mt.Write(append(b, '\n'))
-	if werr == nil {
-		werr = mt.Sync()
+	if err := syncDir(stage); err != nil {
+		return "", err
 	}
-	if err := mt.Close(); werr == nil {
+	if err := os.Rename(stage, final); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(final, 0o555); err != nil {
+		return "", err
+	}
+	for _, d := range []string{hist, dir, filepath.Dir(dir)} {
+		if err := syncDir(d); err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(final, "dscovr.parquet"), nil
+}
+
+// writeSynced creates path, has fill write it, syncs and closes it, and makes it read-only.
+func writeSynced(path string, fill func(*os.File) error) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	werr := fill(f)
+	if werr == nil {
+		werr = f.Sync()
+	}
+	if err := f.Close(); werr == nil {
 		werr = err
 	}
 	if werr == nil {
-		werr = os.Chmod(mt.Name(), 0o444)
+		werr = os.Chmod(path, 0o444)
 	}
-	// Both staged; the meta's name goes first, so a backup is never seen without it, and a
-	// backup that cannot be published takes its meta back out. Neither name is ever replaced.
-	if werr == nil {
-		werr = os.Link(mt.Name(), path+".meta.json")
-		if werr == nil {
-			if werr = os.Link(tmp.Name(), path); werr != nil {
-				os.Remove(path + ".meta.json")
-			}
-		}
-	}
-	// The names, not only the bytes, must survive a crash before anything is re-inserted.
-	for _, d := range []string{hist, dir} {
-		if werr == nil {
-			werr = syncDir(d)
-		}
-	}
-	return path, werr
+	return werr
 }
 
 func syncDir(dir string) error {

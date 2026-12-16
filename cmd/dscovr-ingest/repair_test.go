@@ -68,6 +68,9 @@ func TestTheBackupHoldsExactlyTheRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if path != filepath.Join(dir, "history", "b", "dscovr.parquet") {
+		t.Fatalf("backup at %s", path)
+	}
 	back, sum, size, err := readBackup(path)
 	if err != nil {
 		t.Fatal(err)
@@ -75,26 +78,28 @@ func TestTheBackupHoldsExactlyTheRows(t *testing.T) {
 	if err := sameRows(back, rows); err != nil {
 		t.Fatal(err)
 	}
+	metaPath := filepath.Join(filepath.Dir(path), "meta.json")
 	var m backupMeta
-	b, _ := os.ReadFile(path + ".meta.json")
+	b, _ := os.ReadFile(metaPath)
 	if err := json.Unmarshal(b, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Rows != 2 || m.SHA256 != sum || m.Bytes != size || m.File != filepath.Base(path) {
+	if m.Rows != 2 || m.SHA256 != sum || m.Bytes != size || m.File != "dscovr.parquet" || m.Table != "x.dscovr" {
 		t.Errorf("meta %+v", m)
 	}
 	if _, err := writeBackup(dir, "b", rows[:1], backupMeta{}); err == nil {
 		t.Error("a second backup of the same name was written")
 	}
-	if b2, _ := os.ReadFile(path + ".meta.json"); string(b2) != string(b) {
-		t.Error("the first backup's meta changed")
-	}
 	if again, _, _, _ := readBackup(path); len(again) != 2 {
 		t.Error("the first backup changed")
+	}
+	if b2, _ := os.ReadFile(metaPath); string(b2) != string(b) {
+		t.Error("the first backup's meta changed")
 	}
 	if left, _ := filepath.Glob(filepath.Join(dir, "history", ".*")); len(left) != 0 {
 		t.Errorf("left %v", left)
 	}
+	t.Cleanup(func() { os.Chmod(filepath.Dir(path), 0o755) }) // so the test's folder can be removed
 }
 
 // A difference anywhere in a row is caught.
