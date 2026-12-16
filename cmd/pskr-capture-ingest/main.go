@@ -28,6 +28,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -340,8 +341,17 @@ func main() {
 		workers  = flag.Int("workers", 8, "Files decompressed and parsed concurrently")
 		stale    = flag.Duration("stale-partial", 2*time.Hour, "Load a .partial file once untouched this long (a crashed hour)")
 		full     = flag.Bool("full", false, "Load every file into an EMPTY table and load log (a reload); refuses a table that holds rows")
+		standby  = flag.String("standby", "", "Load a standby capture's files from this folder beside the capture root: only messages whose sq the table lacks, once the main capture has reached past them (#78:C13)")
 	)
 	flag.Parse()
+	if flag.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument %q: every option is a flag\n", flag.Arg(0))
+		os.Exit(1)
+	}
+	if *standby != "" && *full {
+		fmt.Fprintln(os.Stderr, "-standby adds to a loaded table; it can't be a --full reload")
+		os.Exit(1)
+	}
 	if *workers < 1 || *batchSz < 1 {
 		fmt.Fprintln(os.Stderr, "-workers and -batch must be at least 1")
 		os.Exit(1)
@@ -366,7 +376,30 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Printf("pskr-capture-ingest v%s\n  %s -> %s\n", Version, root, *table)
+	// The folder walked: the capture root, or with -standby the standby folder. Every file_path is
+	// relative to the capture root either way, so a standby file's starts "../".
+	walkRoot := root
+	if *standby != "" {
+		var err error
+		if root, err = filepath.Abs(root); err == nil {
+			walkRoot, err = filepath.Abs(*standby)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		// No standby folder is the usual state: no shift has happened. Anything else unreadable is
+		// an error, as for the capture root.
+		if _, err := os.Stat(walkRoot); errors.Is(err, fs.ErrNotExist) {
+			fmt.Printf("pskr-capture-ingest v%s\n  no standby folder %s: nothing to load\n", Version, walkRoot)
+			return
+		}
+		if rel, err := filepath.Rel(root, walkRoot); err != nil || !strings.HasPrefix(rel, "..") {
+			fmt.Fprintf(os.Stderr, "-standby %s must be outside the capture root %s, beside it\n", walkRoot, root)
+			os.Exit(1)
+		}
+	}
+	fmt.Printf("pskr-capture-ingest v%s\n  %s -> %s\n", Version, walkRoot, *table)
 	ctx := context.Background()
 	wm, err := watermark.LoadWatermarkTable(ctx, chHost, *logTable)
 	if err != nil {
@@ -400,7 +433,7 @@ func main() {
 	onDisk, done, active, refused, unchecked := 0, 0, 0, 0, 0
 	// An unreadable folder stops the run: a missing or half-mounted capture volume must never look
 	// like "nothing to load", least of all to a --full reload that is about to replace the table.
-	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	walkErr := filepath.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -413,6 +446,10 @@ func main() {
 			return nil
 		}
 		onDisk++
+		if partial && *standby != "" {
+			active++ // a standby file is copied only once closed; a .partial is not its whole hour
+			return nil
+		}
 		if partial {
 			if fi, err := d.Info(); err != nil || time.Since(fi.ModTime()) < *stale {
 				active++ // being written now, or too recently touched to call it abandoned
@@ -428,7 +465,7 @@ func main() {
 		return nil
 	})
 	if walkErr != nil {
-		fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", root, walkErr)
+		fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", walkRoot, walkErr)
 		os.Exit(1)
 	}
 	if *full && len(todo) == 0 {
@@ -494,7 +531,8 @@ func main() {
 	}()
 
 	b := newBatch()
-	loaded, rows, failed, truncated := 0, 0, 0, 0
+	loaded, rows, failed, truncated, deferred := 0, 0, 0, 0, 0
+	standbyLoaded := map[uint64]bool{} // sq loaded from standby files in this run, not yet committed
 	for r := range results {
 		if r.err != nil {
 			fmt.Fprintf(os.Stderr, "  FAIL %s: %v\n", r.rel, r.err)
@@ -505,13 +543,46 @@ func main() {
 			truncated++
 			fmt.Printf("  %s: gzip stream cut short (crashed hour) -- %d lines readable, loaded as such\n", r.rel, len(r.rows))
 		}
-		b.add(r.rel, r.rows)
-		// One row per line, nothing rejected: read = loaded.
+		keep, rejects := r.rows, map[string]uint64{} // one row per line, nothing rejected: read = loaded
+		if *standby != "" {
+			span := spanOf(r.rows)
+			if span.messages > 0 {
+				reached, err := mainCaptureReaches(ctx, conn, *table, span.lastRx)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: %v\n", r.rel, err)
+					unchecked++
+					continue
+				}
+				if !reached {
+					fmt.Printf("  %s: waits until the main capture is loaded past %s\n", r.rel, span.lastRx.Format(time.RFC3339))
+					deferred++
+					continue
+				}
+			}
+			have := map[uint64]bool{}
+			if span.messages > 0 {
+				var err error
+				if have, err = sqsHeld(ctx, conn, *table, span.minSq, span.maxSq); err != nil {
+					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: %v\n", r.rel, err)
+					unchecked++
+					continue
+				}
+			}
+			for q := range standbyLoaded {
+				have[q] = true
+			}
+			keep, rejects = selectStandby(r.rows, have)
+			for _, k := range keep {
+				standbyLoaded[*k.sq] = true
+			}
+			fmt.Printf("  %s: %d read, %d loaded, rejected %v\n", r.rel, len(r.rows), len(keep), rejects)
+		}
+		b.add(r.rel, keep)
 		b.entries = append(b.entries, watermark.Load{FilePath: r.rel, FileSize: uint64(r.size),
-			RowsRead: uint64(len(r.rows)), RowsLoaded: uint64(len(r.rows)), Rejects: map[string]uint64{},
+			RowsRead: uint64(len(r.rows)), RowsLoaded: uint64(len(keep)), Rejects: rejects,
 			ElapsedMs: uint32(r.elapsed.Milliseconds())})
 		loaded++
-		rows += len(r.rows)
+		rows += len(keep)
 		if b.rows >= *batchSz {
 			if err := b.commit(ctx, conn, *table, *logTable); err != nil {
 				fmt.Fprintln(os.Stderr, "  "+err.Error())
@@ -526,6 +597,9 @@ func main() {
 	}
 	fmt.Printf("  %d capture files on disk: %d already loaded, %d still being written (skipped), %d loaded now (%d rows, %d crashed hours)\n",
 		onDisk, done, active, loaded, rows, truncated)
+	if deferred > 0 {
+		fmt.Printf("  %d standby file(s) wait for the main capture to be loaded past them; a later run loads them\n", deferred)
+	}
 	if failed > 0 {
 		fmt.Fprintf(os.Stderr, "%d file(s) could not be read -- not loaded, not watermarked\n", failed)
 	}
