@@ -1461,6 +1461,13 @@ func main() {
 	if flag.NArg() > 0 {
 		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
 	}
+	// An empty -host (an unset variable in a unit) would reach the driver's default, localhost.
+	if strings.TrimSpace(*host) == "" {
+		log.Fatal("-host is empty: name the ClickHouse host:port")
+	}
+	if err := checkArchive(*src); err != nil {
+		log.Fatal(err)
+	}
 
 	if *namesF < 0 {
 		log.Fatalf("-names %d: must be 0 or more", *namesF)
