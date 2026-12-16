@@ -206,3 +206,41 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 		t.Errorf("recorded again: %d", n)
 	}
 }
+
+// A redirect is followed only within the host first asked: another host's wait and spacing are
+// not tracked by this run.
+func TestRedirectsStayOnTheHost(t *testing.T) {
+	via := []*http.Request{httptest.NewRequest("GET", "https://cqww.com/publiclogs/", nil)}
+	if err := sameHostRedirects(httptest.NewRequest("GET", "https://cqww.com/publiclogs/x/", nil), via); err != nil {
+		t.Errorf("same host: %v", err)
+	}
+	for _, to := range []string{"https://mirror.example/publiclogs/", "http://cqww.com/publiclogs/"} {
+		if err := sameHostRedirects(httptest.NewRequest("GET", to, nil), via); err == nil {
+			t.Errorf("%s followed", to)
+		}
+	}
+}
+
+// A log whose arrival line cannot be written is not kept, so the next run fetches and records it.
+func TestNoLogWithoutItsArrivalLine(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("log")) }))
+	defer srv.Close()
+	dir := t.TempDir()
+	os.Mkdir(filepath.Join(dir, arrivalFile), 0o755) // fetched.tsv can't be opened for writing
+	if _, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/a.log", filepath.Join(dir, "a.log"), time.Now); err == nil {
+		t.Fatal("no error")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "a.log")); err == nil {
+		t.Error("the log was kept without its arrival line")
+	}
+}
+
+// A wait is saved when it is received, not only at the end of a run.
+func TestAWaitIsSavedAtOnce(t *testing.T) {
+	dir := t.TempDir()
+	until := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	waits{}.note(dir, &waitError{host: "cqww.com", until: until, code: 429})
+	if w, err := loadWaits(dir); err != nil || !w["cqww.com"].Equal(until) {
+		t.Fatal(w, err)
+	}
+}
