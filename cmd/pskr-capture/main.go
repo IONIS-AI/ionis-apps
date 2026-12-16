@@ -78,6 +78,8 @@ type capture struct {
 	lines   chan record
 	dropped atomic.Int64 // dropped since the last drop event was written
 	lastMsg atomic.Int64 // unix nanoseconds of the last message received
+	quiet   atomic.Bool  // a "silent" event is open
+	backAt  atomic.Int64 // unix nanoseconds of the first message after it, 0 until one comes
 	stats   struct{ received, written, dropped, events atomic.Int64 }
 
 	mu       sync.Mutex
@@ -94,7 +96,11 @@ func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 // onMessage runs on the MQTT client's goroutine: it copies the bytes and never blocks.
 func (c *capture) onMessage(_ mqtt.Client, m mqtt.Message) {
 	c.stats.received.Add(1)
-	c.lastMsg.Store(time.Now().UnixNano())
+	t := time.Now().UnixNano()
+	c.lastMsg.Store(t)
+	if c.quiet.Load() {
+		c.backAt.CompareAndSwap(0, t)
+	}
 	p := m.Payload()
 	r := record{RX: now(), Topic: m.Topic()}
 	// Embedded as JSON only when the encoder will write back exactly these bytes: it
@@ -121,31 +127,47 @@ func (c *capture) event(name, detail string) {
 	c.lines <- record{RX: now(), Event: name, Detail: detail} // events block rather than drop
 }
 
-// quiet decides the silence events: given the time of the last message, whether a
-// "silent" event is already open, and the threshold, it returns the event to write
-// ("silent", "resumed" or "") and its detail.
-func quiet(now, last time.Time, silent bool, after time.Duration) (string, string) {
-	gap := now.Sub(last)
+// quiet decides the silence events. Given the last message's time, whether a "silent" event
+// is open, the first message's time since it (zero: none yet) and the threshold, it returns the
+// event to write ("silent", "resumed" or "") and its detail.
+func quiet(now, last time.Time, silent bool, back time.Time, after time.Duration) (string, string) {
 	switch {
-	case !silent && gap >= after:
+	case !silent && now.Sub(last) >= after:
 		return "silent", fmt.Sprintf("no message since %s", last.UTC().Format(time.RFC3339Nano))
-	case silent && gap < after:
-		return "resumed", fmt.Sprintf("message at %s", last.UTC().Format(time.RFC3339Nano))
+	case silent && !back.IsZero():
+		return "resumed", fmt.Sprintf("first message back at %s", back.UTC().Format(time.RFC3339Nano))
 	}
 	return "", ""
 }
 
-// watch writes the silence events, checking every 10 s, until ctx ends.
+// watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
+// within 10 s of the threshold; a gap that ends inside those 10 s is not recorded. "resumed"
+// names the first message back, stamped on arrival.
 func (c *capture) watch(ctx context.Context, after time.Duration) {
 	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
-	silent := false
 	for {
 		select {
 		case <-t.C:
-			if ev, d := quiet(time.Now(), time.Unix(0, c.lastMsg.Load()), silent, after); ev != "" {
+			var back time.Time
+			if b := c.backAt.Load(); b != 0 {
+				back = time.Unix(0, b)
+			}
+			ev, d := quiet(time.Now(), time.Unix(0, c.lastMsg.Load()), c.quiet.Load(), back, after)
+			switch ev {
+			case "silent":
+				c.backAt.Store(0)
+				c.quiet.Store(true)
+				// A message that came between the look and the flag would go unseen: take it as back.
+				if l := c.lastMsg.Load(); time.Since(time.Unix(0, l)) < after {
+					c.backAt.CompareAndSwap(0, l)
+				}
+			case "resumed":
+				c.quiet.Store(false)
+				c.backAt.Store(0)
+			}
+			if ev != "" {
 				c.event(ev, d)
-				silent = ev == "silent"
 			}
 		case <-ctx.Done():
 			return

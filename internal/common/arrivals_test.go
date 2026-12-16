@@ -14,7 +14,7 @@ func TestRecordFile(t *testing.T) {
 	p := filepath.Join(dir, "a.zip")
 	os.WriteFile(p, []byte("abc"), 0o644)
 	at := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
-	if err := RecordFile(p, "https://example.org/a.zip?key=secret", at); err != nil {
+	if err := RecordFile(p, p, "https://example.org/a.zip?key=secret", at); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(filepath.Join(dir, ArrivalFile))
