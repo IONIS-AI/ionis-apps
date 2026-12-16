@@ -320,4 +320,10 @@ func TestSqKeyIsExact(t *testing.T) {
 	if _, ok := sqOf(row{payloadText: `{ "sq": "5" }`}); ok {
 		t.Error("read a string as sq")
 	}
+	if _, ok := sqOf(row{payloadText: `{ "sq": null }`}); ok {
+		t.Error("read null as sq")
+	}
+	if q, ok := sqOf(row{payloadText: `{ "sq": 0 }`}); !ok || q != 0 {
+		t.Error("sq 0 not read")
+	}
 }

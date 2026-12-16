@@ -392,6 +392,14 @@ func main() {
 		if root, err = filepath.Abs(root); err == nil {
 			walkRoot, err = filepath.Abs(*standby)
 		}
+		// Its parent resolved as the capture root was (the data folder may be reached through a
+		// link), the folder itself not: a link there is refused below.
+		if err == nil {
+			var parent string
+			if parent, err = filepath.EvalSymlinks(filepath.Dir(walkRoot)); err == nil {
+				walkRoot = filepath.Join(parent, filepath.Base(walkRoot))
+			}
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
