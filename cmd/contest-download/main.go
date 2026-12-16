@@ -285,11 +285,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	if !*recordHeldF {
-		if err := mkdirShared(*destDir); err != nil {
-			fmt.Fprintln(os.Stderr, "Error:", err)
-			os.Exit(1)
-		}
+	// The archive root must already exist: made here, a missing mount would become an empty
+	// archive on the root filesystem and a full download into it. Folders under it are made.
+	if fi, err := os.Stat(*destDir); err != nil || !fi.IsDir() {
+		fmt.Fprintf(os.Stderr, "Error: %s is not a directory (not mounted? a new archive is made by hand, once)\n", *destDir)
+		os.Exit(1)
+	}
+	if err := checkArchive(*destDir); err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		os.Exit(1)
 	}
 	unlock, err := lockRun(*destDir)
 	if err != nil {

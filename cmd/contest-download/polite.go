@@ -170,18 +170,35 @@ func (p *pacer) RoundTrip(r *http.Request) (*http.Response, error) {
 			return nil, r.Context().Err()
 		}
 	}
-	p.last = time.Now()
-	if p.timeout <= 0 {
-		return p.next.RoundTrip(r)
+	// The gap runs from when an answer is finished with, not from when its request started: a slow
+	// connect must not let the next request follow the answer at once.
+	defer func() { p.last = time.Now() }()
+	ctx, cancel := r.Context(), context.CancelFunc(func() {})
+	if p.timeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, p.timeout)
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
 	resp, err := p.next.RoundTrip(r.WithContext(ctx))
 	if err != nil {
 		cancel()
 		return nil, err
 	}
-	resp.Body = cancelOnClose{resp.Body, cancel}
+	resp.Body = cancelOnClose{resp.Body, func() {
+		cancel()
+		p.mu.Lock()
+		p.last = time.Now()
+		p.mu.Unlock()
+	}}
 	return resp, nil
+}
+
+// checkArchive refuses an archive root that is the old archive's parent (it holds _v2): the
+// first-generation download stops years early, and loading from there would key every log under
+// "_v2/..." and load it again (fleet-ops STORAGE-DICTIONARY, 2026-09-22).
+func checkArchive(root string) error {
+	if fi, err := os.Stat(filepath.Join(root, "_v2")); err == nil && fi.IsDir() {
+		return fmt.Errorf("%s holds _v2: it is the old archive's parent; use %s", root, filepath.Join(root, "_v2"))
+	}
+	return nil
 }
 
 // mkdirShared makes path and any missing parents group-writable and setgid whatever the umask,

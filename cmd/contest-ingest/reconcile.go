@@ -19,6 +19,17 @@ import (
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
 
+// checkArchive refuses an archive root that is the old archive's parent (it holds _v2). The
+// first-generation download there stops years early: counted against the load log it reports a
+// third of the corpus missing, and loaded from, every log is keyed "_v2/..." and loaded again
+// (fleet-ops STORAGE-DICTIONARY, 2026-09-22).
+func checkArchive(root string) error {
+	if fi, err := os.Stat(filepath.Join(root, "_v2")); err == nil && fi.IsDir() {
+		return fmt.Errorf("%s holds _v2: it is the old archive's parent; use -src %s", root, filepath.Join(root, "_v2"))
+	}
+	return nil
+}
+
 // ingestLockPath is the load lock for one target table: in /tmp, as wsprdaemon-download's is, so
 // a loader needs no write access to the archive it reads. Keyed by the table name alone, not the
 // address: the one ClickHouse host answers on more than one address, and two loaders reaching it
@@ -68,11 +79,8 @@ func reconcileTree(root, contest string, loaded map[string]bool) ([]reconRow, er
 	} else if !fi.IsDir() {
 		return nil, fmt.Errorf("%s is not a directory", root)
 	}
-	// The parent of the archive holds the first-generation download, which stops years early;
-	// counted against the load log it reports a third of the corpus missing (fleet-ops
-	// STORAGE-DICTIONARY, 2026-09-22). A root with _v2 in it is that parent.
-	if fi, err := os.Stat(filepath.Join(root, "_v2")); err == nil && fi.IsDir() {
-		return nil, fmt.Errorf("%s holds _v2: it is the old archive's parent; use -src %s", root, filepath.Join(root, "_v2"))
+	if err := checkArchive(root); err != nil {
+		return nil, err
 	}
 	rows := map[string]*reconRow{}
 	get := func(contest, folder string) *reconRow {

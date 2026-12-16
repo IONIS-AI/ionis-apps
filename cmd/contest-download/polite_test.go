@@ -382,3 +382,40 @@ func TestAnUnreadableSeriesIsAnError(t *testing.T) {
 		t.Error("an unreadable series skipped")
 	}
 }
+
+// The gap runs from the end of an answer: a slow answer doesn't shorten the wait after it.
+func TestTheGapRunsFromTheAnswer(t *testing.T) {
+	var at []time.Time
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		at = append(at, time.Now())
+		if len(at) == 1 {
+			time.Sleep(80 * time.Millisecond) // slower than the gap
+		}
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	c := srv.Client()
+	c.Transport = &pacer{next: c.Transport, gap: 60 * time.Millisecond}
+	for i := 0; i < 2; i++ {
+		resp, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+	if gap := at[1].Sub(at[0]); gap < 135*time.Millisecond {
+		t.Errorf("second request %v after the first: the slow answer ate the gap", gap)
+	}
+}
+
+func TestTheOldArchivesParentIsRefused(t *testing.T) {
+	root := t.TempDir()
+	if checkArchive(root) != nil {
+		t.Error("a plain archive refused")
+	}
+	os.Mkdir(filepath.Join(root, "_v2"), 0o755)
+	if checkArchive(root) == nil {
+		t.Error("the parent of _v2 accepted")
+	}
+}
