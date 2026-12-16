@@ -202,7 +202,10 @@ func fetch(c *http.Client, base string, o object, dst string) error {
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	return common.RecordFile(dst, u, time.Now()) // #78:A3
 }
 
 // get fetches u, retrying a server error (5xx) or a transport error up to four times

@@ -24,6 +24,12 @@
 // not a line in a journal that rotates away. Together with PSK Reporter's per-message
 // sequence number (sq), that makes capture loss measurable going forward.
 //
+// A QUIET FEED IS RECORDED TOO (#78:A4). When no message has arrived for -silent (5 min),
+// a "silent" event is written, and a "resumed" event when messages come back, so a
+// gap in what PSK Reporter sent is in the archive with its start and end. This covers
+// only "capture running, feed quiet": while pskr-capture itself is not running (power
+// cut, reboot) nothing is written, and that gap shows as missing hours instead.
+//
 // A FILE IS COMPLETE ONLY WHEN RENAMED. Each hour is written to <name>.jsonl.gz.partial
 // and renamed to <name>.jsonl.gz only after a clean close, so a crash leaves a file
 // marked incomplete by its name -- not a truncated gzip that reads as a short hour.
@@ -71,6 +77,7 @@ type capture struct {
 	rotate  time.Duration
 	lines   chan record
 	dropped atomic.Int64 // dropped since the last drop event was written
+	lastMsg atomic.Int64 // unix nanoseconds of the last message received
 	stats   struct{ received, written, dropped, events atomic.Int64 }
 
 	mu       sync.Mutex
@@ -87,6 +94,7 @@ func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 // onMessage runs on the MQTT client's goroutine: it copies the bytes and never blocks.
 func (c *capture) onMessage(_ mqtt.Client, m mqtt.Message) {
 	c.stats.received.Add(1)
+	c.lastMsg.Store(time.Now().UnixNano())
 	p := m.Payload()
 	r := record{RX: now(), Topic: m.Topic()}
 	// Embedded as JSON only when the encoder will write back exactly these bytes: it
@@ -111,6 +119,38 @@ func (c *capture) onMessage(_ mqtt.Client, m mqtt.Message) {
 func (c *capture) event(name, detail string) {
 	c.stats.events.Add(1)
 	c.lines <- record{RX: now(), Event: name, Detail: detail} // events block rather than drop
+}
+
+// quiet decides the silence events: given the time of the last message, whether a
+// "silent" event is already open, and the threshold, it returns the event to write
+// ("silent", "resumed" or "") and its detail.
+func quiet(now, last time.Time, silent bool, after time.Duration) (string, string) {
+	gap := now.Sub(last)
+	switch {
+	case !silent && gap >= after:
+		return "silent", fmt.Sprintf("no message since %s", last.UTC().Format(time.RFC3339Nano))
+	case silent && gap < after:
+		return "resumed", fmt.Sprintf("message at %s", last.UTC().Format(time.RFC3339Nano))
+	}
+	return "", ""
+}
+
+// watch writes the silence events, checking every 10 s, until ctx ends.
+func (c *capture) watch(ctx context.Context, after time.Duration) {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	silent := false
+	for {
+		select {
+		case <-t.C:
+			if ev, d := quiet(time.Now(), time.Unix(0, c.lastMsg.Load()), silent, after); ev != "" {
+				c.event(ev, d)
+				silent = ev == "silent"
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (c *capture) open(t time.Time) error {
@@ -222,6 +262,7 @@ func main() {
 		rotate = flag.Duration("rotate", time.Hour, "File rotation interval")
 		buf    = flag.Int("buffer", 1_000_000, "Messages buffered between the MQTT callback and the writer")
 		every  = flag.Duration("stats", time.Minute, "Stats log interval")
+		silent = flag.Duration("silent", 5*time.Minute, "Write a \"silent\" event after this long without a message, \"resumed\" when they return (0: off)")
 	)
 	flag.Parse()
 	dir := *outDir
@@ -234,6 +275,7 @@ func main() {
 		dir = filepath.Join(d, "capture")
 	}
 	c := &capture{dir: dir, rotate: *rotate, lines: make(chan record, *buf)}
+	c.lastMsg.Store(time.Now().UnixNano())
 	log.Printf("pskr-capture v%s  broker %s  topic %s  -> %s", Version, *broker, *topic, dir)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -262,6 +304,9 @@ func main() {
 	if t := cl.Connect(); t.Wait() && t.Error() != nil {
 		log.Printf("connect: %v", t.Error())
 		os.Exit(1)
+	}
+	if *silent > 0 {
+		go c.watch(ctx, *silent)
 	}
 	go func() {
 		t := time.NewTicker(*every)

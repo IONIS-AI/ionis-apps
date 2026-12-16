@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"testing"
+	"time"
 
 	mqtt "github.com/eclipse/paho.mqtt.golang"
 )
@@ -64,5 +65,29 @@ func TestDropIsCounted(t *testing.T) {
 	c.onMessage(nil, msg{"t", []byte(`{}`)})
 	if c.dropped.Load() != 2 || c.stats.dropped.Load() != 2 {
 		t.Errorf("dropped %d / %d, want 2 / 2", c.dropped.Load(), c.stats.dropped.Load())
+	}
+}
+
+// Silent once after the threshold, nothing while it stays quiet, resumed once a message is back.
+func TestQuiet(t *testing.T) {
+	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	after := 5 * time.Minute
+	cases := []struct {
+		now    time.Duration
+		silent bool
+		lastAt time.Duration
+		want   string
+	}{
+		{4*time.Minute + 59*time.Second, false, 0, ""},
+		{5 * time.Minute, false, 0, "silent"},
+		{20 * time.Minute, true, 0, ""},
+		{20 * time.Minute, true, 19*time.Minute + 55*time.Second, "resumed"},
+		{20 * time.Minute, false, 19 * time.Minute, ""},
+	}
+	for _, c := range cases {
+		got, d := quiet(t0.Add(c.now), t0.Add(c.lastAt), c.silent, after)
+		if got != c.want {
+			t.Errorf("now +%v last +%v silent %v: got %q (%s), want %q", c.now, c.lastAt, c.silent, got, d, c.want)
+		}
 	}
 }

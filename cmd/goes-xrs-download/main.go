@@ -209,7 +209,10 @@ func fetch(c *http.Client, u, root string, r remote) error {
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	return common.RecordFile(dst, u, time.Now()) // #78:A3
 }
 
 // get fetches u; a 5xx or transport error is retried up to four times with backoff, and
