@@ -20,15 +20,17 @@ import (
 )
 
 // ingestLockPath is the load lock for one target table: in /tmp, as wsprdaemon-download's is, so
-// a loader needs no write access to the archive it reads, and keyed by the target, so loaders
-// reading different copies of the archive into the same table still take the same lock.
-func ingestLockPath(host, table string) string {
+// a loader needs no write access to the archive it reads. Keyed by the table name alone, not the
+// address: the one ClickHouse host answers on more than one address, and two loaders reaching it
+// by different ones must still take the same lock. Two servers with a table of the same name
+// merely wait on each other.
+func ingestLockPath(table string) string {
 	key := strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
 			return r
 		}
 		return '_'
-	}, host+"_"+table)
+	}, table)
 	return filepath.Join(os.TempDir(), "contest-ingest-"+key+".lock")
 }
 
@@ -201,9 +203,10 @@ func arrivedFiles(path string) (map[string]bool, error) {
 		return nil, err
 	}
 	for i, ln := range strings.Split(string(b), "\n") {
-		if i > 0 && ln != "" {
-			name, _, _ := strings.Cut(ln, "\t")
-			out[name] = true
+		f := strings.Split(ln, "\t")
+		// A whole line only (six fields, a 64-digit hash), as contest-download reads it.
+		if i > 0 && len(f) == 6 && f[0] != "" && len(f[2]) == 64 && strings.Trim(f[2], "0123456789abcdef") == "" {
+			out[f[0]] = true
 		}
 	}
 	return out, nil

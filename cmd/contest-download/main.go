@@ -286,7 +286,7 @@ func main() {
 	}
 
 	if !*recordHeldF {
-		if err := os.MkdirAll(*destDir, 0o2775); err != nil {
+		if err := mkdirShared(*destDir); err != nil {
 			fmt.Fprintln(os.Stderr, "Error:", err)
 			os.Exit(1)
 		}
@@ -345,8 +345,10 @@ func main() {
 	client := common.HTTPSClient(*timeout)
 	client.CheckRedirect = sameHostRedirects
 	// Every request, redirect hops included, goes through the pacer: spacing is kept where the
-	// requests are made, not by sleeps at each call site.
-	client.Transport = &pacer{next: client.Transport, gap: *delay}
+	// requests are made, not by sleeps at each call site. The pacer applies -timeout itself, after
+	// its wait, so the wait never eats the time the server has to answer.
+	client.Transport = &pacer{next: client.Transport, gap: *delay, timeout: *timeout}
+	client.Timeout = 0
 
 	// Banner
 	fmt.Printf("contest-download v%s\n", Version)
@@ -477,7 +479,7 @@ func main() {
 		}
 
 		contestDir := filepath.Join(*destDir, w.contest.Key, w.subdir)
-		if err := os.MkdirAll(contestDir, 0o2775); err != nil { // group ionis-data writes here too
+		if err := mkdirShared(contestDir); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: cannot create %s: %v\n", contestDir, err)
 			continue
 		}
@@ -538,7 +540,9 @@ func main() {
 			fmt.Printf("  %d logs found\n", len(entries))
 
 			if err := writeManifest(manifestPath, entries); err != nil {
-				fmt.Fprintf(os.Stderr, "  WARNING: cannot write manifest: %v\n", err)
+				// The reconcile table would show the old listing as the latest: a failure.
+				fmt.Fprintf(os.Stderr, "  ERROR: cannot save the listing: %v\n", err)
+				totalFailed++
 			}
 
 		}
@@ -640,12 +644,13 @@ func main() {
 
 // recordAllHeld runs recordHeld on every <series>/<folder> under dest.
 func recordAllHeld(dest string) int {
-	dirs, _ := filepath.Glob(filepath.Join(dest, "*", "*"))
+	dirs, err := logFolders(dest)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Error:", err)
+		return 1
+	}
 	total := 0
 	for _, d := range dirs {
-		if fi, err := os.Stat(d); err != nil || !fi.IsDir() {
-			continue
-		}
 		n, err := recordHeld(d, time.Now())
 		total += n
 		if err != nil {

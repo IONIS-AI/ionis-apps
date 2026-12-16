@@ -1532,7 +1532,7 @@ func main() {
 	// the empty-target check and the load log are read: two loaders would both find a new log
 	// unloaded and both insert it.
 	if !*dryRun {
-		unlock, err := lockIngest(ingestLockPath(*host, tableFQN))
+		unlock, err := lockIngest(ingestLockPath(tableFQN))
 		if err != nil {
 			log.Fatal(err)
 		}
