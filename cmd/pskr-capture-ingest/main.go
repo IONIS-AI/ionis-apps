@@ -489,8 +489,8 @@ func main() {
 	sort.Strings(todo)
 
 	// With -standby: the main capture's files not yet loaded (being written, or a crashed hour not
-	// yet old enough), which hold back any standby file reaching their start.
-	var mainUnloaded []string
+	// yet old enough), which hold back any standby file they could overlap.
+	var mainUnloaded []mainFile
 	if *standby != "" {
 		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -501,7 +501,11 @@ func main() {
 			}
 			rel, _ := filepath.Rel(root, path)
 			if _, ok := wm[rel]; !ok {
-				mainUnloaded = append(mainUnloaded, rel)
+				f := mainFile{rel: rel, start: captureStart(rel)}
+				if fi, err := d.Info(); err == nil {
+					f.mtime = fi.ModTime()
+				}
+				mainUnloaded = append(mainUnloaded, f)
 			}
 			return nil
 		})
@@ -509,7 +513,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "reading %s: %v -- nothing loaded\n", root, err)
 			os.Exit(1)
 		}
-		sort.Slice(mainUnloaded, func(i, j int) bool { return captureStart(mainUnloaded[i]).Before(captureStart(mainUnloaded[j])) })
+		sort.Slice(mainUnloaded, func(i, j int) bool { return mainUnloaded[i].start.Before(mainUnloaded[j].start) })
 	}
 
 	// A file not in the load log must not already be in the table: that is a load whose record
@@ -538,6 +542,7 @@ func main() {
 		rows      []row
 		truncated bool
 		size      int64
+		mtime     time.Time
 		elapsed   time.Duration
 		err       error
 	}
@@ -552,10 +557,11 @@ func main() {
 				rel, _ := filepath.Rel(root, path)
 				rows, trunc, err := parseFile(path)
 				var size int64
+				var mtime time.Time
 				if fi, e := os.Stat(path); e == nil {
-					size = fi.Size()
+					size, mtime = fi.Size(), fi.ModTime()
 				}
-				results <- result{rel, rows, trunc, size, time.Since(start), err}
+				results <- result{rel, rows, trunc, size, mtime, time.Since(start), err}
 			}
 		}()
 	}
@@ -591,9 +597,9 @@ func main() {
 		keep, rejects := r.rows, map[string]uint64{} // one row per line, nothing rejected: read = loaded
 		if *standby != "" {
 			span := spanOf(r.rows)
-			span, ok := widenForNoRx(span, r.rel)
+			span, ok := widenForNoRx(span, r.rel, r.mtime)
 			if !ok {
-				fmt.Fprintf(os.Stderr, "  NOT LOADED %s: a message has no rx and the file's name has no time -- no window to check for duplicates\n", r.rel)
+				fmt.Fprintf(os.Stderr, "  NOT LOADED %s: a message has no rx and the file's name or mtime gives no time -- no window to check for duplicates\n", r.rel)
 				unchecked++
 				continue
 			}

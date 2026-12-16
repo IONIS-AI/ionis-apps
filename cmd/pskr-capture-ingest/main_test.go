@@ -164,9 +164,8 @@ func TestStandbyAllHeld(t *testing.T) {
 	}
 }
 
-// A main capture file not yet loaded holds back a standby file it could overlap, whatever later
-// rows the table has (a crashed .partial waits two hours while later hours load); one that can't
-// overlap doesn't.
+// A main capture file not yet loaded holds back a standby file it could overlap (start to last
+// write), whatever later rows the table has; one that can't overlap doesn't.
 func TestUnloadedMainFileHoldsStandbyBack(t *testing.T) {
 	if got := captureStart("2026/12/10/capture-112635.jsonl.gz.partial"); !got.Equal(time.Date(2026, 12, 10, 11, 26, 35, 0, time.UTC)) {
 		t.Fatalf("start %v", got)
@@ -174,26 +173,27 @@ func TestUnloadedMainFileHoldsStandbyBack(t *testing.T) {
 	if !captureStart("odd-name.jsonl.gz").IsZero() {
 		t.Error("an unparsed name has a start")
 	}
-	at := func(h, m int) time.Time { return time.Date(2026, 12, 10, h, m, 0, 0, time.UTC) }
-	unloaded := []string{"2026/12/10/capture-112635.jsonl.gz.partial", "2026/12/10/capture-122635.jsonl.gz.partial"}
-	if u, ok := unloadedOverlapping(unloaded, at(11, 20), at(11, 28)); !ok || u != unloaded[0] {
-		t.Errorf("not held back: %v %v", u, ok)
-	}
-	if _, ok := unloadedOverlapping(unloaded, at(11, 0), at(11, 20)); ok {
-		t.Error("held back by a file starting after it")
-	}
-	if _, ok := unloadedOverlapping([]string{"2026/11/20/capture-010000.jsonl.gz.partial"}, at(11, 20), at(11, 28)); ok {
-		t.Error("held back by a file weeks earlier")
-	}
-	if _, ok := unloadedOverlapping([]string{"2026/12/10/capture-093000.jsonl.gz.partial"}, at(11, 20), at(11, 28)); !ok {
-		t.Error("not held back by a file that can run into it")
-	}
-	if _, ok := unloadedOverlapping([]string{"odd-name.jsonl.gz"}, at(11, 20), at(11, 28)); !ok {
-		t.Error("an unparsed name doesn't hold back")
+	at := func(d, h, m int) time.Time { return time.Date(2026, 12, d, h, m, 0, 0, time.UTC) }
+	f := func(start, mtime time.Time) []mainFile { return []mainFile{{rel: "x", start: start, mtime: mtime}} }
+	for _, c := range []struct {
+		name  string
+		files []mainFile
+		held  bool
+	}{
+		{"being written, started in the window", f(at(10, 11, 26), at(10, 12, 0)), true},
+		{"started after the window", f(at(10, 11, 40), at(10, 12, 0)), false},
+		{"an old crashed hour", f(at(1, 1, 0), at(1, 1, 30)), false},
+		{"a long rotation running into the window", f(at(10, 8, 0), at(10, 11, 25)), true},
+		{"no start", f(time.Time{}, at(10, 12, 0)), true},
+		{"no mtime", f(at(1, 1, 0), time.Time{}), true},
+	} {
+		if _, held := unloadedOverlapping(c.files, at(10, 11, 20), at(10, 11, 28)); held != c.held {
+			t.Errorf("%s: held %v", c.name, held)
+		}
 	}
 }
 
-// A message with no rx widens the span to its whole file; with no time in the name, no span.
+// A message with no rx widens the span to its whole file (name to mtime); with neither, no span.
 func TestNoRxWidensToTheFile(t *testing.T) {
 	q, r := uint64(1), time.Date(2026, 12, 10, 11, 5, 0, 0, time.UTC)
 	q2 := uint64(2)
@@ -201,14 +201,18 @@ func TestNoRxWidensToTheFile(t *testing.T) {
 	if s.noRx != 1 {
 		t.Fatalf("%+v", s)
 	}
-	w, ok := widenForNoRx(s, "../capture-standby/m/2026/12/10/capture-110000.jsonl.gz")
-	if !ok || !w.firstRx.Equal(time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)) || !w.lastRx.Equal(time.Date(2026, 12, 10, 13, 0, 0, 0, time.UTC)) {
+	end := time.Date(2026, 12, 10, 14, 0, 0, 0, time.UTC)
+	w, ok := widenForNoRx(s, "../capture-standby/m/2026/12/10/capture-110000.jsonl.gz", end)
+	if !ok || !w.firstRx.Equal(time.Date(2026, 12, 10, 11, 0, 0, 0, time.UTC)) || !w.lastRx.Equal(end) {
 		t.Errorf("%v %+v", ok, w)
 	}
-	if _, ok := widenForNoRx(s, "../capture-standby/odd.jsonl.gz"); ok {
-		t.Error("a span with no time")
+	if _, ok := widenForNoRx(s, "../capture-standby/odd.jsonl.gz", end); ok {
+		t.Error("a span with no start")
 	}
-	if w, ok := widenForNoRx(spanOf([]row{{sq: &q, rx: &r}}), "x"); !ok || !w.lastRx.Equal(r) {
+	if _, ok := widenForNoRx(s, "../capture-standby/m/2026/12/10/capture-110000.jsonl.gz", time.Time{}); ok {
+		t.Error("a span with no end")
+	}
+	if w, ok := widenForNoRx(spanOf([]row{{sq: &q, rx: &r}}), "x", end); !ok || !w.lastRx.Equal(r) {
 		t.Error("widened with every rx readable")
 	}
 }
