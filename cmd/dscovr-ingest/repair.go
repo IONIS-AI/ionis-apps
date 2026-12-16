@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"syscall"
 	"time"
 
 	"github.com/ClickHouse/ch-go"
@@ -245,6 +246,19 @@ func writeSynced(path string, fill func(*os.File) error) error {
 	return werr
 }
 
+// lockDir takes an exclusive, non-blocking flock on the folder itself (no lock file to leave).
+func lockDir(dir string) (func(), error) {
+	d, err := os.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(d.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		d.Close()
+		return nil, fmt.Errorf("another run holds %s (%v)", dir, err)
+	}
+	return func() { d.Close() }, nil
+}
+
 func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
@@ -351,6 +365,15 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 		return fmt.Errorf("-db %q is not a database name", db)
 	}
 	run := now.UTC().Truncate(time.Second)
+	if apply {
+		// One applying run at a time, held from the first read to the last check: two would back
+		// up the same rows and the older could re-insert a stale snapshot over the newer.
+		unlock, err := lockDir(rawDir)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	before, err := readCounts(ctx, conn, db, run)
 	if err != nil {
 		return err

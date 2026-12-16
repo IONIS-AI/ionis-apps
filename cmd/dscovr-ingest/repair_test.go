@@ -148,3 +148,21 @@ func TestABackupNeedsTheRawFolder(t *testing.T) {
 		t.Fatal("wrote a backup into a folder it made")
 	}
 }
+
+// A second applying run is refused while the first holds the raw folder.
+func TestOneApplyingRunAtATime(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockDir(dir); err == nil {
+		t.Fatal("a second run took the lock")
+	}
+	unlock()
+	u2, err := lockDir(dir)
+	if err != nil {
+		t.Fatal("not released:", err)
+	}
+	u2()
+}
