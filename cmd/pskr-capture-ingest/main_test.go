@@ -239,3 +239,52 @@ func TestSpanWithoutRx(t *testing.T) {
 		t.Errorf("%+v", s)
 	}
 }
+
+// The lock in /tmp works across accounts: a lock file made by one account (a hand run) is taken
+// by another (the service) under fs.protected_regular, which refuses O_CREAT on another user's
+// file in a sticky folder. Needs two accounts, so it runs only when asked:
+//
+//	PSKR_LOCK_TABLE=x.y PSKR_LOCK_ROLE=make  ./test -test.run LoadLockAcrossAccounts   # account A
+//	PSKR_LOCK_TABLE=x.y PSKR_LOCK_ROLE=take  ./test -test.run LoadLockAcrossAccounts   # account B
+//
+// "make" creates the lock and holds it for PSKR_LOCK_HOLD (default 5s); "take", started while it is
+// held, must be refused, then must get it once released.
+func TestLoadLockAcrossAccounts(t *testing.T) {
+	table, role := os.Getenv("PSKR_LOCK_TABLE"), os.Getenv("PSKR_LOCK_ROLE")
+	if table == "" {
+		t.Skip("PSKR_LOCK_TABLE not set: run by hand with two accounts")
+	}
+	switch role {
+	case "make":
+		hold, err := time.ParseDuration(os.Getenv("PSKR_LOCK_HOLD"))
+		if err != nil {
+			hold = 5 * time.Second
+		}
+		unlock, err := lockLoad(table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(hold)
+		unlock()
+	case "take":
+		if _, err := lockLoad(table); err == nil {
+			t.Fatal("took a lock another account holds")
+		} else {
+			t.Logf("held elsewhere, refused: %v", err)
+		}
+		deadline := time.Now().Add(time.Minute)
+		for {
+			unlock, err := lockLoad(table)
+			if err == nil {
+				unlock()
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("never got the lock: %v", err)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	default:
+		t.Fatalf("PSKR_LOCK_ROLE=%q: make or take", role)
+	}
+}
