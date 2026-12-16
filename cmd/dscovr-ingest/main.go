@@ -329,6 +329,9 @@ func main() {
 	dryRun := flag.Bool("dry-run", false, "Download and parse only, skip insert")
 	httpTimeout := flag.Int("timeout", 60, "HTTP timeout in seconds")
 	rawFlag := flag.String("raw-dir", "", "Directory that keeps every response as received (default $IONIS_SOLAR_DATA_DIR/dscovr-rtsw)")
+	repairF := flag.Bool("null-false-zeros", false, "One-off (#78:C6): report rows written before 4.4.0 that hold a null stored as 0; with -apply, back them up to <raw-dir>/history/false-zeros-<run>/ and restore NULL (run -apply as the account that owns <raw-dir>, ionis-ingest). Downloads nothing")
+	applyF := flag.Bool("apply", false, "With -null-false-zeros: write the backup and the corrected rows")
+	dbF := flag.String("db", "solar", "With -null-false-zeros: the database holding dscovr (a scratch copy for a proof)")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "dscovr-ingest v%s — DSCOVR L1 Solar Wind Ingester\n\n", Version)
@@ -349,8 +352,25 @@ func main() {
 	log.Printf("dscovr-ingest v%s — DSCOVR L1 Solar Wind Ingester", Version)
 	log.Println("=========================================================")
 
+	// -apply and -db belong to -null-false-zeros: alone they would be ignored, and a command meant
+	// for a scratch copy would ingest into the live table.
+	if flag.NArg() > 0 { // the flag parser stops at the first: any after it would be ignored
+		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
+	}
+	if !*repairF {
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "apply" || f.Name == "db" {
+				log.Fatalf("-%s is for -null-false-zeros only", f.Name)
+			}
+		})
+	}
+	if *repairF && *dryRun {
+		log.Fatal("-null-false-zeros is a dry run without -apply; -dry-run does not combine with it")
+	}
+
 	rawDir := *rawFlag
-	if rawDir == "" && !*dryRun {
+	needRaw := !*dryRun && !*repairF || *repairF && *applyF // a report-only repair writes nothing
+	if rawDir == "" && needRaw {
 		base, err := common.ResolvePath("", "IONIS_SOLAR_DATA_DIR", "raw-dir", "solar raw data directory")
 		if err != nil {
 			log.Fatal(err)
@@ -360,6 +380,18 @@ func main() {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+
+	if *repairF {
+		conn, err := ch.Dial(ctx, ch.Options{Address: *chHost, Compression: ch.CompressionLZ4})
+		if err != nil {
+			log.Fatalf("ClickHouse connection failed: %v", err)
+		}
+		defer conn.Close()
+		if err := nullFalseZeros(ctx, conn, *dbF, rawDir, *applyF, time.Now()); err != nil {
+			log.Fatalf("-null-false-zeros: %v", err)
+		}
+		return
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
