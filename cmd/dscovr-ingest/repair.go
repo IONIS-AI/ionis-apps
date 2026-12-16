@@ -99,10 +99,13 @@ const ruleSQL = "(speed = 0 OR density = 0 OR temperature = 0 OR bt = 0)"
 // of FINAL, where it could hide a newer version and leave an older one standing.
 const afterFinal = "SETTINGS optimize_move_to_prewhere_if_final = 0"
 
-func selectAffected(db string) string {
-	return fmt.Sprintf("SELECT date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, CAST(source_file, 'String') AS source_file, updated_at "+
-		"FROM %s.dscovr FINAL WHERE updated_at < toDateTime('%s', 'UTC') AND %s ORDER BY time %s",
-		db, fixedAt.Format(time.DateTime), ruleSQL, afterFinal)
+// selectAffected is the candidate query; {db} and {cutoff} are bound as parameters.
+const selectAffected = "SELECT date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, CAST(source_file, 'String') AS source_file, updated_at " +
+	"FROM {db:Identifier}.dscovr FINAL WHERE updated_at < {cutoff:DateTime('UTC')} AND " + ruleSQL + " ORDER BY time " + afterFinal
+
+// params binds the database and the times every query names.
+func params(db string, run time.Time) []proto.Parameter {
+	return ch.Parameters(map[string]any{"db": db, "cutoff": fixedAt.Format(time.DateTime), "run": run.Format(time.DateTime)})
 }
 
 // readAffected returns the rows the correction applies to, as they are now.
@@ -124,7 +127,8 @@ func readAffected(ctx context.Context, conn *ch.Client, db string) ([]zeroRow, e
 		return &x
 	}
 	err := conn.Do(ctx, ch.Query{
-		Body: selectAffected(db),
+		Body:       selectAffected,
+		Parameters: params(db, fixedAt),
 		Result: proto.Results{
 			{Name: "date", Data: &cDate}, {Name: "time", Data: &cTime},
 			{Name: "bz_gsm", Data: cBz}, {Name: "bt", Data: cBt}, {Name: "bx_gsm", Data: cBx}, {Name: "by_gsm", Data: cBy},
@@ -328,12 +332,12 @@ func readCounts(ctx context.Context, conn *ch.Client, db string, run time.Time) 
 	// and the live feed's ~24-hour window never reaches minutes before the fix. Every candidate is
 	// inside that bound (a minute is written after it is measured; nullFalseZeros checks it). The
 	// candidates themselves are counted by the selection's own predicate.
-	q := fmt.Sprintf("SELECT count() AS c0, assumeNotNull((SELECT count() FROM %[1]s.dscovr FINAL WHERE updated_at < toDateTime('%[2]s', 'UTC') AND %[3]s)) AS c1, "+
+	q := fmt.Sprintf("SELECT count() AS c0, assumeNotNull((SELECT count() FROM {db:Identifier}.dscovr FINAL WHERE updated_at < {cutoff:DateTime('UTC')} AND %[1]s)) AS c1, "+
 		"countIf(speed IS NULL) AS c2, countIf(density IS NULL) AS c3, countIf(temperature IS NULL) AS c4, "+
 		"countIf(bt IS NULL) AS c5, countIf(bx_gsm IS NULL) AS c6, countIf(by_gsm IS NULL) AS c7, countIf(bz_gsm IS NULL) AS c8, "+
-		"countIf(updated_at = toDateTime('%[4]s', 'UTC')) AS c9 "+
-		"FROM %[1]s.dscovr FINAL WHERE time < toDateTime('%[2]s', 'UTC') %[5]s", db, fixedAt.Format(time.DateTime), ruleSQL, run.Format(time.DateTime), afterFinal)
-	err := conn.Do(ctx, ch.Query{Body: q, Result: res})
+		"countIf(updated_at = {run:DateTime('UTC')}) AS c9 "+
+		"FROM {db:Identifier}.dscovr FINAL WHERE time < {cutoff:DateTime('UTC')} %[2]s", ruleSQL, afterFinal)
+	err := conn.Do(ctx, ch.Query{Body: q, Parameters: params(db, run), Result: res})
 	if err == nil {
 		for i, p := range cols {
 			if data[i].Rows() != 1 {
@@ -409,7 +413,7 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 	}
 	name := "false-zeros-" + now.UTC().Format("20060102T150405Z")
 	path, err := writeBackup(rawDir, name, rows, backupMeta{
-		Table: db + ".dscovr", Query: selectAffected(db), Cutoff: fixedAt, WrittenAt: now.UTC(), Nulled: n,
+		Table: db + ".dscovr", Query: selectAffected, Cutoff: fixedAt, WrittenAt: now.UTC(), Nulled: n,
 		Reason: "dscovr-ingest 4.3.2 and earlier stored the feed's null as 0 (fixed in 4.4.0, 1ac9470); these rows as they were before the NULLs were restored (#78:C6)",
 	})
 	if err != nil {
@@ -451,7 +455,8 @@ func insertRows(ctx context.Context, conn *ch.Client, db string, rows []zeroRow,
 		upd.Append(run)
 	}
 	return conn.Do(ctx, ch.Query{
-		Body:  fmt.Sprintf("INSERT INTO %s.dscovr (date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, source_file, updated_at) VALUES", db),
-		Input: append(b.Input(), proto.InputColumn{Name: "updated_at", Data: upd}),
+		Body:       "INSERT INTO {db:Identifier}.dscovr (date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, source_file, updated_at) VALUES",
+		Parameters: params(db, run),
+		Input:      append(b.Input(), proto.InputColumn{Name: "updated_at", Data: upd}),
 	})
 }
