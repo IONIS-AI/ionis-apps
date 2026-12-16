@@ -505,6 +505,12 @@ func main() {
 		var entries []logEntry
 
 		existing, merr := readManifest(manifestPath)
+		if errors.Is(merr, os.ErrPermission) {
+			// Unreadable is not missing: re-asking the site for an old listing would hide it.
+			fmt.Fprintf(os.Stderr, "  ERROR: %v\n", merr)
+			totalFailed++
+			continue
+		}
 		listingRead := readListing(w.year, recentFrom[w.contest.Key], merr == nil && len(existing) > 0, *refresh)
 		if !listingRead {
 			entries = existing
@@ -869,12 +875,19 @@ func writeManifest(path string, entries []logEntry) error {
 			fmt.Fprintln(w, e.Callsign)
 		}
 	}
-	if err := w.Flush(); err != nil {
-		f.Close()
+	err = w.Flush()
+	if err == nil {
+		// Readable by both accounts whatever this one's umask: the weekly run and a run by hand
+		// read each other's listings, and the reconciliation reads them all.
+		err = f.Chmod(0o664)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
 		os.Remove(tmpPath)
 		return err
 	}
-	f.Close()
 
 	return os.Rename(tmpPath, path)
 }
