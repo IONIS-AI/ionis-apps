@@ -31,6 +31,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -99,10 +100,44 @@ func contains(xs []string, x string) bool {
 	return false
 }
 
+// oldestRecent is the oldest of the newest recentYears years a series publishes (years sorted,
+// distinct): published years, not calendar ones, so a year the series skipped doesn't count.
+func oldestRecent(years []int) int {
+	if len(years) == 0 {
+		return 0
+	}
+	return years[max(len(years)-recentYears, 0)]
+}
+
 // readListing reports whether a folder's listing is read this run: always for the newest
-// recentYears of the series, and when there is no saved one or -refresh asks.
-func readListing(year, newest int, haveManifest, refresh bool) bool {
-	return refresh || !haveManifest || year > newest-recentYears
+// recentYears published (year >= recentFrom), and when there is no saved one or -refresh asks.
+func readListing(year, recentFrom int, haveManifest, refresh bool) bool {
+	return refresh || !haveManifest || year >= recentFrom
+}
+
+// pacer holds each request until gap has passed since the one before. One request at a time:
+// the downloader makes them in sequence, and the mutex keeps that true if it ever doesn't.
+type pacer struct {
+	next http.RoundTripper
+	gap  time.Duration
+	mu   sync.Mutex
+	last time.Time
+}
+
+func (p *pacer) RoundTrip(r *http.Request) (*http.Response, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if wait := time.Until(p.last.Add(p.gap)); !p.last.IsZero() && wait > 0 {
+		t := time.NewTimer(wait)
+		select {
+		case <-t.C:
+		case <-r.Context().Done():
+			t.Stop()
+			return nil, r.Context().Err()
+		}
+	}
+	p.last = time.Now()
+	return p.next.RoundTrip(r)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -181,7 +216,9 @@ func sameHostRedirects(req *http.Request, via []*http.Request) error {
 		return errors.New("more than 5 redirects")
 	}
 	if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
-		return fmt.Errorf("redirect from %s to %s refused: only the same host, over https", via[0].URL.Host, req.URL.Redacted())
+		// Not followed: the caller gets the redirect itself and fails on its status. An error
+		// here would carry the Location, which can hold a token, into every log line.
+		return http.ErrUseLastResponse
 	}
 	return nil
 }
@@ -251,7 +288,11 @@ func recordArrival(dir string, a arrival) error {
 	}
 	fi, err := f.Stat()
 	if err == nil && fi.Size() == 0 {
-		_, err = f.WriteString(arrivalHeader)
+		// Group-writable whatever this account's umask: the weekly run (ionis-ingest) and a run by
+		// hand both append here.
+		if err = f.Chmod(0o664); err == nil {
+			_, err = f.WriteString(arrivalHeader)
+		}
 	}
 	if err == nil {
 		_, err = f.WriteString(a.line())
@@ -298,7 +339,7 @@ func recordHeld(dir string, today time.Time) (int, error) {
 	}
 	n := 0
 	for _, e := range ents {
-		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".log") || have[e.Name()] {
+		if !e.Type().IsRegular() || !isLog(e.Name()) || have[e.Name()] {
 			continue
 		}
 		sum, size, err := hashFile(filepath.Join(dir, e.Name()))
@@ -312,6 +353,12 @@ func recordHeld(dir string, today time.Time) (int, error) {
 		n++
 	}
 	return n, nil
+}
+
+// isLog is the same test contest-ingest and its reconciliation use: a .log of any case, not
+// download.log.
+func isLog(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), ".log") && !strings.EqualFold(name, "download.log")
 }
 
 func hashFile(path string) (string, int64, error) {
@@ -369,20 +416,21 @@ func fetchLog(ctx context.Context, client *http.Client, rawURL, destPath string,
 	if werr == nil {
 		werr = os.Chmod(tmp.Name(), 0o644)
 	}
-	if werr == nil {
-		werr = os.Link(tmp.Name(), destPath)
-	}
 	if werr != nil {
 		return 0, werr
 	}
-	// A log and its arrival line go together: without the line, the log is taken back, so the
-	// next run fetches it again and records it then, rather than skipping it as held.
+	// The arrival line is written before the log appears, so a loader can never see a log that
+	// has no line. If publishing then fails, the line stays and names a log not on disk; the next
+	// run fetches it again and adds a second line, and the later one is the log that arrived.
+	if _, err := os.Lstat(destPath); err == nil {
+		return 0, fmt.Errorf("%s: already on disk, not replaced", destPath)
+	}
 	if err := recordArrival(dir, arrival{File: filepath.Base(destPath), Bytes: n,
 		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: rawURL}); err != nil {
-		if rerr := os.Remove(destPath); rerr != nil {
-			return 0, fmt.Errorf("recording arrival: %v; and taking the log back: %v", err, rerr)
-		}
 		return 0, fmt.Errorf("recording arrival (log not kept): %w", err)
+	}
+	if err := os.Link(tmp.Name(), destPath); err != nil {
+		return 0, err
 	}
 	return n, nil
 }

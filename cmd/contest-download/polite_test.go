@@ -37,20 +37,57 @@ func TestFoldersComeFromTheSitesOwnLinks(t *testing.T) {
 	}
 }
 
-func TestOnlyTheNewestTwoYearsAreReadEveryRun(t *testing.T) {
+func TestOnlyTheNewestTwoPublishedYearsAreReadEveryRun(t *testing.T) {
+	// A series that skipped 2025: its newest two published years are 2024 and 2026.
+	from := oldestRecent([]int{2019, 2020, 2024, 2026})
+	if from != 2024 || oldestRecent([]int{2026}) != 2026 || oldestRecent(nil) != 0 {
+		t.Fatalf("oldestRecent: %d", from)
+	}
 	for _, c := range []struct {
-		year, newest      int
+		year              int
 		manifest, refresh bool
 		want              bool
 	}{
-		{2026, 2026, true, false, true},
-		{2025, 2026, true, false, true},
-		{2024, 2026, true, false, false},
-		{2024, 2026, false, false, true}, // never read
-		{2010, 2026, true, true, true},   // -refresh
+		{2026, true, false, true},
+		{2024, true, false, true},
+		{2020, true, false, false},
+		{2020, false, false, true}, // never read
+		{2019, true, true, true},   // -refresh
 	} {
-		if got := readListing(c.year, c.newest, c.manifest, c.refresh); got != c.want {
+		if got := readListing(c.year, from, c.manifest, c.refresh); got != c.want {
 			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
+// Every request through the client is spaced, a redirect hop included.
+func TestEveryRequestIsPaced(t *testing.T) {
+	var at []time.Time
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		at = append(at, time.Now())
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+	c := srv.Client()
+	c.CheckRedirect = sameHostRedirects
+	c.Transport = &pacer{next: c.Transport, gap: 50 * time.Millisecond}
+	for _, p := range []string{"/a", "/c"} {
+		resp, err := c.Get(srv.URL + p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+	}
+	if len(at) != 3 {
+		t.Fatalf("%d requests", len(at))
+	}
+	for i := 1; i < len(at); i++ {
+		if gap := at[i].Sub(at[i-1]); gap < 45*time.Millisecond {
+			t.Errorf("request %d came %v after the one before", i, gap)
 		}
 	}
 }
@@ -192,12 +229,20 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "a.log"), []byte("aaa"), 0o644)
 	os.WriteFile(filepath.Join(dir, "b.log"), []byte("bb"), 0o644)
 	os.WriteFile(filepath.Join(dir, "manifest.txt"), []byte("a\nb\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "C.LOG"), []byte("c"), 0o644)
+	os.WriteFile(filepath.Join(dir, "download.log"), []byte("d"), 0o644)
 	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: "x", FetchedAt: time.Now(), URL: "u"})
 	n, err := recordHeld(dir, time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
-	if err != nil || n != 1 {
+	if err != nil || n != 2 { // a.log and C.LOG; not b.log (recorded), not download.log
 		t.Fatal(n, err)
 	}
+	if fi, _ := os.Stat(filepath.Join(dir, arrivalFile)); fi.Mode().Perm() != 0o664 {
+		t.Errorf("fetched.tsv %v: the other account can't append", fi.Mode().Perm())
+	}
 	tsv, _ := os.ReadFile(filepath.Join(dir, arrivalFile))
+	if strings.Contains(string(tsv), "download.log") {
+		t.Error("download.log recorded")
+	}
 	sum := sha256.Sum256([]byte("aaa"))
 	if !strings.Contains(string(tsv), "a.log\t3\t"+hex.EncodeToString(sum[:])+"\t\t\trecorded 2026-12-16, not at arrival (#78:A)\n") {
 		t.Errorf("fetched.tsv:\n%s", tsv)
@@ -215,8 +260,8 @@ func TestRedirectsStayOnTheHost(t *testing.T) {
 		t.Errorf("same host: %v", err)
 	}
 	for _, to := range []string{"https://mirror.example/publiclogs/", "http://cqww.com/publiclogs/"} {
-		if err := sameHostRedirects(httptest.NewRequest("GET", to, nil), via); err == nil {
-			t.Errorf("%s followed", to)
+		if err := sameHostRedirects(httptest.NewRequest("GET", to, nil), via); !errors.Is(err, http.ErrUseLastResponse) {
+			t.Errorf("%s: %v", to, err)
 		}
 	}
 }
@@ -232,6 +277,9 @@ func TestNoLogWithoutItsArrivalLine(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "a.log")); err == nil {
 		t.Error("the log was kept without its arrival line")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Errorf("left %v", left)
 	}
 }
 
