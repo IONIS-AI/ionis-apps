@@ -406,7 +406,9 @@ done
 [ $1 -eq 1 ] && touch /run/ionis-apps-contest-fresh || :
 
 %post contest
-%systemd_post rbn-download.timer rbn-ingest.timer contest-refresh.timer
+# contest-refresh.timer is left out: %%systemd_post presets on a first install, and a catch-all
+# preset would enable it before the archive is ready (see %%posttrans contest).
+%systemd_post rbn-download.timer rbn-ingest.timer
 
 %posttrans contest
 if [ -e /run/ionis-apps-contest-fresh ]; then
