@@ -1422,6 +1422,8 @@ func main() {
 	rejectLog := flag.String("reject-log", "", "Append failed files to this reject log (empty = disabled)")
 	fullMode := flag.Bool("full", false, "Load every file; only into an empty table and load log (a reload)")
 	dryRun := flag.Bool("dry-run", false, "List files that would be processed, then exit")
+	reconcileF := flag.Bool("reconcile", false, "Report, per contest/year/mode, the site's listing as last read, the logs on disk and the logs loaded; loads nothing (#78:C10, E3)")
+	namesF := flag.Int("names", 10, "With -reconcile: how many names of each gap to print per folder")
 
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "contest-ingest v%s — Parse Cabrillo contest logs into ClickHouse\n\n", Version)
@@ -1455,6 +1457,37 @@ func main() {
 		log.Fatal(err)
 	} else {
 		*src = v
+	}
+	if flag.NArg() > 0 {
+		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
+	}
+	// An empty -host (an unset variable in a unit) would reach the driver's default, localhost.
+	if strings.TrimSpace(*host) == "" {
+		log.Fatal("-host is empty: name the ClickHouse host:port")
+	}
+	if err := checkArchive(*src); err != nil {
+		log.Fatal(err)
+	}
+
+	if *namesF < 0 {
+		log.Fatalf("-names %d: must be 0 or more", *namesF)
+	}
+	if *reconcileF {
+		wm, err := watermark.LoadWatermarkTable(context.Background(), *host, *db+"."+*logTable)
+		if err != nil {
+			log.Fatalf("Load log: %v", err)
+		}
+		loaded := make(map[string]bool, len(wm))
+		for p := range wm {
+			loaded[p] = true
+		}
+		rows, err := reconcileTree(*src, *contest, loaded)
+		if err != nil {
+			log.Fatalf("Reconcile: %v", err)
+		}
+		fmt.Printf("contest-ingest v%s: %s against %s.%s @ %s\n\n", Version, *src, *db, *logTable, *host)
+		printReconcile(os.Stdout, rows, *namesF)
+		return
 	}
 
 	log.Println("=========================================================")
@@ -1501,6 +1534,17 @@ func main() {
 	tableFQN := *db + "." + *table
 	logFQN := *db + "." + *logTable
 	metaFQN := *db + "." + *metaTable
+
+	// One loader per target at a time, the weekly timer's and a run by hand alike, taken before
+	// the empty-target check and the load log are read: two loaders would both find a new log
+	// unloaded and both insert it.
+	if !*dryRun {
+		unlock, err := lockIngest(ingestLockPath(tableFQN))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer unlock()
+	}
 
 	// Every worker's connection is dialled before any work is handed out, so a worker can't take
 	// files it has no connection to load.
