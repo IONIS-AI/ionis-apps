@@ -344,6 +344,9 @@ func main() {
 	// HTTP client
 	client := common.HTTPSClient(*timeout)
 	client.CheckRedirect = sameHostRedirects
+	// Every request, redirect hops included, goes through the pacer: spacing is kept where the
+	// requests are made, not by sleeps at each call site.
+	client.Transport = &pacer{next: client.Transport, gap: *delay}
 
 	// Banner
 	fmt.Printf("contest-download v%s\n", Version)
@@ -366,7 +369,7 @@ func main() {
 	var work []workItem
 	discoveryFailed := 0
 	waited := 0
-	newest := map[string]int{} // series -> its newest published year
+	recentFrom := map[string]int{} // series -> the oldest of its newest recentYears published years
 	for _, c := range contests {
 		if *contestKey != "all" && c.Key != *contestKey {
 			continue
@@ -382,7 +385,6 @@ func main() {
 		var folders []workDir
 		if c.IndexType == "arrl" {
 			discovered, derr := discoverARRLYears(ctx, client, c)
-			sleepWithContext(ctx, *delay) // every request is spaced, discovery's too
 			if w := (*waitError)(nil); errors.As(derr, &w) {
 				held.note(*destDir, w)
 				fmt.Printf("  %s: %v\n", c.Name, w)
@@ -409,7 +411,6 @@ func main() {
 				held.note(*destDir, w)
 				fmt.Printf("  %s: %v\n", c.Name, w)
 				waited++
-				sleepWithContext(ctx, *delay)
 				continue
 			}
 			if err != nil {
@@ -423,7 +424,6 @@ func main() {
 					}
 				}
 			}
-			sleepWithContext(ctx, *delay)
 		}
 		if len(years) > 0 {
 			fmt.Printf("  %s: site publishes %d-%d (%d years)\n", c.Name, years[0], years[len(years)-1], len(years))
@@ -432,9 +432,7 @@ func main() {
 			discoveryFailed++
 		}
 
-		if len(years) > 0 {
-			newest[c.Key] = years[len(years)-1]
-		}
+		recentFrom[c.Key] = oldestRecent(years)
 		for _, f := range folders {
 			if *year != 0 && f.year != *year {
 				continue
@@ -491,7 +489,7 @@ func main() {
 		var entries []logEntry
 
 		existing, merr := readManifest(manifestPath)
-		if !readListing(w.year, newest[w.contest.Key], merr == nil && len(existing) > 0, *refresh) {
+		if !readListing(w.year, recentFrom[w.contest.Key], merr == nil && len(existing) > 0, *refresh) {
 			entries = existing
 			fmt.Printf("  Listing saved: %d logs (older than the newest %d years; -refresh reads it again)\n", len(entries), recentYears)
 		}
@@ -522,7 +520,6 @@ func main() {
 				fmt.Printf("  WARNING: index fetch failed: %v (skipping)\n", err)
 				fmt.Println()
 				totalFailed++
-				sleepWithContext(ctx, *delay)
 				continue
 			}
 
@@ -534,7 +531,6 @@ func main() {
 				fmt.Printf("  ERROR: index returned 200 but parsed 0 log links - parser likely stale for this site\n")
 				fmt.Println()
 				totalFailed++
-				sleepWithContext(ctx, *delay)
 				continue
 			}
 
@@ -545,7 +541,6 @@ func main() {
 				fmt.Fprintf(os.Stderr, "  WARNING: cannot write manifest: %v\n", err)
 			}
 
-			sleepWithContext(ctx, *delay)
 		}
 
 		if len(entries) == 0 {
@@ -608,7 +603,6 @@ func main() {
 				downloaded++
 			}
 
-			sleepWithContext(ctx, *delay)
 		}
 
 		totalDownloaded += downloaded
@@ -893,14 +887,6 @@ func printContestTable(w io.Writer) {
 		}
 		fmt.Fprintf(w, "  %-16s %-14s %-6s modes: %-14s years: %d–%d\n",
 			c.Key, c.Name, src, modes, c.YearMin, c.YearMax)
-	}
-}
-
-// sleepWithContext sleeps for the given duration, returning early if ctx is cancelled.
-func sleepWithContext(ctx context.Context, d time.Duration) {
-	select {
-	case <-time.After(d):
-	case <-ctx.Done():
 	}
 }
 

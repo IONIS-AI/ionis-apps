@@ -10,16 +10,18 @@ User=ionis-ingest
 Group=ionis-data
 UMask=0002
 EnvironmentFile=-/etc/ionis-apps/paths.conf
-# contest-download asks only the newest two years' listings and fetches only logs not on disk
-# (see cmd/contest-download/polite.go). Its run lock is shared with a run by hand, which refuses
-# this one. Its exit is not allowed to stop the load (the leading "-"): one site failing, or
-# asking us to wait, must not keep the other sites' new logs out of the database week after week.
-# A log is on disk only once complete (published by a link), so the load never sees half of one;
-# what the download missed shows in the reconcile table below as not_dl.
-ExecStart=-/usr/bin/contest-download -dest ${IONIS_CONTEST_LOGS_DIR}
-# contest-ingest takes its own lock before it reads the load log, so a load by hand and this one
-# never both load the same new log.
-ExecStart=/usr/bin/contest-ingest -src ${IONIS_CONTEST_LOGS_DIR} -host ${IONIS_CH_HOST}
-# Report only: listing vs disk vs load log, per contest/year/mode, kept in the journal.
-ExecStart=/usr/bin/contest-ingest -reconcile -src ${IONIS_CONTEST_LOGS_DIR} -host ${IONIS_CH_HOST}
+# contest-download asks only the newest two published years' listings and fetches only logs not
+# on disk (see cmd/contest-download/polite.go); its run lock is shared with a run by hand, which
+# refuses this one. contest-ingest then loads, under its own lock, so a load by hand and this one
+# never both load the same new log; and -reconcile reports listing vs disk vs load log per
+# contest/year/mode, into the journal.
+#
+# One shell line, so that a download failure (one site down, or asking us to wait) neither stops
+# the load of what the other sites gave, week after week, nor is lost: the unit ends with the
+# download's status once the load and the report have run. A load or report failure ends it at
+# once. ($$ is systemd's escape for the shell's $.)
+ExecStart=/bin/sh -c '/usr/bin/contest-download -dest "$${IONIS_CONTEST_LOGS_DIR}"; dl=$$?; \
+    /usr/bin/contest-ingest -src "$${IONIS_CONTEST_LOGS_DIR}" -host "$${IONIS_CH_HOST}" || exit $$?; \
+    /usr/bin/contest-ingest -reconcile -src "$${IONIS_CONTEST_LOGS_DIR}" -host "$${IONIS_CH_HOST}" || exit $$?; \
+    exit $$dl'
 TimeoutStartSec=24h

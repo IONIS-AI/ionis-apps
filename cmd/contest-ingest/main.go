@@ -1528,6 +1528,17 @@ func main() {
 	logFQN := *db + "." + *logTable
 	metaFQN := *db + "." + *metaTable
 
+	// One loader per target at a time, the weekly timer's and a run by hand alike, taken before
+	// the empty-target check and the load log are read: two loaders would both find a new log
+	// unloaded and both insert it.
+	if !*dryRun {
+		unlock, err := lockIngest(ingestLockPath(*host, tableFQN))
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer unlock()
+	}
+
 	// Every worker's connection is dialled before any work is handed out, so a worker can't take
 	// files it has no connection to load.
 	conns := make([]*ch.Client, *workers)
@@ -1569,16 +1580,6 @@ func main() {
 		log.Fatal("No .log files found")
 	}
 	log.Printf("Found %d .log file(s) on disk", len(allFiles))
-
-	// One loader at a time, the weekly timer's and a run by hand alike, taken before the load log
-	// is read: two loaders would both find a new log unloaded and both insert it.
-	if !*dryRun {
-		unlock, err := lockIngest(*src)
-		if err != nil {
-			log.Fatal(err)
-		}
-		defer unlock()
-	}
 
 	wm, err := watermark.LoadWatermarkTable(ctx, *host, logFQN)
 	if err != nil {

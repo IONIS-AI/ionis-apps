@@ -64,13 +64,26 @@ func TestReconcileRefusesAnUnreadableArchive(t *testing.T) {
 }
 
 func TestOneLoaderAtATime(t *testing.T) {
-	dir := t.TempDir()
-	unlock, err := lockIngest(dir)
+	p := filepath.Join(t.TempDir(), "x.lock")
+	unlock, err := lockIngest(p)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := lockIngest(dir); err == nil {
+	if _, err := lockIngest(p); err == nil {
 		t.Fatal("a second loader took the lock")
 	}
 	unlock()
+}
+
+func TestTheLoadLockIsPerTarget(t *testing.T) {
+	a := ingestLockPath("10.0.0.1:9000", "contest.bronze")
+	if a != filepath.Join(os.TempDir(), "contest-ingest-10.0.0.1_9000_contest.bronze.lock") {
+		t.Error(a)
+	}
+	if a == ingestLockPath("10.0.0.1:9000", "contest.bronze_reload") {
+		t.Error("two targets share a lock")
+	}
+	if strings.Contains(ingestLockPath("h/../../etc", "x"), "/../") {
+		t.Error("a host made a path")
+	}
 }

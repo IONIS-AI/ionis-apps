@@ -19,11 +19,21 @@ import (
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
 
-const ingestLockFile = ".contest-ingest.lock"
+// ingestLockPath is the load lock for one target table: in /tmp, as wsprdaemon-download's is, so
+// a loader needs no write access to the archive it reads, and keyed by the target, so loaders
+// reading different copies of the archive into the same table still take the same lock.
+func ingestLockPath(host, table string) string {
+	key := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' {
+			return r
+		}
+		return '_'
+	}, host+"_"+table)
+	return filepath.Join(os.TempDir(), "contest-ingest-"+key+".lock")
+}
 
-// lockIngest takes the load lock beside the logs, without waiting.
-func lockIngest(src string) (func(), error) {
-	p := filepath.Join(src, ingestLockFile)
+// lockIngest takes the load lock at p, without waiting.
+func lockIngest(p string) (func(), error) {
 	f, err := common.OpenLock(p)
 	if err != nil {
 		return nil, err
