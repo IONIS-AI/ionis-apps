@@ -1,0 +1,20 @@
+[Unit]
+Description=Contest logs: fetch what the CQ and ARRL public-log listings added, then load it (weekly)
+Documentation=https://github.com/IONIS-AI/ionis-apps
+After=network-online.target clickhouse-server.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ionis-ingest
+Group=ionis-data
+UMask=0002
+EnvironmentFile=-/etc/ionis-apps/paths.conf
+# contest-download holds the run lock beside the logs: while a run by hand holds it, this one is
+# refused and nothing after it runs. It asks only the newest two years' listings and fetches only
+# logs not on disk (see cmd/contest-download/polite.go).
+ExecStart=/usr/bin/contest-download -dest ${IONIS_CONTEST_LOGS_DIR}
+ExecStart=/usr/bin/contest-ingest -src ${IONIS_CONTEST_LOGS_DIR} -host ${IONIS_CH_HOST}
+# Report only: listing vs disk vs load log, per contest/year/mode, kept in the journal.
+ExecStart=/usr/bin/contest-ingest -reconcile -src ${IONIS_CONTEST_LOGS_DIR} -host ${IONIS_CH_HOST}
+TimeoutStartSec=24h

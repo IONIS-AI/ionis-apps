@@ -1,0 +1,208 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Years come only from links the page carries, of the series' own shape; nothing is guessed.
+func TestFoldersComeFromTheSitesOwnLinks(t *testing.T) {
+	page := []byte(`<a href='2026ph/'>SSB</a><a href='2026cw/'>CW</a><a href="2025ph/">x</a>
+		<a href='2026/'>odd</a><a href='2026rtty/'>odd</a><a href='2004ph/'>too old</a><a href='2026ph/'>dup</a>
+		<a href='/publiclogs/2024cw/'>not relative</a>`)
+	got := cqFolders(page, Contest{Modes: []string{"ph", "cw"}, YearMin: 2005})
+	var subs []string
+	for _, f := range got {
+		subs = append(subs, f.subdir)
+	}
+	if strings.Join(subs, ",") != "2025ph,2026cw,2026ph" {
+		t.Errorf("moded series: %v", subs)
+	}
+	single := cqFolders([]byte(`<a href='2026/'>a</a><a href='2025cw/'>b</a><a href='2019/'>c</a>`), Contest{YearMin: 2019})
+	if len(single) != 2 || single[0].subdir != "2019" || single[1].subdir != "2026" || single[1].mode != "" {
+		t.Errorf("single-mode series: %+v", single)
+	}
+	if len(cqFolders([]byte("<html>changed</html>"), Contest{})) != 0 {
+		t.Error("a page without year links yielded folders")
+	}
+}
+
+func TestOnlyTheNewestTwoYearsAreReadEveryRun(t *testing.T) {
+	for _, c := range []struct {
+		year, newest      int
+		manifest, refresh bool
+		want              bool
+	}{
+		{2026, 2026, true, false, true},
+		{2025, 2026, true, false, true},
+		{2024, 2026, true, false, false},
+		{2024, 2026, false, false, true}, // never read
+		{2010, 2026, true, true, true},   // -refresh
+	} {
+		if got := readListing(c.year, c.newest, c.manifest, c.refresh); got != c.want {
+			t.Errorf("%+v: %v", c, got)
+		}
+	}
+}
+
+func TestBeingToldToWait(t *testing.T) {
+	now := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	resp := func(code int, ra string) *http.Response {
+		r := &http.Response{StatusCode: code, Header: http.Header{}, Request: httptest.NewRequest("GET", "https://cqww.com/publiclogs/", nil)}
+		if ra != "" {
+			r.Header.Set("Retry-After", ra)
+		}
+		return r
+	}
+	for _, c := range []struct {
+		code int
+		ra   string
+		want time.Duration // 0: not a wait
+	}{
+		{429, "", time.Hour},
+		{429, "120", 2 * time.Minute},
+		{429, "5", time.Minute},
+		{429, "86400", time.Hour},
+		{429, now.Add(10 * time.Minute).Format(http.TimeFormat), 10 * time.Minute},
+		{503, "", 0}, // an outage, not a limit
+		{503, "300", 5 * time.Minute},
+		{404, "", 0},
+		{200, "60", 0},
+	} {
+		w := askedToWait(resp(c.code, c.ra), now)
+		switch {
+		case c.want == 0 && w != nil:
+			t.Errorf("%d %q: a wait %v", c.code, c.ra, w)
+		case c.want != 0 && (w == nil || !w.until.Equal(now.Add(c.want)) || w.host != "cqww.com"):
+			t.Errorf("%d %q: %+v, want %v", c.code, c.ra, w, c.want)
+		}
+	}
+}
+
+func TestWaitsSurviveTheRun(t *testing.T) {
+	dir := t.TempDir()
+	until := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	if err := (waits{"cqww.com": until}).save(dir); err != nil {
+		t.Fatal(err)
+	}
+	w, err := loadWaits(dir)
+	if err != nil || !w["cqww.com"].Equal(until) {
+		t.Fatalf("%v %v", w, err)
+	}
+	if w, err := loadWaits(t.TempDir()); err != nil || len(w) != 0 {
+		t.Fatalf("no file: %v %v", w, err)
+	}
+}
+
+// The timer and a run by hand hold one lock: the second is refused, not queued.
+func TestOneRunAtATime(t *testing.T) {
+	dir := t.TempDir()
+	unlock, err := lockRun(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lockRun(dir); err == nil {
+		t.Fatal("a second run took the lock")
+	}
+	unlock()
+	u, err := lockRun(dir)
+	if err != nil {
+		t.Fatal("not released:", err)
+	}
+	u()
+}
+
+func TestAFetchedLogIsRecordedAndNeverReplaced(t *testing.T) {
+	body := "START-OF-LOG: 3.0\nQSO: 14000 CW 2026-11-28 0000 K1ABC 599 5 W1AW 599 5\nEND-OF-LOG:\n"
+	var asked int
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked++
+		switch {
+		case strings.HasSuffix(r.URL.Path, "gone.log"):
+			http.NotFound(w, r)
+		case strings.HasSuffix(r.URL.Path, "busy.log"):
+			w.Header().Set("Retry-After", "120")
+			w.WriteHeader(429)
+		default:
+			if !strings.Contains(r.UserAgent(), "github.com/IONIS-AI/ionis-apps") {
+				t.Errorf("User-Agent %q", r.UserAgent())
+			}
+			w.Write([]byte(body))
+		}
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	at := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	now := func() time.Time { return at }
+
+	n, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/2026cw/k1abc.log", filepath.Join(dir, "k1abc.log"), now)
+	if err != nil || n != int64(len(body)) {
+		t.Fatal(n, err)
+	}
+	sum := sha256.Sum256([]byte(body))
+	tsv, _ := os.ReadFile(filepath.Join(dir, arrivalFile))
+	lines := strings.Split(strings.TrimSuffix(string(tsv), "\n"), "\n")
+	if len(lines) != 2 || lines[0]+"\n" != arrivalHeader ||
+		lines[1] != strings.Join([]string{"k1abc.log", strconv.Itoa(len(body)), hex.EncodeToString(sum[:]), "2026-12-20T05:00:00Z", srv.URL + "/2026cw/k1abc.log", ""}, "\t") {
+		t.Fatalf("fetched.tsv:\n%s", tsv)
+	}
+
+	os.WriteFile(filepath.Join(dir, "w1aw.log"), []byte("ours"), 0o644)
+	if _, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/2026cw/w1aw.log", filepath.Join(dir, "w1aw.log"), now); err == nil {
+		t.Error("fetched over a log on disk")
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, "w1aw.log")); string(b) != "ours" {
+		t.Error("a log on disk was replaced")
+	}
+
+	if _, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/2026cw/gone.log", filepath.Join(dir, "gone.log"), now); !errors.Is(err, errNotServed) {
+		t.Errorf("404: %v", err)
+	}
+	var w *waitError
+	if _, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/2026cw/busy.log", filepath.Join(dir, "busy.log"), now); !errors.As(err, &w) || !w.until.Equal(at.Add(2*time.Minute)) {
+		t.Errorf("429: %v", err)
+	}
+	for _, f := range []string{"gone.log", "busy.log"} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err == nil {
+			t.Errorf("%s written", f)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".*.tmp")); len(left) != 0 {
+		t.Errorf("left %v", left)
+	}
+	if rec, _ := recorded(dir); len(rec) != 1 || !rec["k1abc.log"] {
+		t.Errorf("recorded %v", rec)
+	}
+}
+
+// Logs held from before arrivals were recorded get a line with their hash, no fetch time, and a
+// note saying so; a log already recorded is not recorded again.
+func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "a.log"), []byte("aaa"), 0o644)
+	os.WriteFile(filepath.Join(dir, "b.log"), []byte("bb"), 0o644)
+	os.WriteFile(filepath.Join(dir, "manifest.txt"), []byte("a\nb\n"), 0o644)
+	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: "x", FetchedAt: time.Now(), URL: "u"})
+	n, err := recordHeld(dir, time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
+	if err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	tsv, _ := os.ReadFile(filepath.Join(dir, arrivalFile))
+	sum := sha256.Sum256([]byte("aaa"))
+	if !strings.Contains(string(tsv), "a.log\t3\t"+hex.EncodeToString(sum[:])+"\t\t\trecorded 2026-12-16, not at arrival (#78:A)\n") {
+		t.Errorf("fetched.tsv:\n%s", tsv)
+	}
+	if n, _ := recordHeld(dir, time.Now()); n != 0 {
+		t.Errorf("recorded again: %d", n)
+	}
+}
