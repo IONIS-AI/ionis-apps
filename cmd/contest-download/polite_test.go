@@ -235,9 +235,13 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "manifest.txt"), []byte("a\nb\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "C.LOG"), []byte("c"), 0o644)
 	os.WriteFile(filepath.Join(dir, "download.log"), []byte("d"), 0o644)
+	os.WriteFile(filepath.Join(t.TempDir(), "x"), nil, 0o644)
+	real := filepath.Join(t.TempDir(), "d.real")
+	os.WriteFile(real, []byte("dd"), 0o644)
+	os.Symlink(real, filepath.Join(dir, "d.log"))
 	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: strings.Repeat("b", 64), FetchedAt: time.Now(), URL: "u"})
 	n, err := recordHeld(dir, time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
-	if err != nil || n != 2 { // a.log and C.LOG; not b.log (recorded), not download.log
+	if err != nil || n != 3 { // a.log, C.LOG, d.log (a link); not b.log (recorded), not download.log
 		t.Fatal(n, err)
 	}
 	if fi, _ := os.Stat(filepath.Join(dir, arrivalFile)); fi.Mode().Perm() != 0o664 {
@@ -317,6 +321,9 @@ func TestACutShortLineIsNotARecord(t *testing.T) {
 func TestA404IsRememberedUntilTheListingIsReadAgain(t *testing.T) {
 	dir := t.TempDir()
 	noteNotServed(dir, "gone.log")
+	if fi, _ := os.Stat(filepath.Join(dir, notServedFile)); fi.Mode().Perm() != 0o664 {
+		t.Errorf("not-served.txt %v", fi.Mode().Perm())
+	}
 	if k, _ := notServedNames(dir, false); !k["gone.log"] {
 		t.Error("forgotten while the listing is unchanged")
 	}
