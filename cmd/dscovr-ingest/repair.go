@@ -201,9 +201,6 @@ func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, err
 	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
 		return "", err
 	}
-	if err := os.Link(tmp.Name(), path); err != nil { // never replaces
-		return "", err
-	}
 	meta.File, meta.Rows, meta.Bytes, meta.SHA256 = filepath.Base(path), len(back), size, sum
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	mt, err := os.CreateTemp(hist, "."+name+"-meta-*.tmp")
@@ -221,8 +218,15 @@ func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, err
 	if werr == nil {
 		werr = os.Chmod(mt.Name(), 0o444)
 	}
+	// Both staged; the meta's name goes first, so a backup is never seen without it, and a
+	// backup that cannot be published takes its meta back out. Neither name is ever replaced.
 	if werr == nil {
 		werr = os.Link(mt.Name(), path+".meta.json")
+		if werr == nil {
+			if werr = os.Link(tmp.Name(), path); werr != nil {
+				os.Remove(path + ".meta.json")
+			}
+		}
 	}
 	// The names, not only the bytes, must survive a crash before anything is re-inserted.
 	for _, d := range []string{hist, dir} {
@@ -364,7 +368,7 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 			return fmt.Errorf("row %s was written at %s, not before this run", r.Time.Format(time.DateTime), r.UpdatedAt)
 		}
 	}
-	log.Printf("%s.dscovr: %d rows written before %s, %d with a null stored as 0; to NULL: %v",
+	log.Printf("%s.dscovr: %d minutes before %s; %d rows written before it hold a null stored as 0; to NULL: %v",
 		db, before.Rows, fixedAt.Format(time.DateTime), len(rows), map[string]int(n))
 	if len(rows) == 0 || !apply {
 		if !apply {
@@ -392,7 +396,7 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 	if want := expectAfter(before, n, len(fixed)); after != want {
 		return fmt.Errorf("after the insert: %+v, want %+v", after, want)
 	}
-	log.Printf("Done: %d rows re-inserted; rows before the fix %d (unchanged), matching the rule 0, NULLs %+v",
+	log.Printf("Done: %d rows re-inserted; minutes before the fix %d (unchanged), matching the rule 0, NULLs %+v",
 		len(fixed), after.Rows, after)
 	return nil
 }

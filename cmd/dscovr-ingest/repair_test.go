@@ -86,6 +86,9 @@ func TestTheBackupHoldsExactlyTheRows(t *testing.T) {
 	if _, err := writeBackup(dir, "b", rows[:1], backupMeta{}); err == nil {
 		t.Error("a second backup of the same name was written")
 	}
+	if b2, _ := os.ReadFile(path + ".meta.json"); string(b2) != string(b) {
+		t.Error("the first backup's meta changed")
+	}
 	if again, _, _, _ := readBackup(path); len(again) != 2 {
 		t.Error("the first backup changed")
 	}
