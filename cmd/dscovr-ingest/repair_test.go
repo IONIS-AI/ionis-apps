@@ -131,3 +131,12 @@ func TestANaNReadsBackEqual(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A raw folder that is not there is refused, not made: nothing is re-inserted without a backup
+// whose every directory was already durable.
+func TestABackupNeedsTheRawFolder(t *testing.T) {
+	rows := []zeroRow{row(0, f32(0), f32(0), f32(0), f32(0), f32(0), f32(0), f32(0))}
+	if _, err := writeBackup(filepath.Join(t.TempDir(), "absent"), "b", rows, backupMeta{}); err == nil {
+		t.Fatal("wrote a backup into a folder it made")
+	}
+}

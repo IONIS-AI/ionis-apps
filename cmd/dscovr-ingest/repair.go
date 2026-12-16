@@ -93,10 +93,14 @@ var identifier = regexp.MustCompile(`^[a-z_][a-z0-9_]*$`)
 
 const ruleSQL = "(speed = 0 OR density = 0 OR temperature = 0 OR bt = 0)"
 
+// afterFinal keeps a filter on a non-key column (updated_at, the values) from being moved ahead
+// of FINAL, where it could hide a newer version and leave an older one standing.
+const afterFinal = "SETTINGS optimize_move_to_prewhere_if_final = 0"
+
 func selectAffected(db string) string {
 	return fmt.Sprintf("SELECT date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, CAST(source_file, 'String') AS source_file, updated_at "+
-		"FROM %s.dscovr FINAL WHERE updated_at < toDateTime('%s', 'UTC') AND %s ORDER BY time",
-		db, fixedAt.Format(time.DateTime), ruleSQL)
+		"FROM %s.dscovr FINAL WHERE updated_at < toDateTime('%s', 'UTC') AND %s ORDER BY time %s",
+		db, fixedAt.Format(time.DateTime), ruleSQL, afterFinal)
 }
 
 // readAffected returns the rows the correction applies to, as they are now.
@@ -159,8 +163,12 @@ type backupMeta struct {
 // writeBackup writes rows to dir/history/<name>.parquet and its .meta.json, both whole or not at
 // all, never over an existing file; it reads the file back and refuses unless it holds exactly rows.
 func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, error) {
+	// The raw folder must already exist: one made here would need its own parents synced too.
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return "", fmt.Errorf("the raw folder %s is not there: %v", dir, err)
+	}
 	hist := filepath.Join(dir, "history")
-	if err := os.MkdirAll(hist, 0o775); err != nil { // as the raw folders: ionis-data writes there
+	if err := os.Mkdir(hist, 0o775); err != nil && !errors.Is(err, os.ErrExist) { // as the raw folders: ionis-data writes there
 		return "", err
 	}
 	path := filepath.Join(hist, name+".parquet")
@@ -298,7 +306,7 @@ func readCounts(ctx context.Context, conn *ch.Client, db string, run time.Time) 
 		"countIf(speed IS NULL) AS c2, countIf(density IS NULL) AS c3, countIf(temperature IS NULL) AS c4, "+
 		"countIf(bt IS NULL) AS c5, countIf(bx_gsm IS NULL) AS c6, countIf(by_gsm IS NULL) AS c7, countIf(bz_gsm IS NULL) AS c8, "+
 		"countIf(updated_at = toDateTime('%[4]s', 'UTC')) AS c9 "+
-		"FROM %[1]s.dscovr FINAL WHERE time < toDateTime('%[2]s', 'UTC')", db, fixedAt.Format(time.DateTime), ruleSQL, run.Format(time.DateTime))
+		"FROM %[1]s.dscovr FINAL WHERE time < toDateTime('%[2]s', 'UTC') %[5]s", db, fixedAt.Format(time.DateTime), ruleSQL, run.Format(time.DateTime), afterFinal)
 	err := conn.Do(ctx, ch.Query{Body: q, Result: res})
 	if err == nil {
 		for i, p := range cols {
