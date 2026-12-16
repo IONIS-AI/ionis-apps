@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.20.0
+Version:        4.21.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -477,6 +477,23 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Tue Dec 15 2026 KI7MT <ki7mt@yahoo.com> - 4.21.0-1
+- wsprdaemon-download: asks the answering server for the day's count before each download (one
+  more paced request); a file below the count is refused and the server rests, a file above it is
+  kept. The fetch record holds both (server_rows, counted_at).
+- wsprdaemon-download -verify: compares every fetched day with the servers' day counts, one
+  request per table per month, grouped by UTC day; report only, changes nothing. Files without
+  records, records without files and impossible dates are reported, not compared.
+- wsprdaemon-refresh (new, daily 03:30 UTC): download (at most 30 days a run), then load, as
+  ionis-ingest. Enabled by the preset. Install only after the reloaded WsprDaemon tables are in place.
+- wspr-live-download: re-fetches grown days over 90 days (was 30), furthest behind first,
+  -verify-max 7. A raw file is never overwritten: before a re-fetch replaces a day, the earlier
+  copy is kept as history/YYYY/MM/DD.<mtime>.<sha256[:12]>.jsonl.gz.kept with a .meta.json
+  (hard link, or a copy where a link is refused); if keeping fails, nothing is replaced.
+  wspr-live-ingest skips history/.
+- Packaging: timers an upgrade adds, and every subpackage's timers on a first install, are preset
+  in %posttrans, after 90-ionis-apps.preset is on disk (4.20.0 left its new solar timers disabled).
+  Removal also stops wsprdaemon-refresh.service.
 * Tue Dec 15 2026 KI7MT <ki7mt@yahoo.com> - 4.20.0-1
 - solar-versions (new, hourly at :50): solar as-of history. Reads the kept copies in history/ in
   fetch order and appends to solar.{kp,hp30,sfi,ssn,kp_noaa}_versions only what each changes,
