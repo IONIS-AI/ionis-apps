@@ -35,7 +35,7 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 | Command | Description |
 |---------|-------------|
 | `pskr-capture` | MQTT capture of every message exactly as received (TLS, connection events in the file) → hourly gzip JSONL |
-| `pskr-capture-ingest` | Capture files → `pskr.capture_bronze`, one row per line |
+| `pskr-capture-ingest` | Capture files → `pskr.capture_bronze`, one row per line; `-standby` adds a standby capture's messages the table lacks, by `sq` |
 
 `pskr-collector` and `pskr-ingest` were retired in 4.9.0. The collector's grid check erased valid grids; `pskr.bronze` is frozen at its last load (2026-09-26 15:24:47 UTC).
 
