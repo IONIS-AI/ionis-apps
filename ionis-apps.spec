@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.21.0
+Version:        4.22.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -477,6 +477,14 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.22.0-1
+- dscovr-ingest -null-false-zeros (one-off, #78:C6): restores NULL in solar.dscovr where 4.3.2
+  and earlier stored the feed's null as 0 (rows written before the 4.4.0 install, 2026-09-24
+  05:24:57 UTC): each plasma 0, and Bt with its components where all four are 0. Report only
+  without -apply. With -apply, the rows as they were are first written to
+  <raw-dir>/history/false-zeros-<run>/ (Parquet + meta.json with SHA-256), read back and synced;
+  the corrected rows are re-inserted with a later updated_at (no DELETE), and the counts checked.
+  Run as ionis-ingest.
 * Tue Dec 15 2026 KI7MT <ki7mt@yahoo.com> - 4.21.0-1
 - wsprdaemon-download: asks the answering server for the day's count before each download (one
   more paced request); a file below the count is refused and the server rests, a file above it is
