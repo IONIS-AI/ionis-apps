@@ -439,11 +439,10 @@ func main() {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") {
+		if d.IsDir() {
 			return nil
 		}
-		complete := strings.HasSuffix(path, ".jsonl.gz")
-		partial := strings.HasSuffix(path, ".jsonl.gz.partial")
+		complete, partial := captureFile(d.Name())
 		if !complete && !partial {
 			return nil
 		}
@@ -484,7 +483,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			if d.IsDir() || !strings.HasPrefix(d.Name(), "capture-") || !strings.Contains(d.Name(), ".jsonl.gz") {
+			if c, p := captureFile(d.Name()); d.IsDir() || (!c && !p) {
 				return nil
 			}
 			rel, _ := filepath.Rel(root, path)
@@ -580,18 +579,18 @@ func main() {
 		if *standby != "" {
 			span := spanOf(r.rows)
 			if span.messages > 0 {
-				reached, err := mainCaptureReaches(ctx, conn, *table, span.lastRx)
+				reached, err := mainCaptureReaches(ctx, conn, *table, span.lastRx.Add(skew))
 				if err != nil {
 					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: %v\n", r.rel, err)
 					unchecked++
 					continue
 				}
 				if !reached {
-					fmt.Printf("  %s: waits until the main capture is loaded past %s\n", r.rel, span.lastRx.Format(time.RFC3339))
+					fmt.Printf("  %s: waits until the main capture is loaded past %s (its end + %s)\n", r.rel, span.lastRx.Add(skew).Format(time.RFC3339), skew)
 					deferred++
 					continue
 				}
-				if u, ok := unloadedBefore(mainUnloaded, span.lastRx); ok {
+				if u, ok := unloadedBefore(mainUnloaded, span.lastRx.Add(skew)); ok {
 					fmt.Printf("  %s: waits for the main capture's %s, not yet loaded\n", r.rel, u)
 					deferred++
 					continue

@@ -200,3 +200,16 @@ func TestSqFromPayloadText(t *testing.T) {
 		t.Errorf("%v %v", keep, rejects)
 	}
 }
+
+func TestCaptureFileNames(t *testing.T) {
+	for name, want := range map[string][2]bool{
+		"capture-112635.jsonl.gz":         {true, false},
+		"capture-112635.jsonl.gz.partial": {false, true},
+		"capture-112635.jsonl.gz.bak":     {false, false},
+		"other-112635.jsonl.gz":           {false, false},
+	} {
+		if c, p := captureFile(name); c != want[0] || p != want[1] {
+			t.Errorf("%s: %v %v", name, c, p)
+		}
+	}
+}
