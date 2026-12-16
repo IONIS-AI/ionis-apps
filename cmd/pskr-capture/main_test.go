@@ -73,21 +73,28 @@ func TestQuiet(t *testing.T) {
 	t0 := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	after := 5 * time.Minute
 	cases := []struct {
-		now    time.Duration
-		silent bool
-		lastAt time.Duration
-		want   string
+		now, last time.Duration
+		silent    bool
+		back      time.Duration // 0: none yet
+		want      string
 	}{
-		{4*time.Minute + 59*time.Second, false, 0, ""},
-		{5 * time.Minute, false, 0, "silent"},
-		{20 * time.Minute, true, 0, ""},
-		{20 * time.Minute, true, 19*time.Minute + 55*time.Second, "resumed"},
-		{20 * time.Minute, false, 19 * time.Minute, ""},
+		{4*time.Minute + 59*time.Second, 0, false, 0, ""},
+		{5 * time.Minute, 0, false, 0, "silent"},
+		{20 * time.Minute, 0, true, 0, ""},
+		{20 * time.Minute, 19*time.Minute + 55*time.Second, true, 19 * time.Minute, "resumed"},
+		{20 * time.Minute, 19 * time.Minute, false, 0, ""},
 	}
 	for _, c := range cases {
-		got, d := quiet(t0.Add(c.now), t0.Add(c.lastAt), c.silent, after)
-		if got != c.want {
-			t.Errorf("now +%v last +%v silent %v: got %q (%s), want %q", c.now, c.lastAt, c.silent, got, d, c.want)
+		var back time.Time
+		if c.back != 0 {
+			back = t0.Add(c.back)
 		}
+		got, d := quiet(t0.Add(c.now), t0.Add(c.last), c.silent, back, after)
+		if got != c.want {
+			t.Errorf("%+v: got %q (%s), want %q", c, got, d, c.want)
+		}
+	}
+	if _, d := quiet(t0.Add(20*time.Minute), t0.Add(19*time.Minute+55*time.Second), true, t0.Add(19*time.Minute), after); d != "first message back at 2026-12-16T12:19:00Z" {
+		t.Errorf("resumed names %q, want the first message back", d)
 	}
 }

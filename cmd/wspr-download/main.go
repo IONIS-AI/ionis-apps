@@ -138,12 +138,13 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 		return 0, fmt.Errorf("%w: server sent %d bytes, we hold %d; kept ours", errShrank, n, old.Size())
 	}
 
+	if err := common.RecordFile(tmpPath, destPath, url, time.Now()); err != nil { // #78:A3
+		os.Remove(tmpPath)
+		return 0, fmt.Errorf("record arrival: %w", err)
+	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		os.Remove(tmpPath)
 		return 0, fmt.Errorf("rename: %w", err)
-	}
-	if err := common.RecordFile(destPath, url, time.Now()); err != nil { // #78:A3
-		return n, fmt.Errorf("record arrival: %w", err)
 	}
 
 	// Save ETag sidecar

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,6 +43,11 @@ func (a Arrival) line() string {
 
 // RecordArrival appends a's line to dir's fetched.tsv (the header first, for a new file) and syncs it.
 func RecordArrival(dir string, a Arrival) error {
+	// One writer at a time in this process: workers fetching in parallel share a folder's file,
+	// and the repair below is several steps. Runs of one downloader are already serialised by
+	// its lock file.
+	arrivalMu.Lock()
+	defer arrivalMu.Unlock()
 	path := filepath.Join(dir, ArrivalFile)
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o664)
 	if err != nil {
@@ -80,10 +86,13 @@ func RecordArrival(dir string, a Arrival) error {
 	return err
 }
 
-// RecordFile hashes the file at path, as it now is on disk, and records its arrival from url in
-// its folder's fetched.tsv. Called right after the file is put in place.
-func RecordFile(path, url string, at time.Time) error {
-	f, err := os.Open(path)
+var arrivalMu sync.Mutex
+
+// RecordFile hashes tmp, the fetched file about to be renamed to final, and records its arrival
+// from url, under final's name, in final's folder's fetched.tsv. Called before the rename, so a
+// file in place always has its line: if recording fails the rename is not done.
+func RecordFile(tmp, final, url string, at time.Time) error {
+	f, err := os.Open(tmp)
 	if err != nil {
 		return err
 	}
@@ -93,6 +102,6 @@ func RecordFile(path, url string, at time.Time) error {
 	if err != nil {
 		return err
 	}
-	return RecordArrival(filepath.Dir(path), Arrival{File: filepath.Base(path), Bytes: n,
+	return RecordArrival(filepath.Dir(final), Arrival{File: filepath.Base(final), Bytes: n,
 		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: SafeURL(url)})
 }
