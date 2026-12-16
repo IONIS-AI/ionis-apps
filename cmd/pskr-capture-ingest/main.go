@@ -429,6 +429,15 @@ func main() {
 		if p, err := filepath.EvalSymlinks(filepath.Dir(rootGiven)); err == nil && p == filepath.Dir(walkRoot) {
 			beside = true
 		}
+		// And neither inside the other, as resolved (a capture root linking to its own parent would
+		// put the standby folder in the main walk, loaded with no check).
+		within := func(a, b string) bool {
+			r, err := filepath.Rel(b, a)
+			return err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator))
+		}
+		if within(walkRoot, root) || within(root, walkRoot) {
+			beside = false
+		}
 		if !beside || walkRoot == root || filepath.Base(walkRoot) == filepath.Base(rootGiven) {
 			fmt.Fprintf(os.Stderr, "-standby %s must be a folder beside the capture root %s\n", walkRoot, root)
 			os.Exit(1)
