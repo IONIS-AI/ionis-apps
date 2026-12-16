@@ -17,7 +17,7 @@ func TestReconcileShowsEveryGap(t *testing.T) {
 	for _, f := range []string{"k1abc.log", "w1aw.log", "extra.log", "download.log"} {
 		os.WriteFile(filepath.Join(d, f), []byte("x"), 0o644)
 	}
-	os.WriteFile(filepath.Join(d, "fetched.tsv"), []byte(arrivalHeaderForTest+"k1abc.log\t1\th\t\t\t\n"), 0o644)
+	os.WriteFile(filepath.Join(d, "fetched.tsv"), []byte(arrivalHeaderForTest+"k1abc.log\t1\t"+strings.Repeat("a", 64)+"\t\t\t\nw1aw.log\t1\t12"), 0o644)
 	a := filepath.Join(root, "arrl-dx-cw", "2025")
 	os.MkdirAll(a, 0o755)
 	os.WriteFile(filepath.Join(a, "manifest.txt"), []byte("K1ABC\tcn=dxcw&yr=2025&call=K1ABC\n"), 0o644)
@@ -75,15 +75,15 @@ func TestOneLoaderAtATime(t *testing.T) {
 	unlock()
 }
 
-func TestTheLoadLockIsPerTarget(t *testing.T) {
-	a := ingestLockPath("10.0.0.1:9000", "contest.bronze")
-	if a != filepath.Join(os.TempDir(), "contest-ingest-10.0.0.1_9000_contest.bronze.lock") {
+func TestTheLoadLockIsPerTable(t *testing.T) {
+	a := ingestLockPath("contest.bronze")
+	if a != filepath.Join(os.TempDir(), "contest-ingest-contest.bronze.lock") {
 		t.Error(a)
 	}
-	if a == ingestLockPath("10.0.0.1:9000", "contest.bronze_reload") {
-		t.Error("two targets share a lock")
+	if a == ingestLockPath("contest.bronze_reload") {
+		t.Error("two tables share a lock")
 	}
-	if strings.Contains(ingestLockPath("h/../../etc", "x"), "/../") {
-		t.Error("a host made a path")
+	if strings.Contains(ingestLockPath("../../etc/x"), "/../") {
+		t.Error("a name made a path")
 	}
 }

@@ -118,10 +118,24 @@ func readListing(year, recentFrom int, haveManifest, refresh bool) bool {
 // pacer holds each request until gap has passed since the one before. One request at a time:
 // the downloader makes them in sequence, and the mutex keeps that true if it ever doesn't.
 type pacer struct {
-	next http.RoundTripper
-	gap  time.Duration
-	mu   sync.Mutex
-	last time.Time
+	next    http.RoundTripper
+	gap     time.Duration
+	timeout time.Duration // per request, from when it is sent; 0: none
+	mu      sync.Mutex
+	last    time.Time
+}
+
+// cancelOnClose ends a request's timeout context when its body is closed, not before: the body is
+// read after RoundTrip returns.
+type cancelOnClose struct {
+	io.ReadCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close() error {
+	err := c.ReadCloser.Close()
+	c.cancel()
+	return err
 }
 
 func (p *pacer) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -137,7 +151,65 @@ func (p *pacer) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	p.last = time.Now()
-	return p.next.RoundTrip(r)
+	if p.timeout <= 0 {
+		return p.next.RoundTrip(r)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), p.timeout)
+	resp, err := p.next.RoundTrip(r.WithContext(ctx))
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	resp.Body = cancelOnClose{resp.Body, cancel}
+	return resp, nil
+}
+
+// mkdirShared makes path and any missing parents group-writable and setgid whatever the umask,
+// so a folder made by a run by hand stays writable by the weekly run's account, and the group
+// carries down.
+func mkdirShared(path string) error {
+	if fi, err := os.Stat(path); err == nil {
+		if !fi.IsDir() {
+			return fmt.Errorf("%s is not a directory", path)
+		}
+		return nil
+	}
+	if parent := filepath.Dir(path); parent != path {
+		if err := mkdirShared(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(path, 0o775); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	} else if err == nil {
+		return os.Chmod(path, 0o775|os.ModeSetgid)
+	}
+	return nil
+}
+
+// logFolders lists every <series>/<folder> under dest; an unreadable one is an error, not a
+// folder skipped.
+func logFolders(dest string) ([]string, error) {
+	series, err := os.ReadDir(dest)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, s := range series {
+		if !s.IsDir() || strings.HasPrefix(s.Name(), ".") || strings.HasPrefix(s.Name(), "_") {
+			continue
+		}
+		folders, err := os.ReadDir(filepath.Join(dest, s.Name()))
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range folders {
+			if f.IsDir() {
+				out = append(out, filepath.Join(dest, s.Name(), f.Name()))
+			}
+		}
+	}
+	return out, nil
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -287,6 +359,17 @@ func recordArrival(dir string, a arrival) error {
 		return err
 	}
 	fi, err := f.Stat()
+	if err == nil && fi.Size() > 0 {
+		// A line cut short (a full disk, a crash) is ended first, so this one starts clean; the
+		// readers skip the fragment, which hasn't every field.
+		var last [1]byte
+		if r, rerr := os.Open(path); rerr == nil {
+			if _, rerr = r.ReadAt(last[:], fi.Size()-1); rerr == nil && last[0] != '\n' {
+				_, err = f.WriteString("\n")
+			}
+			r.Close()
+		}
+	}
 	if err == nil && fi.Size() == 0 {
 		// Group-writable whatever this account's umask: the weekly run (ionis-ingest) and a run by
 		// hand both append here.
@@ -317,13 +400,21 @@ func recorded(dir string) (map[string]bool, error) {
 	}
 	out := map[string]bool{}
 	for i, ln := range strings.Split(string(b), "\n") {
-		if i == 0 || ln == "" {
-			continue
+		if name, ok := arrivalName(ln); i > 0 && ok {
+			out[name] = true
 		}
-		name, _, _ := strings.Cut(ln, "\t")
-		out[name] = true
 	}
 	return out, nil
+}
+
+// arrivalName is a fetched.tsv line's file name, if the line is whole: six fields and a
+// 64-hex-digit hash. A fragment left by an interrupted write is not a record.
+func arrivalName(ln string) (string, bool) {
+	f := strings.Split(ln, "\t")
+	if len(f) != 6 || f[0] == "" || len(f[2]) != 64 || strings.Trim(f[2], "0123456789abcdef") != "" {
+		return "", false
+	}
+	return f[0], true
 }
 
 // recordHeld writes a line, without a fetch time, for every log in dir that has none: logs fetched

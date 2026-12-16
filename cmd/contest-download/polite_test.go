@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -231,7 +233,7 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "manifest.txt"), []byte("a\nb\n"), 0o644)
 	os.WriteFile(filepath.Join(dir, "C.LOG"), []byte("c"), 0o644)
 	os.WriteFile(filepath.Join(dir, "download.log"), []byte("d"), 0o644)
-	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: "x", FetchedAt: time.Now(), URL: "u"})
+	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: strings.Repeat("b", 64), FetchedAt: time.Now(), URL: "u"})
 	n, err := recordHeld(dir, time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
 	if err != nil || n != 2 { // a.log and C.LOG; not b.log (recorded), not download.log
 		t.Fatal(n, err)
@@ -290,5 +292,66 @@ func TestAWaitIsSavedAtOnce(t *testing.T) {
 	waits{}.note(dir, &waitError{host: "cqww.com", until: until, code: 429})
 	if w, err := loadWaits(dir); err != nil || !w["cqww.com"].Equal(until) {
 		t.Fatal(w, err)
+	}
+}
+
+// A line cut short is ended before the next is appended, and is not read as a record.
+func TestACutShortLineIsNotARecord(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, arrivalFile), []byte(arrivalHeader+"k1abc.log\t83\t1c13"), 0o664)
+	if err := recordArrival(dir, arrival{File: "w1aw.log", Bytes: 1, SHA256: strings.Repeat("c", 64), FetchedAt: time.Now(), URL: "u"}); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := recorded(dir)
+	if rec["k1abc.log"] || !rec["w1aw.log"] {
+		t.Errorf("%v", rec)
+	}
+}
+
+// A folder made by any account is group-writable and setgid, whatever the umask.
+func TestFoldersAreMadeShared(t *testing.T) {
+	old := syscall.Umask(0o022)
+	defer syscall.Umask(old)
+	p := filepath.Join(t.TempDir(), "cq-ww", "2026cw")
+	if err := mkdirShared(p); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{p, filepath.Dir(p)} {
+		fi, _ := os.Stat(d)
+		if fi.Mode().Perm() != 0o775 || fi.Mode()&os.ModeSetgid == 0 {
+			t.Errorf("%s: %v", d, fi.Mode())
+		}
+	}
+	if err := mkdirShared(p); err != nil {
+		t.Error("again:", err)
+	}
+}
+
+// The pacing wait is not counted against the server's time to answer.
+func TestThePaceIsNotTheTimeout(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) }))
+	defer srv.Close()
+	c := srv.Client()
+	c.Transport = &pacer{next: c.Transport, gap: 150 * time.Millisecond, timeout: 100 * time.Millisecond}
+	for i := 0; i < 2; i++ {
+		resp, err := c.Get(srv.URL)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		io.ReadAll(resp.Body)
+		resp.Body.Close()
+	}
+}
+
+func TestAnUnreadableSeriesIsAnError(t *testing.T) {
+	dest := t.TempDir()
+	os.MkdirAll(filepath.Join(dest, "cq-ww", "2026cw"), 0o755)
+	os.Chmod(filepath.Join(dest, "cq-ww"), 0o000)
+	defer os.Chmod(filepath.Join(dest, "cq-ww"), 0o755)
+	if os.Geteuid() == 0 {
+		t.Skip("root reads anything")
+	}
+	if _, err := logFolders(dest); err == nil {
+		t.Error("an unreadable series skipped")
 	}
 }
