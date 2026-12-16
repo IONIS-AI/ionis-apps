@@ -768,6 +768,9 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 	if err != nil {
 		return 0, 0, err
 	}
+	if err := common.RecordFile(out, f.endpoint, time.Now()); err != nil { // #78:A3
+		return 0, 0, fmt.Errorf("record arrival: %w", err)
+	}
 	return rows, size, nil
 }
 
