@@ -12,11 +12,14 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
 
 var window = regexp.MustCompile(`time >= '([^']+)' AND time < '([^']+)'`)
@@ -116,7 +119,7 @@ func leftovers(t *testing.T, root string) []string {
 	t.Helper()
 	var out []string
 	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
-		if err == nil && !fi.IsDir() && !strings.HasSuffix(p, ".jsonl.gz") {
+		if err == nil && !fi.IsDir() && !strings.HasSuffix(p, ".jsonl.gz") && fi.Name() != common.ArrivalFile {
 			out = append(out, filepath.Base(p))
 		}
 		return nil
@@ -151,6 +154,11 @@ func TestDayInFourPieces(t *testing.T) {
 	}
 	if l := leftovers(t, root); len(l) != 0 {
 		t.Fatalf("left behind: %v", l)
+	}
+	// Its arrival is recorded beside it, with the size it has on disk (#78:A3).
+	tsv, _ := os.ReadFile(filepath.Join(filepath.Dir(dayPath(root, day)), common.ArrivalFile))
+	if ln := strings.Split(string(tsv), "\n"); len(ln) != 3 || !strings.HasPrefix(ln[1], filepath.Base(dayPath(root, day))+"\t"+strconv.FormatInt(size, 10)+"\t") {
+		t.Fatalf("fetched.tsv:\n%s", tsv)
 	}
 }
 
