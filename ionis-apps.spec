@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.22.0
+Version:        4.23.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,17 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.23.0-1
+- contest-download fetches only what the CQ/ARRL public-log listings added (#78:C10): years from
+  the sites' own links, the newest two published years' listings re-read each run (-refresh for
+  the rest), one request per 3 s, no redirects, 429/Retry-After honoured and saved, a log never
+  fetched twice or replaced. Each arrival recorded in <folder>/fetched.tsv with its SHA-256;
+  -record-held records logs already held. One run at a time (flock beside the logs)
+- contest-ingest -reconcile: listing vs disk vs load log per contest/year/mode, report only;
+  one loader per table (flock in /tmp); an archive root holding _v2 and an empty -host refused
+- contest-refresh.service/.timer (Sunday 05:00 UTC): download, load, reconcile, as ionis-ingest.
+  Not enabled by install or preset: enable by hand once the archive is group-writable and the
+  first full fetch has run
 * Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.22.0-1
 - dscovr-ingest -null-false-zeros (one-off, #78:C6): restores NULL in solar.dscovr where 4.3.2
   and earlier stored the feed's null as 0 (rows written before the 4.4.0 install, 2026-09-24
