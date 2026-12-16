@@ -352,8 +352,22 @@ func main() {
 	log.Printf("dscovr-ingest v%s — DSCOVR L1 Solar Wind Ingester", Version)
 	log.Println("=========================================================")
 
+	// -apply and -db belong to -null-false-zeros: alone they would be ignored, and a command meant
+	// for a scratch copy would ingest into the live table.
+	if !*repairF {
+		flag.Visit(func(f *flag.Flag) {
+			if f.Name == "apply" || f.Name == "db" {
+				log.Fatalf("-%s is for -null-false-zeros only", f.Name)
+			}
+		})
+	}
+	if *repairF && *dryRun {
+		log.Fatal("-null-false-zeros is a dry run without -apply; -dry-run does not combine with it")
+	}
+
 	rawDir := *rawFlag
-	if rawDir == "" && !*dryRun {
+	needRaw := !*dryRun && !*repairF || *repairF && *applyF // a report-only repair writes nothing
+	if rawDir == "" && needRaw {
 		base, err := common.ResolvePath("", "IONIS_SOLAR_DATA_DIR", "raw-dir", "solar raw data directory")
 		if err != nil {
 			log.Fatal(err)
@@ -365,9 +379,6 @@ func main() {
 	defer cancel()
 
 	if *repairF {
-		if *dryRun {
-			log.Fatal("-null-false-zeros is a dry run without -apply; -dry-run does not combine with it")
-		}
 		conn, err := ch.Dial(ctx, ch.Options{Address: *chHost, Compression: ch.CompressionLZ4})
 		if err != nil {
 			log.Fatalf("ClickHouse connection failed: %v", err)
