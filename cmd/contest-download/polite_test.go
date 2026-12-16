@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
 
 // Years come only from links the page carries, of the series' own shape; nothing is guessed.
@@ -204,9 +206,9 @@ func TestAFetchedLogIsRecordedAndNeverReplaced(t *testing.T) {
 		t.Fatal(n, err)
 	}
 	sum := sha256.Sum256([]byte(body))
-	tsv, _ := os.ReadFile(filepath.Join(dir, arrivalFile))
+	tsv, _ := os.ReadFile(filepath.Join(dir, common.ArrivalFile))
 	lines := strings.Split(strings.TrimSuffix(string(tsv), "\n"), "\n")
-	if len(lines) != 2 || lines[0]+"\n" != arrivalHeader ||
+	if len(lines) != 2 || lines[0]+"\n" != common.ArrivalHeader ||
 		lines[1] != strings.Join([]string{"k1abc.log", strconv.Itoa(len(body)), hex.EncodeToString(sum[:]), "2026-12-20T05:00:00Z", srv.URL + "/2026cw/k1abc.log", ""}, "\t") {
 		t.Fatalf("fetched.tsv:\n%s", tsv)
 	}
@@ -252,15 +254,15 @@ func TestHeldLogsAreRecordedWithoutAFetchTime(t *testing.T) {
 	real := filepath.Join(t.TempDir(), "d.real")
 	os.WriteFile(real, []byte("dd"), 0o644)
 	os.Symlink(real, filepath.Join(dir, "d.log"))
-	recordArrival(dir, arrival{File: "b.log", Bytes: 2, SHA256: strings.Repeat("b", 64), FetchedAt: time.Now(), URL: "u"})
+	common.RecordArrival(dir, common.Arrival{File: "b.log", Bytes: 2, SHA256: strings.Repeat("b", 64), FetchedAt: time.Now(), URL: "u"})
 	n, err := recordHeld(dir, time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC))
 	if err != nil || n != 3 { // a.log, C.LOG, d.log (a link); not b.log (recorded), not download.log
 		t.Fatal(n, err)
 	}
-	if fi, _ := os.Stat(filepath.Join(dir, arrivalFile)); fi.Mode().Perm() != 0o664 {
+	if fi, _ := os.Stat(filepath.Join(dir, common.ArrivalFile)); fi.Mode().Perm() != 0o664 {
 		t.Errorf("fetched.tsv %v: the other account can't append", fi.Mode().Perm())
 	}
-	tsv, _ := os.ReadFile(filepath.Join(dir, arrivalFile))
+	tsv, _ := os.ReadFile(filepath.Join(dir, common.ArrivalFile))
 	if strings.Contains(string(tsv), "download.log") {
 		t.Error("download.log recorded")
 	}
@@ -288,7 +290,7 @@ func TestNoLogWithoutItsArrivalLine(t *testing.T) {
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("log")) }))
 	defer srv.Close()
 	dir := t.TempDir()
-	os.Mkdir(filepath.Join(dir, arrivalFile), 0o755) // fetched.tsv can't be opened for writing
+	os.Mkdir(filepath.Join(dir, common.ArrivalFile), 0o755) // fetched.tsv can't be opened for writing
 	if _, err := fetchLog(context.Background(), srv.Client(), srv.URL+"/a.log", filepath.Join(dir, "a.log"), time.Now); err == nil {
 		t.Fatal("no error")
 	}
@@ -314,18 +316,18 @@ func TestAWaitIsSavedAtOnce(t *testing.T) {
 func TestACutShortLineIsNotARecord(t *testing.T) {
 	dir := t.TempDir()
 	// Cut inside the note: six fields and a whole hash, but no line end.
-	os.WriteFile(filepath.Join(dir, arrivalFile), []byte(arrivalHeader+"k1abc.log\t83\t"+strings.Repeat("a", 64)+"\t\tu\trecorded 2026"), 0o664)
+	os.WriteFile(filepath.Join(dir, common.ArrivalFile), []byte(common.ArrivalHeader+"k1abc.log\t83\t"+strings.Repeat("a", 64)+"\t\tu\trecorded 2026"), 0o664)
 	if rec, _ := recorded(dir); rec["k1abc.log"] {
 		t.Error("an unterminated line read as a record")
 	}
-	if err := recordArrival(dir, arrival{File: "w1aw.log", Bytes: 1, SHA256: strings.Repeat("c", 64), FetchedAt: time.Now(), URL: "u"}); err != nil {
+	if err := common.RecordArrival(dir, common.Arrival{File: "w1aw.log", Bytes: 1, SHA256: strings.Repeat("c", 64), FetchedAt: time.Now(), URL: "u"}); err != nil {
 		t.Fatal(err)
 	}
 	rec, _ := recorded(dir)
 	if rec["k1abc.log"] || !rec["w1aw.log"] {
 		t.Errorf("%v", rec)
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, arrivalFile)); strings.Contains(string(b), "k1abc") {
+	if b, _ := os.ReadFile(filepath.Join(dir, common.ArrivalFile)); strings.Contains(string(b), "k1abc") {
 		t.Errorf("the fragment was kept:\n%s", b)
 	}
 }

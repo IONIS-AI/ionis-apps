@@ -366,73 +366,9 @@ func lockRun(dest string) (func(), error) {
 // Arrival records
 // ---------------------------------------------------------------------------------------------
 
-// arrivalFile, in each folder, has one line per log: what arrived, when, from where, and its
-// SHA-256, so a later change on disk can be told from the site's.
-const arrivalFile = "fetched.tsv"
-
-const arrivalHeader = "file\tbytes\tsha256\tfetched_at\turl\tnote\n"
-
-type arrival struct {
-	File      string
-	Bytes     int64
-	SHA256    string
-	FetchedAt time.Time // zero: not recorded at arrival
-	URL       string
-	Note      string
-}
-
-func (a arrival) line() string {
-	at := ""
-	if !a.FetchedAt.IsZero() {
-		at = a.FetchedAt.UTC().Format(time.RFC3339)
-	}
-	clean := func(s string) string { return strings.NewReplacer("\t", " ", "\n", " ", "\r", " ").Replace(s) }
-	return strings.Join([]string{clean(a.File), strconv.FormatInt(a.Bytes, 10), a.SHA256, at, clean(a.URL), clean(a.Note)}, "\t") + "\n"
-}
-
-// recordArrival appends a's line to dir's fetched.tsv (the header first, for a new file) and syncs it.
-func recordArrival(dir string, a arrival) error {
-	path := filepath.Join(dir, arrivalFile)
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND|os.O_CREATE, 0o664)
-	if err != nil {
-		return err
-	}
-	fi, err := f.Stat()
-	if err == nil && fi.Size() > 0 {
-		// A line cut short (a full disk, a crash) is cut off, so this one starts clean and the
-		// fragment is never mistaken for a record. Only the last byte is read, unless it's cut.
-		var last [1]byte
-		if _, err = f.ReadAt(last[:], fi.Size()-1); err == nil && last[0] != '\n' {
-			var b []byte
-			if b, err = os.ReadFile(path); err == nil {
-				if err = f.Truncate(int64(strings.LastIndexByte(string(b), '\n') + 1)); err == nil {
-					fi, err = f.Stat()
-				}
-			}
-		}
-	}
-	if err == nil && fi.Size() == 0 {
-		// Group-writable whatever this account's umask: the weekly run (ionis-ingest) and a run by
-		// hand both append here.
-		if err = f.Chmod(0o664); err == nil {
-			_, err = f.WriteString(arrivalHeader)
-		}
-	}
-	if err == nil {
-		_, err = f.WriteString(a.line())
-	}
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
-}
-
 // recorded returns the files dir's fetched.tsv already has a line for.
 func recorded(dir string) (map[string]bool, error) {
-	b, err := os.ReadFile(filepath.Join(dir, arrivalFile))
+	b, err := os.ReadFile(filepath.Join(dir, common.ArrivalFile))
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]bool{}, nil
 	}
@@ -530,7 +466,7 @@ func recordHeld(dir string, today time.Time) (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if err := recordArrival(dir, arrival{File: e.Name(), Bytes: size, SHA256: sum,
+		if err := common.RecordArrival(dir, common.Arrival{File: e.Name(), Bytes: size, SHA256: sum,
 			Note: "recorded " + today.UTC().Format(time.DateOnly) + ", not at arrival (#78:A)"}); err != nil {
 			return n, err
 		}
@@ -609,7 +545,7 @@ func fetchLog(ctx context.Context, client *http.Client, rawURL, destPath string,
 	if _, err := os.Lstat(destPath); err == nil {
 		return 0, fmt.Errorf("%s: already on disk, not replaced", destPath)
 	}
-	if err := recordArrival(dir, arrival{File: filepath.Base(destPath), Bytes: n,
+	if err := common.RecordArrival(dir, common.Arrival{File: filepath.Base(destPath), Bytes: n,
 		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: rawURL}); err != nil {
 		return 0, fmt.Errorf("recording arrival (log not kept): %w", err)
 	}

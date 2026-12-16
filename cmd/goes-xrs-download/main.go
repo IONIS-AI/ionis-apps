@@ -209,6 +209,10 @@ func fetch(c *http.Client, u, root string, r remote) error {
 	if err := os.WriteFile(tmp, b, 0o644); err != nil {
 		return err
 	}
+	if err := common.RecordFile(tmp, dst, u, time.Now()); err != nil { // #78:A3
+		os.Remove(tmp)
+		return err
+	}
 	return os.Rename(tmp, dst)
 }
 

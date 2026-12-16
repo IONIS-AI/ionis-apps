@@ -24,6 +24,12 @@
 // not a line in a journal that rotates away. Together with PSK Reporter's per-message
 // sequence number (sq), that makes capture loss measurable going forward.
 //
+// A QUIET FEED IS RECORDED TOO (#78:A4). When no message has arrived for -silent (5 min),
+// a "silent" event is written, and a "resumed" event when messages come back, so a
+// gap in what PSK Reporter sent is in the archive with its start and end. This covers
+// only "capture running, feed quiet": while pskr-capture itself is not running (power
+// cut, reboot) nothing is written, and that gap shows as missing hours instead.
+//
 // A FILE IS COMPLETE ONLY WHEN RENAMED. Each hour is written to <name>.jsonl.gz.partial
 // and renamed to <name>.jsonl.gz only after a clean close, so a crash leaves a file
 // marked incomplete by its name -- not a truncated gzip that reads as a short hour.
@@ -71,6 +77,9 @@ type capture struct {
 	rotate  time.Duration
 	lines   chan record
 	dropped atomic.Int64 // dropped since the last drop event was written
+	lastMsg atomic.Int64 // unix nanoseconds of the last message received
+	quiet   atomic.Bool  // a "silent" event is open
+	backAt  atomic.Int64 // unix nanoseconds of the first message after it, 0 until one comes
 	stats   struct{ received, written, dropped, events atomic.Int64 }
 
 	mu       sync.Mutex
@@ -87,6 +96,11 @@ func now() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 // onMessage runs on the MQTT client's goroutine: it copies the bytes and never blocks.
 func (c *capture) onMessage(_ mqtt.Client, m mqtt.Message) {
 	c.stats.received.Add(1)
+	t := time.Now().UnixNano()
+	c.lastMsg.Store(t)
+	if c.quiet.Load() {
+		c.backAt.CompareAndSwap(0, t)
+	}
 	p := m.Payload()
 	r := record{RX: now(), Topic: m.Topic()}
 	// Embedded as JSON only when the encoder will write back exactly these bytes: it
@@ -111,6 +125,54 @@ func (c *capture) onMessage(_ mqtt.Client, m mqtt.Message) {
 func (c *capture) event(name, detail string) {
 	c.stats.events.Add(1)
 	c.lines <- record{RX: now(), Event: name, Detail: detail} // events block rather than drop
+}
+
+// quiet decides the silence events. Given the last message's time, whether a "silent" event
+// is open, the first message's time since it (zero: none yet) and the threshold, it returns the
+// event to write ("silent", "resumed" or "") and its detail.
+func quiet(now, last time.Time, silent bool, back time.Time, after time.Duration) (string, string) {
+	switch {
+	case !silent && now.Sub(last) >= after:
+		return "silent", fmt.Sprintf("no message since %s", last.UTC().Format(time.RFC3339Nano))
+	case silent && !back.IsZero():
+		return "resumed", fmt.Sprintf("first message back at %s", back.UTC().Format(time.RFC3339Nano))
+	}
+	return "", ""
+}
+
+// watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
+// within 10 s of the threshold; a gap that ends inside those 10 s is not recorded. "resumed"
+// names the first message back, stamped on arrival.
+func (c *capture) watch(ctx context.Context, after time.Duration) {
+	t := time.NewTicker(10 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			var back time.Time
+			if b := c.backAt.Load(); b != 0 {
+				back = time.Unix(0, b)
+			}
+			ev, d := quiet(time.Now(), time.Unix(0, c.lastMsg.Load()), c.quiet.Load(), back, after)
+			switch ev {
+			case "silent":
+				c.backAt.Store(0)
+				c.quiet.Store(true)
+				// A message that came between the look and the flag would go unseen: take it as back.
+				if l := c.lastMsg.Load(); time.Since(time.Unix(0, l)) < after {
+					c.backAt.CompareAndSwap(0, l)
+				}
+			case "resumed":
+				c.quiet.Store(false)
+				c.backAt.Store(0)
+			}
+			if ev != "" {
+				c.event(ev, d)
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func (c *capture) open(t time.Time) error {
@@ -222,6 +284,7 @@ func main() {
 		rotate = flag.Duration("rotate", time.Hour, "File rotation interval")
 		buf    = flag.Int("buffer", 1_000_000, "Messages buffered between the MQTT callback and the writer")
 		every  = flag.Duration("stats", time.Minute, "Stats log interval")
+		silent = flag.Duration("silent", 5*time.Minute, "Write a \"silent\" event after this long without a message, \"resumed\" when they return (0: off)")
 	)
 	flag.Parse()
 	dir := *outDir
@@ -234,6 +297,7 @@ func main() {
 		dir = filepath.Join(d, "capture")
 	}
 	c := &capture{dir: dir, rotate: *rotate, lines: make(chan record, *buf)}
+	c.lastMsg.Store(time.Now().UnixNano())
 	log.Printf("pskr-capture v%s  broker %s  topic %s  -> %s", Version, *broker, *topic, dir)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -262,6 +326,9 @@ func main() {
 	if t := cl.Connect(); t.Wait() && t.Error() != nil {
 		log.Printf("connect: %v", t.Error())
 		os.Exit(1)
+	}
+	if *silent > 0 {
+		go c.watch(ctx, *silent)
 	}
 	go func() {
 		t := time.NewTicker(*every)

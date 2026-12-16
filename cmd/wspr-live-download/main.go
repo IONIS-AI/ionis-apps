@@ -758,12 +758,19 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 	if atLeast > 0 {
 		reason = fmt.Sprintf("verify: the server's count for the day grew past this copy's %d rows; replaced by a copy of %d rows", atLeast, rows)
 	}
-	size, err := assemble(dir, base, out, pieces, func() error {
+	size, err := assemble(dir, base, out, pieces, func(tmp string) error {
 		kept, err := keepEarlier(ctx, root, d, reason)
-		if err == nil && kept != "" {
+		if err != nil {
+			return err
+		}
+		if kept != "" {
 			log.Printf("[%s] earlier copy kept as %s", d.Format(time.DateOnly), kept)
 		}
-		return err
+		// Recorded last, just before the rename: a day in place always has its line (#78:A3).
+		if err := common.RecordFile(tmp, out, f.endpoint, time.Now()); err != nil {
+			return fmt.Errorf("record arrival: %w", err)
+		}
+		return nil
 	})
 	if err != nil {
 		return 0, 0, err
@@ -815,7 +822,7 @@ func (f *fetcher) onePiece(ctx context.Context, from, to time.Time, dir, base st
 // keep runs just before the rename, to keep the copy out holds (keepEarlier); if it fails, the
 // new copy is not published and out is left as it was. It returns the on-disk size: what `ls`
 // shows, not the bytes that went into the compressor.
-func assemble(dir, base, out string, pieces []string, keep func() error) (int64, error) {
+func assemble(dir, base, out string, pieces []string, keep func(tmp string) error) (int64, error) {
 	f, err := createStaging(dir, base+".partial-*")
 	if err != nil {
 		return 0, localError{err}
@@ -842,7 +849,7 @@ func assemble(dir, base, out string, pieces []string, keep func() error) (int64,
 		os.Remove(tmp) // never leave a partial where ingest could find it
 		return 0, localError{fmt.Errorf("write %s: copy=%v gzip=%v close=%v", tmp, copyErr, gzErr, closeErr)}
 	}
-	if err := keep(); err != nil {
+	if err := keep(tmp); err != nil {
 		os.Remove(tmp)
 		return 0, localError{err}
 	}
