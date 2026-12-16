@@ -166,6 +166,26 @@ func (w waits) save(dest string) error {
 	return os.Rename(tmp, filepath.Join(dest, waitsFile))
 }
 
+// note records w and saves it at once, so a run that ends early still honours it next time.
+func (w waits) note(dest string, e *waitError) {
+	w[e.host] = e.until
+	if err := w.save(dest); err != nil {
+		fmt.Fprintf(os.Stderr, "WARNING: saving %s: %v\n", waitsFile, err)
+	}
+}
+
+// sameHostRedirects follows a redirect only within the host first asked, over HTTPS: a hop to
+// another host would be a request to a site whose wait and spacing this run does not track.
+func sameHostRedirects(req *http.Request, via []*http.Request) error {
+	if len(via) >= 5 {
+		return errors.New("more than 5 redirects")
+	}
+	if req.URL.Scheme != "https" || req.URL.Host != via[0].URL.Host {
+		return fmt.Errorf("redirect from %s to %s refused: only the same host, over https", via[0].URL.Host, req.URL.Redacted())
+	}
+	return nil
+}
+
 func hostOf(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -355,6 +375,14 @@ func fetchLog(ctx context.Context, client *http.Client, rawURL, destPath string,
 	if werr != nil {
 		return 0, werr
 	}
-	return n, recordArrival(dir, arrival{File: filepath.Base(destPath), Bytes: n,
-		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: rawURL})
+	// A log and its arrival line go together: without the line, the log is taken back, so the
+	// next run fetches it again and records it then, rather than skipping it as held.
+	if err := recordArrival(dir, arrival{File: filepath.Base(destPath), Bytes: n,
+		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: rawURL}); err != nil {
+		if rerr := os.Remove(destPath); rerr != nil {
+			return 0, fmt.Errorf("recording arrival: %v; and taking the log back: %v", err, rerr)
+		}
+		return 0, fmt.Errorf("recording arrival (log not kept): %w", err)
+	}
+	return n, nil
 }

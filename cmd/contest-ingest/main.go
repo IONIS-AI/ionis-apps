@@ -1462,6 +1462,9 @@ func main() {
 		log.Fatalf("unexpected argument %q: every option is a flag", flag.Arg(0))
 	}
 
+	if *namesF < 0 {
+		log.Fatalf("-names %d: must be 0 or more", *namesF)
+	}
 	if *reconcileF {
 		wm, err := watermark.LoadWatermarkTable(context.Background(), *host, *db+"."+*logTable)
 		if err != nil {
@@ -1566,6 +1569,16 @@ func main() {
 		log.Fatal("No .log files found")
 	}
 	log.Printf("Found %d .log file(s) on disk", len(allFiles))
+
+	// One loader at a time, the weekly timer's and a run by hand alike, taken before the load log
+	// is read: two loaders would both find a new log unloaded and both insert it.
+	if !*dryRun {
+		unlock, err := lockIngest(*src)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer unlock()
+	}
 
 	wm, err := watermark.LoadWatermarkTable(ctx, *host, logFQN)
 	if err != nil {

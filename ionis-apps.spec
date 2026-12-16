@@ -404,12 +404,6 @@ done
 %pre contest
 # A first install: %%posttrans applies the presets (see %%posttrans wspr).
 [ $1 -eq 1 ] && touch /run/ionis-apps-contest-fresh || :
-# A timer an upgrade adds (see %%pre wspr).
-if [ $1 -gt 1 ]; then
-    for t in contest-refresh.timer; do
-        [ -e %{_unitdir}/$t ] || touch /run/ionis-apps-contest-new-$t
-    done
-fi
 
 %post contest
 %systemd_post rbn-download.timer rbn-ingest.timer contest-refresh.timer
@@ -417,17 +411,11 @@ fi
 %posttrans contest
 if [ -e /run/ionis-apps-contest-fresh ]; then
     systemctl daemon-reload >/dev/null 2>&1 || :
-    systemctl preset rbn-download.timer rbn-ingest.timer contest-refresh.timer >/dev/null 2>&1 || :
+    systemctl preset rbn-download.timer rbn-ingest.timer >/dev/null 2>&1 || :
     rm -f /run/ionis-apps-contest-fresh
 fi
-for t in contest-refresh.timer; do
-    if [ -e /run/ionis-apps-contest-new-$t ]; then
-        systemctl daemon-reload >/dev/null 2>&1 || :
-        systemctl preset $t >/dev/null 2>&1 || :
-        if systemctl -q is-enabled $t 2>/dev/null; then systemctl start $t >/dev/null 2>&1 || :; fi
-        rm -f /run/ionis-apps-contest-new-$t
-    fi
-done
+# contest-refresh.timer is not preset: it is enabled by hand once the service account can write
+# the contest-log tree and the first full fetch has run (see 90-ionis-apps.preset).
 
 %preun contest
 %systemd_preun rbn-download.timer rbn-ingest.timer contest-refresh.timer contest-refresh.service

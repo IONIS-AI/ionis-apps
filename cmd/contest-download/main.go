@@ -285,6 +285,12 @@ func main() {
 		os.Exit(1)
 	}
 
+	if !*recordHeldF {
+		if err := os.MkdirAll(*destDir, 0o2775); err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+	}
 	unlock, err := lockRun(*destDir)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "Error:", err)
@@ -337,6 +343,7 @@ func main() {
 
 	// HTTP client
 	client := common.HTTPSClient(*timeout)
+	client.CheckRedirect = sameHostRedirects
 
 	// Banner
 	fmt.Printf("contest-download v%s\n", Version)
@@ -377,7 +384,7 @@ func main() {
 			discovered, derr := discoverARRLYears(ctx, client, c)
 			sleepWithContext(ctx, *delay) // every request is spaced, discovery's too
 			if w := (*waitError)(nil); errors.As(derr, &w) {
-				held[w.host] = w.until
+				held.note(*destDir, w)
 				fmt.Printf("  %s: %v\n", c.Name, w)
 				waited++
 				continue
@@ -399,7 +406,7 @@ func main() {
 			// The site's public-logs page links each year it publishes; nothing is guessed.
 			page, err := httpGet(ctx, client, c.BaseURL)
 			if w := (*waitError)(nil); errors.As(err, &w) {
-				held[w.host] = w.until
+				held.note(*destDir, w)
 				fmt.Printf("  %s: %v\n", c.Name, w)
 				waited++
 				sleepWithContext(ctx, *delay)
@@ -441,6 +448,14 @@ func main() {
 
 	if len(work) == 0 {
 		fmt.Println("No matching contest/year/mode combinations found.")
+		if err := held.save(*destDir); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: saving %s: %v\n", waitsFile, err)
+			os.Exit(1)
+		}
+		if waited > 0 {
+			fmt.Printf("  Told to wait: %d time(s): nothing was asked of that site, so this is not \"up to date\"\n", waited)
+			os.Exit(1)
+		}
 		// Returning here used to skip the summary and exit 0. If discovery failed
 		// for every source, "nothing to do" and "we could not find out what to do"
 		// looked identical to a scheduler, which is the failure this whole exercise
@@ -498,7 +513,7 @@ func main() {
 			}
 
 			if w := (*waitError)(nil); errors.As(err, &w) {
-				held[w.host] = w.until
+				held.note(*destDir, w)
 				fmt.Printf("  %v\n", w)
 				waited++
 				continue
@@ -574,7 +589,7 @@ func main() {
 
 			size, err := fetchLog(ctx, client, logURL, logFile, time.Now)
 			if w := (*waitError)(nil); errors.As(err, &w) {
-				held[w.host] = w.until
+				held.note(*destDir, w)
 				fmt.Printf("  %v; the rest of this folder waits\n", w)
 				waited++
 				totalRemaining += len(entries) - i

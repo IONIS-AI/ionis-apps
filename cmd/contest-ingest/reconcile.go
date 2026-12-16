@@ -10,86 +10,154 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+
+	"github.com/IONIS-AI/ionis-apps/internal/common"
 )
+
+const ingestLockFile = ".contest-ingest.lock"
+
+// lockIngest takes the load lock beside the logs, without waiting.
+func lockIngest(src string) (func(), error) {
+	p := filepath.Join(src, ingestLockFile)
+	f, err := common.OpenLock(p)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("another contest-ingest run holds %s", p)
+	}
+	return func() { f.Close() }, nil
+}
 
 type reconRow struct {
 	Contest, Folder                     string
 	Listed, OnDisk, Loaded              int
 	NotDownloaded, NotLoaded, NotListed int
+	LoadedGone                          int // in the load log, no longer on disk
 	NoArrival                           int // on disk without a fetched.tsv line
 	notDownloaded, notLoaded, notListed []string
+	loadedGone                          []string
 }
 
-// reconcileTree builds one row per <contest>/<folder> under root. loaded holds the load log's
-// file paths, relative to root.
+// reconcileTree builds one row per <contest>/<folder> found on disk or in the load log. loaded
+// holds the load log's file paths, relative to root. An unreadable root or folder is an error,
+// never an empty row.
 func reconcileTree(root string, loaded map[string]bool) ([]reconRow, error) {
-	dirs, err := filepath.Glob(filepath.Join(root, "*", "*"))
+	if fi, err := os.Stat(root); err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a directory", root)
+	}
+	rows := map[string]*reconRow{}
+	get := func(contest, folder string) *reconRow {
+		k := contest + "/" + folder
+		if rows[k] == nil {
+			rows[k] = &reconRow{Contest: contest, Folder: folder}
+		}
+		return rows[k]
+	}
+	series, err := os.ReadDir(root)
 	if err != nil {
 		return nil, err
 	}
-	var rows []reconRow
-	for _, d := range dirs {
-		fi, err := os.Stat(d)
-		if err != nil || !fi.IsDir() {
+	onDisk := map[string]bool{} // contest/folder/file, as the load log writes it
+	for _, s := range series {
+		if !s.IsDir() || strings.HasPrefix(s.Name(), ".") || strings.HasPrefix(s.Name(), "_") {
 			continue
 		}
-		rel, _ := filepath.Rel(root, d)
-		contest, folder := filepath.Split(rel)
-		r := reconRow{Contest: strings.TrimSuffix(contest, string(filepath.Separator)), Folder: folder}
-		listed, err := listedCalls(filepath.Join(d, "manifest.txt"))
+		folders, err := os.ReadDir(filepath.Join(root, s.Name()))
 		if err != nil {
 			return nil, err
 		}
-		arrived, err := arrivedFiles(filepath.Join(d, "fetched.tsv"))
-		if err != nil {
-			return nil, err
-		}
-		ents, err := os.ReadDir(d)
-		if err != nil {
-			return nil, err
-		}
-		disk := map[string]bool{}
-		for _, e := range ents {
-			n := e.Name()
-			if !e.Type().IsRegular() || !strings.HasSuffix(strings.ToLower(n), ".log") || strings.EqualFold(n, "download.log") {
+		for _, f := range folders {
+			if !f.IsDir() {
 				continue
 			}
-			disk[n] = true
-			r.OnDisk++
-			if loaded[filepath.ToSlash(filepath.Join(rel, n))] {
-				r.Loaded++
-			} else {
-				r.notLoaded = append(r.notLoaded, n)
-			}
-			if !listed[strings.ToLower(strings.TrimSuffix(n, filepath.Ext(n)))] {
-				r.notListed = append(r.notListed, n)
-			}
-			if !arrived[n] {
-				r.NoArrival++
+			r := get(s.Name(), f.Name())
+			if err := reconcileFolder(filepath.Join(root, s.Name(), f.Name()), r, loaded, onDisk); err != nil {
+				return nil, err
 			}
 		}
-		r.Listed = len(listed)
-		for call := range listed {
-			if !disk[call+".log"] {
-				r.notDownloaded = append(r.notDownloaded, call+".log")
-			}
-		}
-		for _, s := range [][]string{r.notDownloaded, r.notLoaded, r.notListed} {
-			sort.Strings(s)
-		}
-		r.NotDownloaded, r.NotLoaded, r.NotListed = len(r.notDownloaded), len(r.notLoaded), len(r.notListed)
-		rows = append(rows, r)
 	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Contest != rows[j].Contest {
-			return rows[i].Contest < rows[j].Contest
+	// Loaded logs no longer on disk, folders included.
+	for p := range loaded {
+		if onDisk[p] {
+			continue
 		}
-		return rows[i].Folder < rows[j].Folder
+		dir, file := path.Split(p)
+		contest, folder := path.Split(strings.TrimSuffix(dir, "/"))
+		r := get(strings.TrimSuffix(contest, "/"), folder)
+		r.loadedGone = append(r.loadedGone, file)
+	}
+	var out []reconRow
+	for _, r := range rows {
+		sort.Strings(r.loadedGone)
+		r.LoadedGone = len(r.loadedGone)
+		r.Loaded += r.LoadedGone
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Contest != out[j].Contest {
+			return out[i].Contest < out[j].Contest
+		}
+		return out[i].Folder < out[j].Folder
 	})
-	return rows, nil
+	return out, nil
+}
+
+func reconcileFolder(d string, r *reconRow, loaded, onDisk map[string]bool) error {
+	listed, err := listedCalls(filepath.Join(d, "manifest.txt"))
+	if err != nil {
+		return err
+	}
+	arrived, err := arrivedFiles(filepath.Join(d, "fetched.tsv"))
+	if err != nil {
+		return err
+	}
+	ents, err := os.ReadDir(d)
+	if err != nil {
+		return err
+	}
+	disk := map[string]bool{} // lower-case call
+	for _, e := range ents {
+		n := e.Name()
+		if !e.Type().IsRegular() || !strings.HasSuffix(strings.ToLower(n), ".log") || strings.EqualFold(n, "download.log") {
+			continue
+		}
+		call := strings.ToLower(strings.TrimSuffix(n, filepath.Ext(n)))
+		disk[call] = true
+		r.OnDisk++
+		rel := r.Contest + "/" + r.Folder + "/" + n
+		onDisk[rel] = true
+		if loaded[rel] {
+			r.Loaded++
+		} else {
+			r.notLoaded = append(r.notLoaded, n)
+		}
+		if !listed[call] {
+			r.notListed = append(r.notListed, n)
+		}
+		if !arrived[n] {
+			r.NoArrival++
+		}
+	}
+	r.Listed = len(listed)
+	for call := range listed {
+		if !disk[call] {
+			r.notDownloaded = append(r.notDownloaded, call+".log")
+		}
+	}
+	for _, s := range [][]string{r.notDownloaded, r.notLoaded, r.notListed} {
+		sort.Strings(s)
+	}
+	r.NotDownloaded, r.NotLoaded, r.NotListed = len(r.notDownloaded), len(r.notLoaded), len(r.notListed)
+	return nil
 }
 
 // listedCalls reads a manifest: one callsign per line (CQ), or callsign<TAB>query (ARRL).
@@ -133,29 +201,31 @@ func arrivedFiles(path string) (map[string]bool, error) {
 
 // printReconcile writes the table, the totals, and up to `names` names of each gap per folder.
 func printReconcile(w io.Writer, rows []reconRow, names int) {
-	fmt.Fprintf(w, "%-12s %-8s %8s %8s %8s %8s %8s %8s %8s\n", "contest", "folder", "listed", "on_disk", "loaded", "not_dl", "not_ld", "unlisted", "no_rec")
+	names = max(names, 0)
+	fmt.Fprintf(w, "%-12s %-8s %8s %8s %8s %8s %8s %8s %8s %8s\n", "contest", "folder", "listed", "on_disk", "loaded", "not_dl", "not_ld", "unlisted", "ld_gone", "no_rec")
 	var t reconRow
 	for _, r := range rows {
 		mark := ""
-		if r.NotDownloaded+r.NotLoaded+r.NotListed > 0 {
+		if r.NotDownloaded+r.NotLoaded+r.NotListed+r.LoadedGone > 0 {
 			mark = "  <"
 		}
-		fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d%s\n", r.Contest, r.Folder, r.Listed, r.OnDisk, r.Loaded, r.NotDownloaded, r.NotLoaded, r.NotListed, r.NoArrival, mark)
+		fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d %8d%s\n", r.Contest, r.Folder, r.Listed, r.OnDisk, r.Loaded, r.NotDownloaded, r.NotLoaded, r.NotListed, r.LoadedGone, r.NoArrival, mark)
 		t.Listed += r.Listed
 		t.OnDisk += r.OnDisk
 		t.Loaded += r.Loaded
 		t.NotDownloaded += r.NotDownloaded
 		t.NotLoaded += r.NotLoaded
 		t.NotListed += r.NotListed
+		t.LoadedGone += r.LoadedGone
 		t.NoArrival += r.NoArrival
 	}
-	fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d\n", "total", "", t.Listed, t.OnDisk, t.Loaded, t.NotDownloaded, t.NotLoaded, t.NotListed, t.NoArrival)
-	fmt.Fprintln(w, "\nnot_dl: listed by the site, not on disk · not_ld: on disk, not in the load log · unlisted: on disk, not in the listing · no_rec: no fetched.tsv line")
+	fmt.Fprintf(w, "%-12s %-8s %8d %8d %8d %8d %8d %8d %8d %8d\n", "total", "", t.Listed, t.OnDisk, t.Loaded, t.NotDownloaded, t.NotLoaded, t.NotListed, t.LoadedGone, t.NoArrival)
+	fmt.Fprintln(w, "\nnot_dl: listed by the site, not on disk · not_ld: on disk, not in the load log · unlisted: on disk, not in the listing · ld_gone: in the load log, not on disk · no_rec: no fetched.tsv line")
 	for _, r := range rows {
 		for _, g := range []struct {
 			what  string
 			names []string
-		}{{"not downloaded", r.notDownloaded}, {"not loaded", r.notLoaded}, {"not listed", r.notListed}} {
+		}{{"not downloaded", r.notDownloaded}, {"not loaded", r.notLoaded}, {"not listed", r.notListed}, {"loaded, gone from disk", r.loadedGone}} {
 			if len(g.names) == 0 {
 				continue
 			}
