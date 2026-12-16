@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,9 +78,13 @@ func correct(r zeroRow, n nulled) zeroRow {
 	clear(&r.Temperature, "temperature")
 	if isZero(r.Bt) {
 		clear(&r.Bt, "bt")
-		clear(&r.BxGSM, "bx_gsm")
-		clear(&r.ByGSM, "by_gsm")
-		clear(&r.BzGSM, "bz_gsm")
+		// The components go only when all three are 0 as well: a vector with any component
+		// measured was measured, and a 0 beside it is a reading.
+		if isZero(r.BxGSM) && isZero(r.ByGSM) && isZero(r.BzGSM) {
+			clear(&r.BxGSM, "bx_gsm")
+			clear(&r.ByGSM, "by_gsm")
+			clear(&r.BzGSM, "bz_gsm")
+		}
 	}
 	return r
 }
@@ -211,7 +216,22 @@ func writeBackup(dir, name string, rows []zeroRow, meta backupMeta) (string, err
 	if werr == nil {
 		werr = os.Link(mt.Name(), path+".meta.json")
 	}
+	// The names, not only the bytes, must survive a crash before anything is re-inserted.
+	for _, d := range []string{hist, dir} {
+		if werr == nil {
+			werr = syncDir(d)
+		}
+	}
 	return path, werr
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // readBackup reads every row of a backup file, with the file's SHA-256 and size.
@@ -233,7 +253,10 @@ func readBackup(path string) ([]zeroRow, string, int64, error) {
 	return rows, hex.EncodeToString(h.Sum(nil)), size, nil
 }
 
-func eqf(a, b *float32) bool { return (a == nil) == (b == nil) && (a == nil || *a == *b) }
+// eqf compares two stored values bit for bit, so a NaN or a -0 read back equals itself.
+func eqf(a, b *float32) bool {
+	return (a == nil) == (b == nil) && (a == nil || math.Float32bits(*a) == math.Float32bits(*b))
+}
 
 // sameRows reports the first difference between two row lists, or nil.
 func sameRows(got, want []zeroRow) error {
@@ -256,22 +279,26 @@ func sameRows(got, want []zeroRow) error {
 type counts struct {
 	Rows, Matching                                       uint64
 	Speed, Density, Temperature, Bt, BxGSM, ByGSM, BzGSM uint64
+	Run                                                  uint64 // rows carrying this run's updated_at
 }
 
-func readCounts(ctx context.Context, conn *ch.Client, db string) (counts, error) {
+func readCounts(ctx context.Context, conn *ch.Client, db string, run time.Time) (counts, error) {
 	var c counts
-	cols := []*uint64{&c.Rows, &c.Matching, &c.Speed, &c.Density, &c.Temperature, &c.Bt, &c.BxGSM, &c.ByGSM, &c.BzGSM}
+	cols := []*uint64{&c.Rows, &c.Matching, &c.Speed, &c.Density, &c.Temperature, &c.Bt, &c.BxGSM, &c.ByGSM, &c.BzGSM, &c.Run}
 	data := make([]proto.ColUInt64, len(cols))
 	res := make(proto.Results, len(cols))
 	for i := range cols {
 		res[i] = proto.ResultColumn{Name: fmt.Sprintf("c%d", i), Data: &data[i]}
 	}
-	// Bounded by time, not updated_at: the corrected rows carry a later updated_at, and the live
-	// feed's ~24-hour window never reaches minutes before the fix.
-	q := fmt.Sprintf("SELECT count() AS c0, countIf(updated_at < toDateTime('%[2]s', 'UTC') AND %[3]s) AS c1, "+
+	// The totals are bounded by time, not updated_at: the corrected rows carry a later updated_at,
+	// and the live feed's ~24-hour window never reaches minutes before the fix. Every candidate is
+	// inside that bound (a minute is written after it is measured; nullFalseZeros checks it). The
+	// candidates themselves are counted by the selection's own predicate.
+	q := fmt.Sprintf("SELECT count() AS c0, assumeNotNull((SELECT count() FROM %[1]s.dscovr FINAL WHERE updated_at < toDateTime('%[2]s', 'UTC') AND %[3]s)) AS c1, "+
 		"countIf(speed IS NULL) AS c2, countIf(density IS NULL) AS c3, countIf(temperature IS NULL) AS c4, "+
-		"countIf(bt IS NULL) AS c5, countIf(bx_gsm IS NULL) AS c6, countIf(by_gsm IS NULL) AS c7, countIf(bz_gsm IS NULL) AS c8 "+
-		"FROM %[1]s.dscovr FINAL WHERE time < toDateTime('%[2]s', 'UTC')", db, fixedAt.Format(time.DateTime), ruleSQL)
+		"countIf(bt IS NULL) AS c5, countIf(bx_gsm IS NULL) AS c6, countIf(by_gsm IS NULL) AS c7, countIf(bz_gsm IS NULL) AS c8, "+
+		"countIf(updated_at = toDateTime('%[4]s', 'UTC')) AS c9 "+
+		"FROM %[1]s.dscovr FINAL WHERE time < toDateTime('%[2]s', 'UTC')", db, fixedAt.Format(time.DateTime), ruleSQL, run.Format(time.DateTime))
 	err := conn.Do(ctx, ch.Query{Body: q, Result: res})
 	if err == nil {
 		for i, p := range cols {
@@ -285,9 +312,10 @@ func readCounts(ctx context.Context, conn *ch.Client, db string) (counts, error)
 }
 
 // expectAfter is what the counts must be once the corrected rows are in.
-func expectAfter(before counts, n nulled) counts {
+func expectAfter(before counts, n nulled, rows int) counts {
 	a := before
 	a.Matching = 0
+	a.Run += uint64(rows)
 	a.Speed += uint64(n["speed"])
 	a.Density += uint64(n["density"])
 	a.Temperature += uint64(n["temperature"])
@@ -302,7 +330,8 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 	if !identifier.MatchString(db) {
 		return fmt.Errorf("-db %q is not a database name", db)
 	}
-	before, err := readCounts(ctx, conn, db)
+	run := now.UTC().Truncate(time.Second)
+	before, err := readCounts(ctx, conn, db, run)
 	if err != nil {
 		return err
 	}
@@ -320,7 +349,10 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 			return fmt.Errorf("row %s does not match the rule", r.Time.Format(time.DateTime))
 		}
 		fixed[i] = correct(r, n)
-		if !r.UpdatedAt.Before(now) {
+		if !r.Time.Before(fixedAt) {
+			return fmt.Errorf("row %s was measured after the fix it predates", r.Time.Format(time.DateTime))
+		}
+		if !r.UpdatedAt.Before(run) {
 			return fmt.Errorf("row %s was written at %s, not before this run", r.Time.Format(time.DateTime), r.UpdatedAt)
 		}
 	}
@@ -342,14 +374,14 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 	}
 	log.Printf("Backup: %s (%d rows, read back and equal)", path, len(rows))
 
-	if err := insertRows(ctx, conn, db, fixed, now); err != nil {
+	if err := insertRows(ctx, conn, db, fixed, run); err != nil {
 		return fmt.Errorf("insert: %w (the backup %s is kept)", err, path)
 	}
-	after, err := readCounts(ctx, conn, db)
+	after, err := readCounts(ctx, conn, db, run)
 	if err != nil {
 		return err
 	}
-	if want := expectAfter(before, n); after != want {
+	if want := expectAfter(before, n, len(fixed)); after != want {
 		return fmt.Errorf("after the insert: %+v, want %+v", after, want)
 	}
 	log.Printf("Done: %d rows re-inserted; rows before the fix %d (unchanged), matching the rule 0, NULLs %+v",
@@ -359,7 +391,7 @@ func nullFalseZeros(ctx context.Context, conn *ch.Client, db, rawDir string, app
 
 // insertRows writes rows as they are, key (date, time) and source_file unchanged, with updated_at
 // set to now, so each replaces the row it corrects.
-func insertRows(ctx context.Context, conn *ch.Client, db string, rows []zeroRow, now time.Time) error {
+func insertRows(ctx context.Context, conn *ch.Client, db string, rows []zeroRow, run time.Time) error {
 	b := NewDscovrBatch()
 	upd := new(proto.ColDateTime)
 	for _, r := range rows {
@@ -373,7 +405,7 @@ func insertRows(ctx context.Context, conn *ch.Client, db string, rows []zeroRow,
 		b.Density.Append(nullable(r.Density))
 		b.Temperature.Append(nullable(r.Temperature))
 		b.SourceFile.Append(r.SourceFile)
-		upd.Append(now.UTC().Truncate(time.Second))
+		upd.Append(run)
 	}
 	return conn.Do(ctx, ch.Query{
 		Body:  fmt.Sprintf("INSERT INTO %s.dscovr (date, time, bz_gsm, bt, bx_gsm, by_gsm, speed, density, temperature, source_file, updated_at) VALUES", db),
