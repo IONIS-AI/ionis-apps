@@ -591,16 +591,11 @@ func main() {
 		keep, rejects := r.rows, map[string]uint64{} // one row per line, nothing rejected: read = loaded
 		if *standby != "" {
 			span := spanOf(r.rows)
-			if span.messages > 0 && span.lastRx.IsZero() {
-				// No message with a readable rx: the window comes from the file's name, an hour's
-				// file given two hours. A name that doesn't say leaves no window to check in.
-				start := captureStart(r.rel)
-				if start.IsZero() {
-					fmt.Fprintf(os.Stderr, "  NOT LOADED %s: no rx in it and no time in its name -- no window to check for duplicates\n", r.rel)
-					unchecked++
-					continue
-				}
-				span.firstRx, span.lastRx = start, start.Add(2*time.Hour)
+			span, ok := widenForNoRx(span, r.rel)
+			if !ok {
+				fmt.Fprintf(os.Stderr, "  NOT LOADED %s: a message has no rx and the file's name has no time -- no window to check for duplicates\n", r.rel)
+				unchecked++
+				continue
 			}
 			if span.messages > 0 {
 				reached, err := mainCaptureReaches(ctx, conn, *table, span.lastRx.Add(skew))
@@ -614,7 +609,7 @@ func main() {
 					deferred++
 					continue
 				}
-				if u, ok := unloadedBefore(mainUnloaded, span.lastRx.Add(skew)); ok {
+				if u, ok := unloadedOverlapping(mainUnloaded, span.firstRx.Add(-skew), span.lastRx.Add(skew)); ok {
 					fmt.Printf("  %s: waits for the main capture's %s, not yet loaded\n", r.rel, u)
 					deferred++
 					continue

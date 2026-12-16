@@ -95,6 +95,7 @@ type standbySpan struct {
 	minSq, maxSq    uint64
 	firstRx, lastRx time.Time
 	messages        int
+	noRx            int // messages with no readable rx: their time is known only from the file
 }
 
 func spanOf(rows []row) standbySpan {
@@ -110,7 +111,9 @@ func spanOf(rows []row) standbySpan {
 		if q > s.maxSq {
 			s.maxSq = q
 		}
-		if r.rx != nil {
+		if r.rx == nil {
+			s.noRx++
+		} else {
 			if s.firstRx.IsZero() || r.rx.Before(s.firstRx) {
 				s.firstRx = *r.rx
 			}
@@ -139,14 +142,41 @@ func captureStart(path string) time.Time {
 	return t
 }
 
-// unloadedBefore returns the first unloaded main capture file (by start) that starts at or before t.
-func unloadedBefore(unloaded []string, t time.Time) (string, bool) {
+// fileSpan is how long a capture file can cover from its start: it rotates hourly, so two hours
+// is a safe bound.
+const fileSpan = 2 * time.Hour
+
+// unloadedOverlapping returns an unloaded main capture file that could hold messages from
+// [from, to]: one starting at or before to, and not ending (start + fileSpan) before from. A name
+// that doesn't say when it started could hold anything.
+func unloadedOverlapping(unloaded []string, from, to time.Time) (string, bool) {
 	for _, u := range unloaded {
-		if !captureStart(u).After(t) {
+		start := captureStart(u)
+		if start.IsZero() || (!start.After(to) && !start.Add(fileSpan).Before(from)) {
 			return u, true
 		}
 	}
 	return "", false
+}
+
+// widenForNoRx extends a span to the whole of its file when any message has no readable rx (it
+// could have been received any time the file was open). ok is false when the file's name doesn't
+// say when that was.
+func widenForNoRx(s standbySpan, rel string) (standbySpan, bool) {
+	if s.noRx == 0 {
+		return s, true
+	}
+	start := captureStart(rel)
+	if start.IsZero() {
+		return s, false
+	}
+	if s.firstRx.IsZero() || start.Before(s.firstRx) {
+		s.firstRx = start
+	}
+	if end := start.Add(fileSpan); end.After(s.lastRx) {
+		s.lastRx = end
+	}
+	return s, true
 }
 
 // selectStandby returns the rows to load from a standby file, and the rest counted by reason.
