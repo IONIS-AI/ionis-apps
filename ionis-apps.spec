@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.25.0
+Version:        4.26.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,14 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 18 2026 KI7MT <ki7mt@yahoo.com> - 4.26.0-1
+- wspr-live-download: a day file that cannot be read to its end (rows that are not spots, as
+  when a server exception was written into it, or gzip data cut short) is damaged, not a
+  reason to keep it (#78:C3). Every readable spot is still compared with the new answer;
+  when it holds them all the day is replaced and the damaged copy kept in history/, its
+  .meta.json naming the damage. The nightly count queues a damaged file for a re-fetch
+  instead of skipping it. Heals 2026-12-10, cut at row 4,316,995
+
 * Wed Dec 16 2026 KI7MT <ki7mt@yahoo.com> - 4.25.0-1
 - pskr-capture writes a "silent" event after -silent (default 5 min) with no message and
   "resumed", naming the first message back, when they return (#78:A4). Covers a running
