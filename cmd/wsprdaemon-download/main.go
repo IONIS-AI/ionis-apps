@@ -117,6 +117,17 @@ type FetchRecord struct {
 	ServerRows *int64 `json:"server_rows,omitempty"`
 	CountedAt  string `json:"counted_at,omitempty"`
 	Downloader string `json:"downloader"`
+	// Replaces is the copy this one replaced (-refetch), kept in history/: wsprdaemon-ingest loads
+	// this file in place of that copy's rows only when the load log holds that copy.
+	Replaces *Replaced `json:"replaces,omitempty"`
+}
+
+// Replaced names the copy a re-fetch replaced, as kept in history/.
+type Replaced struct {
+	File   string `json:"file"` // the kept copy, relative to the data folder
+	Bytes  int64  `json:"bytes"`
+	Rows   int64  `json:"rows"`
+	SHA256 string `json:"sha256"`
 }
 
 // queries are the fixed request texts, one per table, with the day's UTC bounds as %s.
@@ -566,9 +577,13 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 			return FetchRecord{}, 0, localError{fmt.Errorf("%s changed while this run was fetching it: another writer?", final)}
 		}
 		reason := fmt.Sprintf("-refetch: fetched again; replaced by a copy of %d rows holding every row of this copy's %d (all columns but ingested_at)", meta.Rows, old.Rows)
-		if err := keepEarlier(filepath.Dir(filepath.Dir(final)), table, day, old, reason, f.now()); err != nil {
+		dest := filepath.Dir(filepath.Dir(final))
+		kept, err := keepEarlier(dest, table, day, old, reason, f.now())
+		if err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
+		keptRel, _ := filepath.Rel(dest, kept)
+		rec.Replaces = &Replaced{File: filepath.ToSlash(keptRel), Bytes: old.Bytes, Rows: old.Rows, SHA256: old.SHA256}
 		if err := writeRecord(final+".fetch.json", rec); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}

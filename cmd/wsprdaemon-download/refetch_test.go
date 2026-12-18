@@ -77,6 +77,11 @@ func TestRefetchReplacesAndKeepsTheEarlierCopy(t *testing.T) {
 	if json.Unmarshal(b, &side) != nil || side.SHA256 != got.SHA256 || side.Rows != 25 {
 		t.Fatalf("new record %s", b)
 	}
+	// It names the copy it replaced, which is what wsprdaemon-ingest goes by.
+	if r := side.Replaces; r == nil || r.SHA256 != oldSum || r.Rows != 20 || r.Bytes != rec.Bytes ||
+		sha(t, filepath.Join(dest, r.File)) != oldSum {
+		t.Fatalf("replaces %+v", side.Replaces)
+	}
 	hist := filepath.Join(dest, "history", "spots")
 	for was, sum := range map[string]string{"spots/2024-01-01.parquet": oldSum, "spots/2024-01-01.parquet.fetch.json": oldRecSum} {
 		var found bool
