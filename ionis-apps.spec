@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.26.0
+Version:        4.27.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,16 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Fri Dec 18 2026 KI7MT <ki7mt@yahoo.com> - 4.27.0-1
+- wsprdaemon-download -refetch DAY,... (with -tables; -dry-run lists them) fetches named days
+  again (#78:C3): for days -verify finds the server holding more rows of. A new copy replaces
+  the day only holding every row of the old (whole rows, all columns but ingested_at, by
+  value); the old file and fetch record are kept in history/<table>/ with a .meta.json, and
+  the new record names the copy it replaced
+- wsprdaemon-ingest loads a day -refetch replaced in place of the old copy's rows, only when
+  the file's own fetch record names the copy the load log holds and that copy is kept; any
+  other change at a loaded path is refused, now including one of the same size
+
 * Fri Dec 18 2026 KI7MT <ki7mt@yahoo.com> - 4.26.0-1
 - wspr-live-download: a day file that cannot be read to its end (rows that are not spots, as
   when a server exception was written into it, or gzip data cut short) is damaged, not a
