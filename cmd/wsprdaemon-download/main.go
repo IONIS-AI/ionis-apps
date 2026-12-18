@@ -117,6 +117,17 @@ type FetchRecord struct {
 	ServerRows *int64 `json:"server_rows,omitempty"`
 	CountedAt  string `json:"counted_at,omitempty"`
 	Downloader string `json:"downloader"`
+	// Replaces is the copy this one replaced (-refetch), kept in history/: wsprdaemon-ingest loads
+	// this file in place of that copy's rows only when the load log holds that copy.
+	Replaces *Replaced `json:"replaces,omitempty"`
+}
+
+// Replaced names the copy a re-fetch replaced, as kept in history/.
+type Replaced struct {
+	File   string `json:"file"` // the kept copy, relative to the data folder
+	Bytes  int64  `json:"bytes"`
+	Rows   int64  `json:"rows"`
+	SHA256 string `json:"sha256"`
 }
 
 // queries are the fixed request texts, one per table, with the day's UTC bounds as %s.
@@ -152,6 +163,9 @@ type fetcher struct {
 	now       func() time.Time
 	sleep     func(context.Context, time.Duration) error
 	statePath string // "" in tests that don't keep state
+	// replacing holds, by "table day", the record of each day -refetch fetches again: once
+	// replaces that day's file instead of refusing an existing one.
+	replacing map[string]FetchRecord
 }
 
 func (f *fetcher) persist() error {
@@ -183,6 +197,13 @@ type layoutError struct{ err error }
 
 func (e layoutError) Error() string { return e.err.Error() }
 func (e layoutError) Unwrap() error { return e.err }
+
+// keptError is a re-fetched day whose answer would lose rows the file on disk holds: the file is
+// kept, and no other server is asked (they serve the same database).
+type keptError struct{ err error }
+
+func (e keptError) Error() string { return e.err.Error() }
+func (e keptError) Unwrap() error { return e.err }
 
 var layouts = map[string][]wdlayout.Col{"spots": wdlayout.Spots, "noise": wdlayout.Noise}
 
@@ -308,7 +329,8 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 		}
 		var le localError
 		var lay layoutError
-		if errors.As(err, &le) || errors.As(err, &lay) {
+		var ke keptError
+		if errors.As(err, &le) || errors.As(err, &lay) || errors.As(err, &ke) {
 			return FetchRecord{}, err
 		}
 		if !s.restUntil.After(f.now()) { // a rest set from the answer's headers already stands
@@ -524,6 +546,20 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if meta.Rows < atLeast {
 		return FetchRecord{}, failRest, fmt.Errorf("it holds %d rows; the server counted %d for the day just before: not the whole day", meta.Rows, atLeast)
 	}
+	old, replacing := f.replacing[table+" "+day]
+	if replacing {
+		// The new copy must hold every row of the one it replaces (refetch.go).
+		if meta.Rows < old.Rows {
+			return FetchRecord{}, 0, keptError{fmt.Errorf("it holds %d rows, fewer than the %d of the file on disk: the file is kept", meta.Rows, old.Rows)}
+		}
+		missing, err := wdlayout.MissingRows(final, part, "ingested_at")
+		if err != nil {
+			return FetchRecord{}, 0, localError{fmt.Errorf("comparing with the file on disk: %w", err)}
+		}
+		if missing > 0 {
+			return FetchRecord{}, 0, keptError{fmt.Errorf("it lacks %d rows the file on disk holds: the file is kept", missing)}
+		}
+	}
 	rec := FetchRecord{
 		File: filepath.Base(final), Table: table, Day: day, Server: host(s.base),
 		Query:     q.Get("query"),
@@ -533,6 +569,28 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	}
 	if meta.Rows > atLeast {
 		fmt.Printf("  %s %s: %d rows, %d more than the server counted just before (arrived in between): kept\n", table, day, meta.Rows, meta.Rows-atLeast)
+	}
+	if replacing {
+		// The file must still be the one planned on; then it and its record are kept, and the new
+		// record and file replace them, in that order (refetch.go).
+		if fi, err := os.Stat(final); err != nil || fi.Size() != old.Bytes {
+			return FetchRecord{}, 0, localError{fmt.Errorf("%s changed while this run was fetching it: another writer?", final)}
+		}
+		reason := fmt.Sprintf("-refetch: fetched again; replaced by a copy of %d rows holding every row of this copy's %d (all columns but ingested_at)", meta.Rows, old.Rows)
+		dest := filepath.Dir(filepath.Dir(final))
+		kept, err := keepEarlier(dest, table, day, old, reason, f.now())
+		if err != nil {
+			return FetchRecord{}, 0, localError{err}
+		}
+		keptRel, _ := filepath.Rel(dest, kept)
+		rec.Replaces = &Replaced{File: filepath.ToSlash(keptRel), Bytes: old.Bytes, Rows: old.Rows, SHA256: old.SHA256}
+		if err := writeRecord(final+".fetch.json", rec); err != nil {
+			return FetchRecord{}, 0, localError{err}
+		}
+		if err := os.Rename(part, final); err != nil {
+			return FetchRecord{}, 0, localError{err}
+		}
+		return rec, 0, nil
 	}
 	// The record first, then the file: the file's appearing is what makes the day done, and a
 	// record left alone by a crash between the two is replaced by the next run's. A file that
@@ -821,6 +879,7 @@ func main() {
 		pace     = flag.Duration("pace", minPace, "Least time between two requests, across all servers (at least 15s)")
 		maxDays  = flag.Int("max-days", 0, "Fetch at most this many days in this run (0: no limit)")
 		dryRun   = flag.Bool("dry-run", false, "List what would be fetched; send nothing")
+		refetch  = flag.String("refetch", "", "Fetch these days again, YYYY-MM-DD,... (with -tables): each replaces its file only holding every row of it; the old file and record are kept in history/")
 		verifyF  = flag.Bool("verify", false, "Compare the fetched days with the servers' day counts, one request per table per month; report only, fetch nothing")
 		version  = flag.Bool("version", false, "Print the version")
 	)
@@ -943,8 +1002,8 @@ func main() {
 	}
 
 	if *verifyF {
-		if *dryRun || *fromFlag != "" || *toFlag != "" || *maxDays != 0 {
-			usage("-verify compares every fetched day; it takes no -dry-run, -from, -to or -max-days")
+		if *dryRun || *fromFlag != "" || *toFlag != "" || *maxDays != 0 || *refetch != "" {
+			usage("-verify compares every fetched day; it takes no -dry-run, -from, -to, -max-days or -refetch")
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 		defer stop()
@@ -960,22 +1019,45 @@ func main() {
 		return
 	}
 
-	todo, have, err := plan(dest, want, from, last)
-	if err != nil {
-		fail("%v", err)
-	}
-	if *maxDays > 0 && len(todo) > *maxDays {
-		todo = todo[:*maxDays]
-	}
-	fmt.Printf("wsprdaemon-download %s: %d days to fetch, %d already on disk, through %s\n",
-		Version, len(todo), have, last.Format("2006-01-02"))
-	if *dryRun {
-		if len(todo) > 0 {
-			fmt.Printf("  first %s %s, last %s %s; at least %s at one request every %s\n",
-				todo[0].table, todo[0].date, todo[len(todo)-1].table, todo[len(todo)-1].date,
-				(time.Duration(len(todo)) * *pace).Round(time.Minute), *pace)
+	var todo []day
+	var olds map[string]FetchRecord
+	if *refetch != "" {
+		if *fromFlag != "" || *toFlag != "" || *maxDays != 0 {
+			usage("-refetch fetches exactly the days it names; it takes no -from, -to or -max-days")
 		}
-		return
+		var err error
+		if todo, olds, err = refetchPlan(dest, want, *refetch, last); err != nil {
+			fail("%v", err)
+		}
+		fmt.Printf("wsprdaemon-download %s: -refetch, %d days to fetch again\n", Version, len(todo))
+		for _, d := range todo {
+			o := olds[d.table+" "+d.date]
+			fmt.Printf("  %s %s: %d rows on disk, fetched %s from %s\n", d.table, d.date, o.Rows, o.FetchedAt, o.Server)
+		}
+		if *dryRun {
+			fmt.Printf("  at least %s at one request every %s (a count and a download a day); nothing sent\n",
+				(time.Duration(2*len(todo)) * *pace).Round(time.Minute), *pace)
+			return
+		}
+	} else {
+		var have int
+		var err error
+		if todo, have, err = plan(dest, want, from, last); err != nil {
+			fail("%v", err)
+		}
+		if *maxDays > 0 && len(todo) > *maxDays {
+			todo = todo[:*maxDays]
+		}
+		fmt.Printf("wsprdaemon-download %s: %d days to fetch, %d already on disk, through %s\n",
+			Version, len(todo), have, last.Format("2006-01-02"))
+		if *dryRun {
+			if len(todo) > 0 {
+				fmt.Printf("  first %s %s, last %s %s; at least %s at one request every %s\n",
+					todo[0].table, todo[0].date, todo[len(todo)-1].table, todo[len(todo)-1].date,
+					(time.Duration(len(todo)) * *pace).Round(time.Minute), *pace)
+			}
+			return
+		}
 	}
 	if len(todo) == 0 {
 		return
@@ -989,6 +1071,7 @@ func main() {
 	if err != nil {
 		fail("%v", err)
 	}
+	f.replacing = olds
 
 	fetched, rows, bytes := 0, int64(0), int64(0)
 	code := 0
