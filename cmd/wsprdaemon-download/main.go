@@ -575,11 +575,22 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		if meta.Rows != agreed.Agreed {
 			return FetchRecord{}, failRest, fmt.Errorf("it holds %d rows, not the %d the agreeing servers count: not the agreed copy", meta.Rows, agreed.Agreed)
 		}
-		// wsprdaemon-ingest knows a replaced day by its size or its rows changing. The agreed copy
-		// can have our rows' count (ours from an outvoted server of the same count); with our size
-		// too, the loader could not tell the two apart, so such a copy is not put in place.
-		if fi, err := os.Stat(final); err == nil && meta.Rows == old.Rows && fi.Size() == n {
-			return FetchRecord{}, 0, keptError{fmt.Errorf("it has the same size and rows as the file on disk but is not that file: wsprdaemon-ingest could not tell them apart; the file is kept")}
+		// Byte for byte the file on disk: nothing to replace.
+		sum := hex.EncodeToString(h.Sum(nil))
+		if n == old.Bytes && sum == old.SHA256 {
+			fmt.Printf("  %s %s: the agreed copy is the file on disk, byte for byte: kept as it is\n", table, day)
+			return old, 0, nil
+		}
+		// wsprdaemon-ingest knows a replaced day by its size or its rows changing against the copy
+		// it loaded: the file on disk, or the one that file replaced if it is not loaded yet. The
+		// agreed copy can have either's rows (ours from an outvoted server of the same count); with
+		// its size too, the loader could not tell the two apart, so such a copy is not put in place.
+		alike := meta.Rows == old.Rows && n == old.Bytes
+		if r := old.Replaces; r != nil && meta.Rows == r.Rows && n == r.Bytes && sum != r.SHA256 {
+			alike = true
+		}
+		if alike {
+			return FetchRecord{}, 0, keptError{fmt.Errorf("it has the size and rows of the file on disk, or of the copy that file replaced, but other bytes: wsprdaemon-ingest could not tell them apart; the file is kept")}
 		}
 		// Not a refusal: how many of our rows the agreed copy lacks is recorded with it.
 		if lacks, err = wdlayout.MissingRows(final, part, "ingested_at"); err != nil {
