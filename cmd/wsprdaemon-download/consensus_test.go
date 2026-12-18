@@ -227,3 +227,38 @@ func TestConsensusRefusesACopyTheLoaderCouldNotTellApart(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// The same, against the copy the file on disk replaced (not loaded yet): ours is first20 now, but the
+// load log may still hold a copy of the agreed copy's size and rows.
+func TestConsensusRefusesACopyLikeTheOneOursReplaced(t *testing.T) {
+	dest := t.TempDir()
+	p, rec := archived(t, dest, "spots-first20.parquet")
+	re, _ := os.ReadFile("testdata/spots-reingested.parquet") // 25 rows, the size of spots.parquet
+	rec.Replaces = &Replaced{File: "history/spots/x.parquet.kept", Bytes: int64(len(re)), Rows: 25, SHA256: "other"}
+	a := newVoter(t, "25", "spots.parquet")
+	f, _ := newFetcher(t, a.srv.URL)
+	f.replacing = map[string]FetchRecord{"spots 2024-01-01": rec}
+	f.consensus = map[string]agreement{"spots 2024-01-01": {Agreed: 25, Servers: []string{serverName(a.srv.URL)}, Found: true, CountedAt: time.Now()}}
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p)
+	var ke keptError
+	if !errors.As(err, &ke) || !strings.Contains(err.Error(), "could not tell them apart") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+// The agreed copy is our file byte for byte: the day is done, nothing replaced, nothing kept.
+func TestConsensusTakesAnIdenticalCopyAsDone(t *testing.T) {
+	dest := t.TempDir()
+	p, rec := archived(t, dest, "spots.parquet")
+	a := newVoter(t, "25", "spots.parquet")
+	f, _ := newFetcher(t, a.srv.URL)
+	f.replacing = map[string]FetchRecord{"spots 2024-01-01": rec}
+	f.consensus = map[string]agreement{"spots 2024-01-01": {Agreed: 25, Servers: []string{serverName(a.srv.URL)}, Found: true, CountedAt: time.Now()}}
+	got, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p)
+	if err != nil || got.SHA256 != rec.SHA256 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if _, err := os.Stat(filepath.Join(dest, "history")); err == nil {
+		t.Error("something was kept for a day not replaced")
+	}
+}
