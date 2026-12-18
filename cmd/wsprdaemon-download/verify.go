@@ -129,7 +129,11 @@ func parseMonthCounts(b []byte, from, to time.Time) (map[string]int64, error) {
 // check judges the whole answer; one it refuses rests that server like a failed read, and the next
 // server is asked.
 func (f *fetcher) ask(ctx context.Context, q url.Values, limit int64, check func([]byte) error) ([]byte, string, error) {
-	tried := map[*server]bool{}
+	return f.askTried(ctx, q, limit, check, map[*server]bool{})
+}
+
+// askTried is ask, leaving out the servers already in tried.
+func (f *fetcher) askTried(ctx context.Context, q url.Values, limit int64, check func([]byte) error, tried map[*server]bool) ([]byte, string, error) {
 	var lastErr error
 	for {
 		s, err := f.pick(ctx, tried)

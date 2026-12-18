@@ -120,6 +120,8 @@ type FetchRecord struct {
 	// Replaces is the copy this one replaced (-refetch), kept in history/: wsprdaemon-ingest loads
 	// this file in place of that copy's rows only when the load log holds that copy.
 	Replaces *Replaced `json:"replaces,omitempty"`
+	// Consensus is how the servers' counts chose this copy (-refetch -consensus).
+	Consensus *Consensus `json:"consensus,omitempty"`
 }
 
 // Replaced names the copy a re-fetch replaced, as kept in history/.
@@ -166,6 +168,9 @@ type fetcher struct {
 	// replacing holds, by "table day", the record of each day -refetch fetches again: once
 	// replaces that day's file instead of refusing an existing one.
 	replacing map[string]FetchRecord
+	// consensus holds, by "table day", the agreement a -refetch -consensus day is fetched by: only
+	// a server that agrees is asked, and the answer must hold the agreed count (consensus.go).
+	consensus map[string]agreement
 }
 
 func (f *fetcher) persist() error {
@@ -282,6 +287,14 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 	}
 	q := request(table, d)
 	tried := map[*server]bool{}
+	agreed, voting := f.consensus[table+" "+day]
+	if voting {
+		for _, s := range f.servers {
+			if !agreed.agrees(serverName(s.base)) {
+				tried[s] = true // only a server holding the agreed copy is asked for it
+			}
+		}
+	}
 	var lastErr error
 	for {
 		s, err := f.pick(ctx, tried)
@@ -301,9 +314,15 @@ func (f *fetcher) fetchDay(ctx context.Context, table, day, final string) (Fetch
 		var counted int64
 		var countedAt time.Time
 		var rest time.Duration
-		counted, countedAt, rest, err = f.countDay(ctx, s, table, d)
+		if voting {
+			counted, countedAt = agreed.Agreed, agreed.CountedAt // counted on every server already
+		} else {
+			counted, countedAt, rest, err = f.countDay(ctx, s, table, d)
+		}
 		var rec FetchRecord
-		if err == nil {
+		if err == nil && voting {
+			rec, rest, err = f.once(ctx, s, table, day, q, final, counted, countedAt)
+		} else if err == nil {
 			f.lastStart = f.now()
 			if perr := f.persist(); perr != nil {
 				return FetchRecord{}, perr
@@ -547,7 +566,18 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		return FetchRecord{}, failRest, fmt.Errorf("it holds %d rows; the server counted %d for the day just before: not the whole day", meta.Rows, atLeast)
 	}
 	old, replacing := f.replacing[table+" "+day]
-	if replacing {
+	agreed, voting := f.consensus[table+" "+day]
+	var lacks int64
+	if replacing && voting {
+		// The agreed copy, exactly: no more rows than the servers agree on, as no fewer (above).
+		if meta.Rows != agreed.Agreed {
+			return FetchRecord{}, 0, keptError{fmt.Errorf("it holds %d rows, not the %d the agreeing servers count: the file is kept", meta.Rows, agreed.Agreed)}
+		}
+		// Not a refusal: how many of our rows the agreed copy lacks is recorded with it.
+		if lacks, err = wdlayout.MissingRows(final, part, "ingested_at"); err != nil {
+			return FetchRecord{}, 0, localError{fmt.Errorf("comparing with the file on disk: %w", err)}
+		}
+	} else if replacing {
 		// The new copy must hold every row of the one it replaces (refetch.go).
 		if meta.Rows < old.Rows {
 			return FetchRecord{}, 0, keptError{fmt.Errorf("it holds %d rows, fewer than the %d of the file on disk: the file is kept", meta.Rows, old.Rows)}
@@ -577,6 +607,13 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 			return FetchRecord{}, 0, localError{fmt.Errorf("%s changed while this run was fetching it: another writer?", final)}
 		}
 		reason := fmt.Sprintf("-refetch: fetched again; replaced by a copy of %d rows holding every row of this copy's %d (all columns but ingested_at)", meta.Rows, old.Rows)
+		if voting {
+			reason = fmt.Sprintf("-refetch -consensus: %s agree on %d rows (%s); this copy, from %s, holds %d; "+
+				"replaced by the agreed copy, from %s, which lacks %d of its rows (all columns but ingested_at)",
+				strings.Join(agreed.Servers, " and "), agreed.Agreed, agreed.countsText(), old.Server, old.Rows, host(s.base), lacks)
+			rec.Consensus = &Consensus{Counts: agreed.Counts, Agreed: agreed.Agreed, Agreeing: agreed.Servers,
+				CountedAt: agreed.CountedAt.UTC().Format(time.RFC3339), Lacks: lacks}
+		}
 		dest := filepath.Dir(filepath.Dir(final))
 		kept, err := keepEarlier(dest, table, day, old, reason, f.now())
 		if err != nil {
@@ -880,6 +917,7 @@ func main() {
 		maxDays  = flag.Int("max-days", 0, "Fetch at most this many days in this run (0: no limit)")
 		dryRun   = flag.Bool("dry-run", false, "List what would be fetched; send nothing")
 		refetch  = flag.String("refetch", "", "Fetch these days again, YYYY-MM-DD,... (with -tables): each replaces its file only holding every row of it; the old file and record are kept in history/")
+		consens  = flag.Bool("consensus", false, "With -refetch: count each day on every server and fetch the copy two of the three agree on, in place of the every-row check; with -dry-run, sends only the counts")
 		verifyF  = flag.Bool("verify", false, "Compare the fetched days with the servers' day counts, one request per table per month; report only, fetch nothing")
 		version  = flag.Bool("version", false, "Print the version")
 	)
@@ -974,9 +1012,13 @@ func main() {
 
 	// A real run plans under the lock, so two runs cannot both decide to fetch the same day.
 	var lk *os.File
-	if !*dryRun {
+	if *consens && *refetch == "" {
+		usage("-consensus is for -refetch")
+	}
+	if !*dryRun || *consens { // a -consensus dry run sends the counts: paced like any run
+
 		for _, t := range want {
-			if *verifyF {
+			if *verifyF || *dryRun {
 				break // report only: nothing is made
 			}
 			if err := os.MkdirAll(filepath.Join(dest, t), 0o755); err != nil {
@@ -1021,6 +1063,7 @@ func main() {
 
 	var todo []day
 	var olds map[string]FetchRecord
+	var consensus map[string]agreement
 	if *refetch != "" {
 		if *fromFlag != "" || *toFlag != "" || *maxDays != 0 {
 			usage("-refetch fetches exactly the days it names; it takes no -from, -to or -max-days")
@@ -1029,10 +1072,35 @@ func main() {
 		if todo, olds, err = refetchPlan(dest, want, *refetch, last); err != nil {
 			fail("%v", err)
 		}
-		fmt.Printf("wsprdaemon-download %s: -refetch, %d days to fetch again\n", Version, len(todo))
-		for _, d := range todo {
-			o := olds[d.table+" "+d.date]
-			fmt.Printf("  %s %s: %d rows on disk, fetched %s from %s\n", d.table, d.date, o.Rows, o.FetchedAt, o.Server)
+		if *consens {
+			fmt.Printf("wsprdaemon-download %s: -refetch -consensus, %d days listed; counting them on every server\n", Version, len(todo))
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+			f, err := newLiveFetcher(*pace)
+			if err != nil {
+				stop()
+				fail("%v", err)
+			}
+			agr, err := f.agreements(ctx, os.Stdout, todo)
+			stop()
+			if err != nil {
+				lk.Close()
+				fail("%v", err)
+			}
+			var use map[string]agreement
+			todo, use = consensusPlan(os.Stdout, todo, olds, agr)
+			fmt.Printf("  %d days to fetch from a server that agrees\n", len(todo))
+			if *dryRun {
+				fmt.Printf("  a run counts again (as here) and then downloads %d days: at least %s more at one request every %s; nothing else sent\n",
+					len(todo), (time.Duration(len(todo)) * *pace).Round(time.Minute), *pace)
+				return
+			}
+			consensus = use
+		} else {
+			fmt.Printf("wsprdaemon-download %s: -refetch, %d days to fetch again\n", Version, len(todo))
+			for _, d := range todo {
+				o := olds[d.table+" "+d.date]
+				fmt.Printf("  %s %s: %d rows on disk, fetched %s from %s\n", d.table, d.date, o.Rows, o.FetchedAt, o.Server)
+			}
 		}
 		if *dryRun {
 			fmt.Printf("  at least %s at one request every %s (a count and a download a day); nothing sent\n",
@@ -1072,6 +1140,7 @@ func main() {
 		fail("%v", err)
 	}
 	f.replacing = olds
+	f.consensus = consensus
 
 	fetched, rows, bytes := 0, int64(0), int64(0)
 	code := 0
