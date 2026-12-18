@@ -20,9 +20,11 @@
 // Recorded per file in wspr.wsprdaemon_ingest_log, only after its rows are in and counted.
 //
 // A DAY FETCHED AGAIN (wsprdaemon-download -refetch, #78:C3). A loaded path whose file has changed
-// is refused, unless the downloader kept the copy it replaced in <src>/history/<table>/, at the size
-// the load log has (refetched.go). Then the earlier copy's rows are deleted from the table, checked
-// gone, and the new file is loaded and reconciled like any other.
+// (its size or its footer's rows against the load log's) is refused, unless the file's own fetch
+// record says it replaced the copy the log has, kept in <src>/history/ (refetched.go). Then the
+// earlier copy's rows are deleted from the table, checked gone, and the new file is loaded and
+// reconciled like any other. A run that fails after the delete leaves the day empty in the table
+// and says so; the next run finds the same state and loads it.
 package main
 
 import (
@@ -410,18 +412,25 @@ func main() {
 			if err != nil {
 				return err
 			}
-			if uint64(fi.Size()) != e.FileSize {
+			// The size and the footer's rows, against the log's: a day fetched again can keep its
+			// size, never its rows unless it is the same day (the downloader replaces only with at
+			// least every row, and the footer is a few bytes to read).
+			rows := int64(-1)
+			if m, err := parquetmeta.Read(path); err == nil {
+				rows = m.Rows
+			}
+			if uint64(fi.Size()) != e.FileSize || rows < 0 || uint64(rows) != e.RowCount {
 				// A day wsprdaemon-download -refetch replaced, its earlier copy kept: loaded in
 				// place of that copy's rows. Any other change is refused.
-				if kept, ok := refetched(root, rel, e.FileSize); ok {
-					fmt.Printf("  %s: fetched again (%d bytes, was %d, kept as %s): its rows replace the earlier copy's\n",
-						rel, fi.Size(), e.FileSize, kept)
+				if kept, ok := refetched(root, rel, fi.Size(), rows, e); ok {
+					fmt.Printf("  %s: fetched again (%d bytes, %d rows; was %d, %d; kept as %s): its rows replace the earlier copy's\n",
+						rel, fi.Size(), rows, e.FileSize, e.RowCount, kept)
 					replacing[rel] = true
 					todo = append(todo, path)
 					return nil
 				}
-				fmt.Fprintf(os.Stderr, "  REFUSED %s: %d bytes, but the load log has it loaded at %d: a different file at the same path (reload)\n",
-					rel, fi.Size(), e.FileSize)
+				fmt.Fprintf(os.Stderr, "  REFUSED %s: %d bytes, %d rows, but the load log has it loaded at %d bytes, %d rows: a different file at the same path (reload)\n",
+					rel, fi.Size(), rows, e.FileSize, e.RowCount)
 				changed++
 				return nil
 			}

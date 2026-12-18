@@ -29,9 +29,10 @@ import (
 // history/. ionis-raw-check accepts a settled file's change when the .meta.json beside its kept copy
 // names it ("was") and the copy holds the recorded bytes (fleet-ops #492).
 //
-// The new record is written before the new file is renamed into place, as for a first fetch: a run
-// stopped between the two leaves a record the file does not match, which the next run reports
-// rather than fetching over.
+// The new record names the copy it replaced ("replaces"), which is how wsprdaemon-ingest knows to
+// load the file in place of that copy's rows. It is written before the new file is renamed into
+// place, as for a first fetch: a run stopped between the two leaves a record the file does not
+// match, which the next run reports rather than fetching over (put the kept .fetch.json back).
 
 const historyDir = "history"
 
@@ -141,14 +142,18 @@ func copyExclusive(src, dst string) error {
 	return err
 }
 
-// keepEarlier keeps a day's file and its fetch record before a re-fetch replaces them.
-func keepEarlier(dest, table, day string, old FetchRecord, reason string, now time.Time) error {
+// keepEarlier keeps a day's file and its fetch record before a re-fetch replaces them, and returns
+// where the file is kept.
+func keepEarlier(dest, table, day string, old FetchRecord, reason string, now time.Time) (string, error) {
 	rel := filepath.Join(table, day+".parquet")
-	if _, err := keepOne(dest, table, day, rel, ".parquet", &old.Rows, reason, now); err != nil {
-		return err
+	kept, err := keepOne(dest, table, day, rel, ".parquet", &old.Rows, reason, now)
+	if err != nil {
+		return "", err
 	}
-	_, err := keepOne(dest, table, day, rel+".fetch.json", ".parquet.fetch.json", nil, reason, now)
-	return err
+	if _, err := keepOne(dest, table, day, rel+".fetch.json", ".parquet.fetch.json", nil, reason, now); err != nil {
+		return "", err
+	}
+	return kept, nil
 }
 
 // readRecord reads the fetch record beside a day's file and checks it is this program's, for the

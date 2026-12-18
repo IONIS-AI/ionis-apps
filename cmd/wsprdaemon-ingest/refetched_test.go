@@ -1,58 +1,66 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
+
+	"github.com/IONIS-AI/ionis-apps/internal/watermark"
 )
 
-// A changed file at a loaded path is loaded again only when the downloader's history/ holds its
-// earlier copy at the size the load log has: the record naming the path, beside its own .kept copy.
-func TestRefetchedNeedsTheKeptCopy(t *testing.T) {
+// A changed file at a loaded path is loaded again only when its own fetch record (for these exact
+// bytes) names, as the copy it replaced, the one the load log holds, and that copy is kept with its
+// bytes.
+func TestRefetchedNeedsTheRecordAndTheKeptCopy(t *testing.T) {
 	root := t.TempDir()
-	hist := filepath.Join(root, "history", "spots")
-	os.MkdirAll(hist, 0o755)
-	base := filepath.Join(hist, "2026-04-19.20260428T120000Z.abcdef012345.parquet")
-	meta := func(was, file string, bytes int) {
-		os.WriteFile(base+".meta.json", []byte(`{"file":"`+file+`","was":"`+was+`","bytes":`+strconv.Itoa(bytes)+`}`), 0o644)
-	}
 	rel := "spots/2026-04-19.parquet"
-	own := "history/spots/2026-04-19.20260428T120000Z.abcdef012345.parquet.kept"
+	path := filepath.Join(root, rel)
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	os.MkdirAll(filepath.Join(root, "history", "spots"), 0o755)
+	os.WriteFile(path, []byte("new copy, 25 rows"), 0o644)
+	keptRel := "history/spots/2026-04-19.x.parquet.kept"
+	os.WriteFile(filepath.Join(root, keptRel), []byte("old copy"), 0o644)
+	newSum, _ := sha256File(path)
+	oldSum, _ := sha256File(filepath.Join(root, keptRel))
+	logged := watermark.Entry{FileSize: 8, RowCount: 20}
 
-	if _, ok := refetched(root, rel, 10); ok {
-		t.Error("accepted with no history at all")
+	type rep struct {
+		File   string `json:"file"`
+		Bytes  int64  `json:"bytes"`
+		Rows   int64  `json:"rows"`
+		SHA256 string `json:"sha256"`
 	}
-	os.WriteFile(base+".kept", make([]byte, 10), 0o644)
-	meta(rel, own, 10)
-	if k, ok := refetched(root, rel, 10); !ok || k != base+".kept" {
-		t.Errorf("the kept copy was not found: %q %v", k, ok)
+	record := func(bytes, rows int64, sum string, r *rep) {
+		b, _ := json.Marshal(map[string]any{"bytes": bytes, "rows": rows, "sha256": sum, "replaces": r})
+		os.WriteFile(path+".fetch.json", b, 0o644)
 	}
-	for name, c := range map[string]struct {
-		was, file string
-		bytes     int
-		logged    uint64
-	}{
-		"another path's record":         {"spots/2026-04-20.parquet", own, 10, 10},
-		"a size the log does not have":  {rel, own, 10, 11},
-		"a record naming another file":  {rel, "history/spots/other.kept", 10, 10},
-		"a record whose copy is absent": {rel, own, 10, 10},
-	} {
-		meta(c.was, c.file, c.bytes)
-		if name == "a record whose copy is absent" {
-			os.Rename(base+".kept", base+".gone")
-		}
-		if _, ok := refetched(root, rel, c.logged); ok {
+	good := rep{keptRel, 8, 20, oldSum}
+	record(17, 25, newSum, &good)
+	if k, ok := refetched(root, rel, 17, 25, logged); !ok || k != filepath.Join(root, keptRel) {
+		t.Fatalf("a real re-fetch was not recognised: %q %v", k, ok)
+	}
+	bad := map[string]func(){
+		"no record":                       func() { os.Remove(path + ".fetch.json") },
+		"a record with no replaces":       func() { record(17, 25, newSum, nil) },
+		"a record for other bytes":        func() { record(17, 25, oldSum, &good) },
+		"a record for another size":       func() { record(16, 25, newSum, &good) },
+		"replacing a copy not in the log": func() { r := good; r.Rows = 19; record(17, 25, newSum, &r) },
+		"a kept copy with other bytes":    func() { r := good; r.SHA256 = newSum; record(17, 25, newSum, &r) },
+		"a kept copy outside history":     func() { r := good; r.File = "spots/2026-04-19.parquet"; record(17, 25, newSum, &r) },
+		"a kept copy that is not there":   func() { r := good; r.File = "history/spots/gone.kept"; record(17, 25, newSum, &r) },
+	}
+	for name, plant := range bad {
+		record(17, 25, newSum, &good)
+		plant()
+		if _, ok := refetched(root, rel, 17, 25, logged); ok {
 			t.Errorf("%s: accepted", name)
 		}
-		os.Rename(base+".gone", base+".kept")
 	}
-	meta(rel, own, 10)
-	os.WriteFile(base+".kept", make([]byte, 9), 0o644)
-	if _, ok := refetched(root, rel, 10); ok {
-		t.Error("a kept copy of another size was accepted")
-	}
-	if _, ok := refetched(root, "spots/x/2026-04-19.parquet", 10); ok {
-		t.Error("a nested path was accepted")
+	// A file changed by hand after a real re-fetch: its record no longer matches its bytes.
+	record(17, 25, newSum, &good)
+	os.WriteFile(path, []byte("hand-made, 17 b"), 0o644)
+	if _, ok := refetched(root, rel, 15, 25, logged); ok {
+		t.Error("a hand-made file reused a re-fetch's history")
 	}
 }

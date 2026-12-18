@@ -1,51 +1,79 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/IONIS-AI/ionis-apps/internal/watermark"
 )
 
-// keptRecord is the part of wsprdaemon-download's .meta.json (refetch.go) this program reads.
-type keptRecord struct {
-	File  string `json:"file"`  // the kept copy, relative to the data folder
-	Was   string `json:"was"`   // the path it was published at, relative to the data folder
-	Bytes int64  `json:"bytes"` // its size
+// fetchRecord is the part of wsprdaemon-download's .fetch.json this program reads.
+type fetchRecord struct {
+	Bytes    int64  `json:"bytes"`
+	Rows     int64  `json:"rows"`
+	SHA256   string `json:"sha256"`
+	Replaces *struct {
+		File   string `json:"file"` // the kept copy, relative to the data folder
+		Bytes  int64  `json:"bytes"`
+		Rows   int64  `json:"rows"`
+		SHA256 string `json:"sha256"`
+	} `json:"replaces"`
 }
 
-// refetched says whether the file at rel, loaded before at loggedSize bytes and now a different
-// size, is a day wsprdaemon-download -refetch replaced: <root>/history/<table>/ holds a .meta.json
-// whose "was" is rel and whose size is the one loaded, beside its own .kept copy of that size. Such a
-// file is loaded in place of the rows loaded from the copy before it. Any other change at a loaded
-// path is not explained, and is refused as before. It returns the kept copy's path.
-func refetched(root, rel string, loggedSize uint64) (string, bool) {
-	table, name, ok := strings.Cut(rel, "/")
-	if !ok || strings.Contains(name, "/") || !strings.HasSuffix(name, ".parquet") {
-		return "", false
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
-	day := strings.TrimSuffix(name, ".parquet")
-	hist := filepath.Join(root, "history", table)
-	metas, err := filepath.Glob(filepath.Join(hist, day+".*.parquet.meta.json"))
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// refetched says whether the file at <root>/<rel>, of size bytes and rows footer rows, which the load
+// log holds as loaded from another copy (e), is a day wsprdaemon-download -refetch replaced, to be
+// loaded in place of that copy's rows. All of these must hold:
+//   - its fetch record is for exactly these bytes (size, rows and SHA-256 of the file as it is), so a
+//     file put here any other way is not taken for a re-fetch;
+//   - the record names the copy it replaced, and that is the copy the load log has: its size and rows;
+//   - that copy is kept, under <root>/history/, with those bytes (its SHA-256).
+//
+// The downloader writes "replaces" only after checking the new copy holds every row of the old. Any
+// other change at a loaded path is not explained, and is refused as before. It returns the kept copy.
+func refetched(root, rel string, size, rows int64, e watermark.Entry) (string, bool) {
+	path := filepath.Join(root, filepath.FromSlash(rel))
+	b, err := os.ReadFile(path + ".fetch.json")
 	if err != nil {
 		return "", false
 	}
-	for _, mp := range metas {
-		b, err := os.ReadFile(mp)
-		if err != nil {
-			continue
-		}
-		var m keptRecord
-		if json.Unmarshal(b, &m) != nil || m.Was != rel || m.Bytes < 0 || uint64(m.Bytes) != loggedSize {
-			continue
-		}
-		companion := strings.TrimSuffix(mp, ".meta.json") + ".kept"
-		if filepath.Join(root, filepath.FromSlash(m.File)) != companion {
-			continue // a record vouches only for the copy beside it
-		}
-		if fi, err := os.Lstat(companion); err == nil && fi.Mode().IsRegular() && uint64(fi.Size()) == loggedSize {
-			return companion, true
-		}
+	var rec fetchRecord
+	if json.Unmarshal(b, &rec) != nil || rec.Replaces == nil || rec.Bytes != size || rec.Rows != rows {
+		return "", false
 	}
-	return "", false
+	r := rec.Replaces
+	if r.Bytes < 0 || r.Rows < 0 || uint64(r.Bytes) != e.FileSize || uint64(r.Rows) != e.RowCount {
+		return "", false
+	}
+	kept := filepath.Join(root, filepath.FromSlash(r.File))
+	if !strings.HasPrefix(kept, filepath.Join(root, "history")+string(filepath.Separator)) {
+		return "", false
+	}
+	if fi, err := os.Lstat(kept); err != nil || !fi.Mode().IsRegular() || fi.Size() != r.Bytes {
+		return "", false
+	}
+	if sum, err := sha256File(kept); err != nil || sum != r.SHA256 {
+		return "", false
+	}
+	if sum, err := sha256File(path); err != nil || sum != rec.SHA256 {
+		return "", false
+	}
+	return kept, true
 }
