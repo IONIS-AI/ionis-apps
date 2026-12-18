@@ -299,7 +299,8 @@ func countDays(ctx context.Context, client *http.Client, endpoint string, from, 
 	return counts, nil
 }
 
-// fileRows counts the rows (non-empty lines) of a day file.
+// fileRows counts the rows (non-empty lines) of a day file. Compressed data cut short or
+// corrupt is a damagedError, with the rows counted before it.
 func fileRows(ctx context.Context, path string) (int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -308,6 +309,9 @@ func fileRows(ctx context.Context, path string) (int64, error) {
 	defer f.Close()
 	gz, err := gzip.NewReader(bufio.NewReaderSize(f, 1<<20))
 	if err != nil {
+		if gzipDamage(err) {
+			return 0, damagedError{err}
+		}
 		return 0, err
 	}
 	defer gz.Close()
@@ -322,7 +326,13 @@ func fileRows(ctx context.Context, path string) (int64, error) {
 			return 0, ctx.Err()
 		}
 	}
-	return n, sc.Err()
+	if err := sc.Err(); err != nil {
+		if gzipDamage(err) {
+			return n, damagedError{err} // the rows before the damage: what a re-fetch must hold
+		}
+		return 0, err
+	}
+	return n, nil
 }
 
 // grown returns the days in [from, to) that the server now holds more rows of than their
@@ -367,7 +377,11 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if err != nil {
+		var de damagedError
+		if errors.As(err, &de) {
+			// A damaged file is what a re-fetch is for: compared on the rows it can be read to.
+			log.Printf("[%s] %s is damaged (%v): %d rows readable", d.Format(time.DateOnly), path, err, have)
+		} else if err != nil {
 			log.Printf("[%s] cannot count the rows of %s (%v): not verified", d.Format(time.DateOnly), path, err)
 			continue
 		}
@@ -393,20 +407,30 @@ func (f *fetcher) grown(ctx context.Context, root string, from, to time.Time, li
 
 // lostIDs counts the spot ids in the published day file at old that none of the pieces
 // hold. Ids are compared as sorted lists, not a map: a day is millions of spots.
-func lostIDs(ctx context.Context, old string, pieces []string) (int, error) {
+//
+// A file on disk that is damaged (rows that are not spots, as when a server exception was
+// written into it before the fetch checked for one, or a truncated gzip) is not a reason to
+// keep it: every id that can be read is compared, and damage says what was wrong. Without
+// this a damaged day was asked for again every night and never replaced (2026-12-10, cut
+// at row 4,316,995 by a ClickHouse timeout). A piece that cannot be read is still an error.
+func lostIDs(ctx context.Context, old string, pieces []string) (lost int, damage error, err error) {
 	var have []uint64
-	if err := eachID(ctx, old, true, func(id uint64) { have = append(have, id) }); err != nil {
-		return 0, err
+	if err := readIDs(ctx, old, true, true, func(id uint64) { have = append(have, id) }); err != nil {
+		var de damagedError
+		if !errors.As(err, &de) {
+			return 0, nil, err
+		}
+		damage = err
 	}
 	var got []uint64
 	for _, p := range pieces {
 		if err := eachID(ctx, p, false, func(id uint64) { got = append(got, id) }); err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 	}
 	slices.Sort(have)
 	slices.Sort(got)
-	lost, j := 0, 0
+	j := 0
 	for _, id := range have {
 		for j < len(got) && got[j] < id {
 			j++
@@ -415,11 +439,25 @@ func lostIDs(ctx context.Context, old string, pieces []string) (int, error) {
 			lost++
 		}
 	}
-	return lost, nil
+	return lost, damage, nil
 }
+
+// damagedError is a file that opened but could not be read to its end: a row that is not
+// a spot, or compressed data cut short. A fault in the file, not in this machine.
+type damagedError struct{ err error }
+
+func (e damagedError) Error() string { return e.err.Error() }
+func (e damagedError) Unwrap() error { return e.err }
 
 // eachID calls fn with the id of every row of a day file (gzipped) or piece (plain).
 func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) error {
+	return readIDs(ctx, path, gzipped, false, fn)
+}
+
+// readIDs is eachID; with skipBad a row that is not a spot is passed over, not the end of the
+// read, and the first one is returned as damage once every readable row has been read. Only the
+// file on disk is read so: a row of this run's own answer that is not a spot fails the day.
+func readIDs(ctx context.Context, path string, gzipped, skipBad bool, fn func(uint64)) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return localError{err}
@@ -429,14 +467,15 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 	if gzipped {
 		gz, err := gzip.NewReader(r)
 		if err != nil {
-			return fmt.Errorf("%s: %w", path, err)
+			return damagedError{fmt.Errorf("%s: %w", path, err)}
 		}
 		defer gz.Close()
 		r = gz
 	}
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<16), 1<<22)
-	n := 0
+	n, bad := 0, 0
+	var first error
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(line) == 0 {
@@ -446,22 +485,41 @@ func eachID(ctx context.Context, path string, gzipped bool, fn func(uint64)) err
 			ID json.Number `json:"id"` // ClickHouse may quote a 64-bit integer
 		}
 		// A row without a readable id fails this day only (the file is kept), never the run.
+		var rowErr error
 		if err := json.Unmarshal(line, &row); err != nil {
-			return fmt.Errorf("%s row %d: %w", path, n+1, err)
+			rowErr = fmt.Errorf("%s row %d: %w", path, n+1, err)
+		} else if id, err := strconv.ParseUint(row.ID.String(), 10, 64); err != nil {
+			rowErr = fmt.Errorf("%s row %d: id %q: %w", path, n+1, row.ID, err)
+		} else {
+			fn(id)
 		}
-		id, err := strconv.ParseUint(row.ID.String(), 10, 64)
-		if err != nil {
-			return fmt.Errorf("%s row %d: id %q: %w", path, n+1, row.ID, err)
+		if rowErr != nil {
+			if !skipBad {
+				return damagedError{rowErr}
+			}
+			if bad++; first == nil {
+				first = rowErr
+			}
 		}
-		fn(id)
 		if n++; n%(1<<16) == 0 && ctx.Err() != nil {
 			return ctx.Err()
 		}
 	}
 	if err := sc.Err(); err != nil {
+		if gzipDamage(err) {
+			return damagedError{fmt.Errorf("%s: %w", path, err)}
+		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
+	if first != nil {
+		return damagedError{fmt.Errorf("%w (%d rows that are not spots)", first, bad)}
+	}
 	return nil
+}
+
+// gzipDamage is compressed data that is cut short or corrupt: a fault in the file.
+func gzipDamage(err error) bool {
+	return errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, gzip.ErrChecksum) || errors.Is(err, gzip.ErrHeader)
 }
 
 // grownDay is a day the server holds more rows of than its file, and the rows the file holds.
@@ -743,20 +801,29 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 	if rows < atLeast {
 		return 0, 0, fmt.Errorf("got %d rows, fewer than the %d the file on disk holds: the file is kept", rows, atLeast)
 	}
+	var damaged string // why the file on disk could not be read to its end, if it could not
 	if atLeast > 0 {
 		// More rows is not the same as every row: a spot the server has since dropped would
 		// be lost from the archive. The new answer must hold every id the file does.
-		lost, err := lostIDs(ctx, out, pieces)
+		lost, damage, err := lostIDs(ctx, out, pieces)
 		if err != nil {
 			return 0, 0, err
 		}
 		if lost > 0 {
 			return 0, 0, fmt.Errorf("the answer lacks %d spots the file on disk holds: the file is kept", lost)
 		}
+		if damage != nil {
+			log.Printf("[%s] the file on disk is damaged (%v): every spot read before the damage is in the answer, so it is replaced and the damaged copy kept",
+				d.Format(time.DateOnly), damage)
+			damaged = damage.Error()
+		}
 	}
 	reason := fmt.Sprintf("settle window (or -force): re-fetched while spots may still arrive; replaced by a copy of %d rows", rows)
 	if atLeast > 0 {
 		reason = fmt.Sprintf("verify: the server's count for the day grew past this copy's %d rows; replaced by a copy of %d rows", atLeast, rows)
+	}
+	if damaged != "" {
+		reason += "; this copy is damaged (" + damaged + "): only the spots before the damage were checked against the answer"
 	}
 	size, err := assemble(dir, base, out, pieces, func(tmp string) error {
 		kept, err := keepEarlier(ctx, root, d, reason)
