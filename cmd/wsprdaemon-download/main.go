@@ -569,9 +569,17 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	agreed, voting := f.consensus[table+" "+day]
 	var lacks int64
 	if replacing && voting {
-		// The agreed copy, exactly: no more rows than the servers agree on, as no fewer (above).
+		// The agreed copy, exactly: no more rows than the servers agree on, as no fewer (above). More
+		// is this server changing since the count: the other agreeing server is asked, and if none
+		// serves the agreed count the file is kept.
 		if meta.Rows != agreed.Agreed {
-			return FetchRecord{}, 0, keptError{fmt.Errorf("it holds %d rows, not the %d the agreeing servers count: the file is kept", meta.Rows, agreed.Agreed)}
+			return FetchRecord{}, failRest, fmt.Errorf("it holds %d rows, not the %d the agreeing servers count: not the agreed copy", meta.Rows, agreed.Agreed)
+		}
+		// wsprdaemon-ingest knows a replaced day by its size or its rows changing. The agreed copy
+		// can have our rows' count (ours from an outvoted server of the same count); with our size
+		// too, the loader could not tell the two apart, so such a copy is not put in place.
+		if fi, err := os.Stat(final); err == nil && meta.Rows == old.Rows && fi.Size() == n {
+			return FetchRecord{}, 0, keptError{fmt.Errorf("it has the same size and rows as the file on disk but is not that file: wsprdaemon-ingest could not tell them apart; the file is kept")}
 		}
 		// Not a refusal: how many of our rows the agreed copy lacks is recorded with it.
 		if lacks, err = wdlayout.MissingRows(final, part, "ingested_at"); err != nil {

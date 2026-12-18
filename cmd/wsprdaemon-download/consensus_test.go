@@ -177,8 +177,7 @@ func TestConsensusRefusesAnAnswerOfAnotherCount(t *testing.T) {
 	f.consensus = map[string]agreement{"spots 2024-01-01": {Counts: map[string]int64{serverName(a.srv.URL): 20, "b": 20, "c": 25},
 		Agreed: 20, Servers: []string{serverName(a.srv.URL), "b"}, Found: true, CountedAt: time.Now()}}
 	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p)
-	var ke keptError
-	if !errors.As(err, &ke) || !strings.Contains(err.Error(), "not the 20 the agreeing servers count") {
+	if !errors.Is(err, errNoServer) || !strings.Contains(err.Error(), "not the 20 the agreeing servers count") {
 		t.Fatalf("err = %v", err)
 	}
 	if sha(t, p) != before {
@@ -186,5 +185,45 @@ func TestConsensusRefusesAnAnswerOfAnotherCount(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dest, "history")); err == nil {
 		t.Error("something was kept for a day not replaced")
+	}
+}
+
+// A copy holding more than the agreed count (the server changed since the count) is not taken, and
+// the other agreeing server is asked for it.
+func TestConsensusAsksTheOtherAgreeingServerAfterAnotherCount(t *testing.T) {
+	dest := t.TempDir()
+	p, rec := archived(t, dest, "spots.parquet")                                                   // ours: 25 rows
+	grown, exact := newVoter(t, "20", "spots.parquet"), newVoter(t, "20", "spots-first20.parquet") // agreed: 20
+	f, _ := newFetcher(t, grown.srv.URL, exact.srv.URL)
+	f.replacing = map[string]FetchRecord{"spots 2024-01-01": rec}
+	f.consensus = map[string]agreement{"spots 2024-01-01": {Agreed: 20, Found: true, CountedAt: time.Now(),
+		Servers: []string{serverName(grown.srv.URL), serverName(exact.srv.URL)}}}
+	got, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p)
+	if err != nil || got.Rows != 20 || got.Server != host(exact.srv.URL) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	if grown.log() != "download" {
+		t.Errorf("the grown server was asked %q", grown.log())
+	}
+}
+
+// The agreed copy with our size and rows but other bytes is not put in place: the loader knows a
+// replaced day only by its size or rows changing.
+func TestConsensusRefusesACopyTheLoaderCouldNotTellApart(t *testing.T) {
+	dest := t.TempDir()
+	p, rec := archived(t, dest, "spots-reingested.parquet") // 25 rows, other bytes than spots.parquet
+	body, _ := os.ReadFile("testdata/spots.parquet")
+	if int64(len(body)) != rec.Bytes {
+		t.Fatalf("the fixtures differ in size (%d, %d): nothing planted", len(body), rec.Bytes)
+	}
+	before := sha(t, p)
+	a := newVoter(t, "25", "spots.parquet")
+	f, _ := newFetcher(t, a.srv.URL)
+	f.replacing = map[string]FetchRecord{"spots 2024-01-01": rec}
+	f.consensus = map[string]agreement{"spots 2024-01-01": {Agreed: 25, Servers: []string{serverName(a.srv.URL)}, Found: true, CountedAt: time.Now()}}
+	_, err := f.fetchDay(context.Background(), "spots", "2024-01-01", p)
+	var ke keptError
+	if !errors.As(err, &ke) || !strings.Contains(err.Error(), "could not tell them apart") || sha(t, p) != before {
+		t.Fatalf("err = %v", err)
 	}
 }
