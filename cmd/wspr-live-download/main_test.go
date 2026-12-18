@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -514,20 +515,60 @@ func TestGrownDaysAreCappedFurthestBehindFirst(t *testing.T) {
 	}
 }
 
-// A file that cannot be read is skipped, never a reason to stop the night's download.
+// A file this machine cannot read is skipped, never a reason to stop the night's download.
+// A file that reads but is damaged (not gzip, or cut short) is queued: a re-fetch repairs it.
 func TestAnUnreadableFileIsSkipped(t *testing.T) {
 	root := t.TempDir()
 	writeDay(t, root, day, 3)
-	bad := dayPath(root, day.AddDate(0, 0, 1))
-	if err := os.WriteFile(bad, []byte("not gzip"), 0o644); err != nil {
+	notGzip := dayPath(root, day.AddDate(0, 0, 1))
+	if err := os.WriteFile(notGzip, []byte("not gzip"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &fakeServer{days: "2025-09-26\t4\n2025-09-27\t9\n"}
+	cut := writeRaw(t, root, day.AddDate(0, 0, 2), rowsFor(day.Format(time.DateTime), 3))
+	b, _ := os.ReadFile(cut)
+	os.WriteFile(cut, b[:len(b)-12], 0o644)
+	locked := dayPath(root, day.AddDate(0, 0, 3))
+	writeDay(t, root, day.AddDate(0, 0, 3), 3)
+	os.Chmod(locked, 0)
+	defer os.Chmod(locked, 0o644)
+	s := &fakeServer{days: "2025-09-26\t4\n2025-09-27\t9\n2025-09-28\t9\n2025-09-29\t9\n"}
 	ts := httptest.NewServer(s)
 	defer ts.Close()
-	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 2), 0)
-	if err != nil || len(got) != 1 || !got[0].Day.Equal(day) {
-		t.Errorf("grown %v, %v: want the readable day and no error", got, err)
+	got, err := newFetcher(ts.URL, 6).grown(context.Background(), root, day, day.AddDate(0, 0, 4), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := 3
+	if os.Getuid() == 0 {
+		want = 4 // root reads the locked file
+	}
+	if len(got) != want {
+		t.Fatalf("grown %v: want the grown day and both damaged days", got)
+	}
+	for _, g := range got {
+		if g.Day.Equal(day.AddDate(0, 0, 3)) && os.Getuid() != 0 {
+			t.Errorf("the unreadable day was queued: %v", g)
+		}
+		if g.Day.Equal(day.AddDate(0, 0, 1)) && g.Have != 0 {
+			t.Errorf("not-gzip day queued holding %d rows, want 0", g.Have)
+		}
+	}
+}
+
+// One row that is not a spot does not hide the spots after it: each is still compared.
+func TestSpotsAfterABadRowAreCompared(t *testing.T) {
+	root := t.TempDir()
+	tail := strings.Replace(rowsFor(day.Format(time.DateTime), 1), `"id":0`, `"id":77`, 1)
+	live := writeRaw(t, root, day, rowsFor(day.Format(time.DateTime), 2)+"__exception__\n"+tail)
+	before := sha(t, live)
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3)
+	if err == nil || !strings.Contains(err.Error(), "lacks 1 spots") {
+		t.Fatalf("spot 77, after the bad row, was dropped: %v", err)
+	}
+	if sha(t, live) != before {
+		t.Error("the file changed")
 	}
 }
 
@@ -873,5 +914,102 @@ func TestARetryReusesAnEarlierCopy(t *testing.T) {
 	k2, err := keepEarlier(context.Background(), root, day, "test")
 	if err != nil || k2 != k1 {
 		t.Fatalf("retry: %q, %v", k2, err)
+	}
+}
+
+// writeRaw writes body gzipped as the day's live file.
+func writeRaw(t *testing.T, root string, d time.Time, body string) string {
+	t.Helper()
+	p := dayPath(root, d)
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var b bytes.Buffer
+	gz := gzip.NewWriter(&b)
+	io.WriteString(gz, body)
+	gz.Close()
+	if err := os.WriteFile(p, b.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// A day file cut by a server exception mid-answer (2026-12-10: row 4,316,995 is
+// "__exception__") is damaged: when the answer holds every spot read before the damage, it is
+// replaced and the damaged copy kept, its record saying so. It used to stop the re-fetch every
+// night, after asking the server for the whole day again.
+func TestADamagedDayIsReplacedWhenItsReadableSpotsAreKept(t *testing.T) {
+	root := t.TempDir()
+	cut := rowsFor(day.Format(time.DateTime), 3) + "\n__exception__\nmtpntmlqidgxyzeb\nCode: 159. DB::Exception: Timeout exceeded\n"
+	live := writeRaw(t, root, day, cut)
+	before := sha(t, live)
+	have, err := fileRows(context.Background(), live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, have); err != nil {
+		t.Fatalf("a damaged day was not replaced: %v", err)
+	}
+	if got := readDay(t, live); len(got) != 12 {
+		t.Errorf("live file holds %d rows, want 12", len(got))
+	}
+	j, _ := filepath.Glob(filepath.Join(root, "history", "2025", "09", "26.*.jsonl.gz.meta.json"))
+	if len(j) != 1 {
+		t.Fatalf("meta %v", j)
+	}
+	b, _ := os.ReadFile(j[0])
+	var m keptMeta
+	json.Unmarshal(b, &m)
+	if m.SHA256 != before || !strings.Contains(m.Reason, "damaged") || !strings.Contains(m.Reason, "row 4") {
+		t.Errorf("meta %s", b)
+	}
+}
+
+// Damage does not excuse a lost spot: one read before the damage that the answer lacks keeps
+// the file.
+func TestADamagedDayStillKeepsItsReadableSpots(t *testing.T) {
+	root := t.TempDir()
+	rows := strings.Replace(rowsFor(day.Format(time.DateTime), 1), `"id":0`, `"id":77`, 1)
+	live := writeRaw(t, root, day, rows+"__exception__\nCode: 159\n")
+	before := sha(t, live)
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	_, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 3)
+	if err == nil || !strings.Contains(err.Error(), "lacks 1 spots") {
+		t.Fatalf("spot 77 was dropped with the damaged copy: %v", err)
+	}
+	if sha(t, live) != before {
+		t.Error("the file changed")
+	}
+}
+
+// A gzip stream cut short is damage too.
+func TestATruncatedDayIsReplaced(t *testing.T) {
+	root := t.TempDir()
+	live := writeRaw(t, root, day, rowsFor(day.Format(time.DateTime), 3))
+	b, _ := os.ReadFile(live)
+	if err := os.WriteFile(live, b[:len(b)-12], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(&fakeServer{})
+	defer ts.Close()
+	if _, _, err := newFetcher(ts.URL, 6).fetchDay(context.Background(), root, day, 1); err != nil {
+		t.Fatalf("a truncated day was not replaced: %v", err)
+	}
+	if got := readDay(t, live); len(got) != 12 {
+		t.Errorf("live file holds %d rows, want 12", len(got))
+	}
+}
+
+// A piece that cannot be read is never damage to forgive: that is this run's own answer.
+func TestADamagedPieceStillFails(t *testing.T) {
+	dir := t.TempDir()
+	old := writeRaw(t, dir, day, rowsFor(day.Format(time.DateTime), 1))
+	piece := filepath.Join(dir, "piece")
+	os.WriteFile(piece, []byte("__exception__\n"), 0o644)
+	if _, _, err := lostIDs(context.Background(), old, []string{piece}); err == nil {
+		t.Error("an unreadable piece was accepted")
 	}
 }
