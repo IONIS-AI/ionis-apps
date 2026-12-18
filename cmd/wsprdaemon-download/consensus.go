@@ -27,6 +27,10 @@ import (
 //     kept in history/ as always; the .meta.json gives every server's count and how many of the old
 //     copy's rows the new one lacks, and the new record carries the same ("consensus").
 //
+// Agreement is by count, as decided: two servers holding the same number of rows for a day hold the
+// same copy of it. A content fingerprint per server and day would prove more, but it reads every row
+// of the day on each volunteer-run server; the counts cost one small request per server per month.
+//
 // -dry-run with -consensus sends the count requests (and nothing else) and prints, per day, our rows,
 // each server's count, the agreed count and what a run would do.
 
