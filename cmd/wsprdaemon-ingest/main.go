@@ -18,6 +18,11 @@
 // never silently dropped.
 //
 // Recorded per file in wspr.wsprdaemon_ingest_log, only after its rows are in and counted.
+//
+// A DAY FETCHED AGAIN (wsprdaemon-download -refetch, #78:C3). A loaded path whose file has changed
+// is refused, unless the downloader kept the copy it replaced in <src>/history/<table>/, at the size
+// the load log has (refetched.go). Then the earlier copy's rows are deleted from the table, checked
+// gone, and the new file is loaded and reconciled like any other.
 package main
 
 import (
@@ -381,6 +386,7 @@ func main() {
 	// An unreadable folder stops the run: a missing data volume must never look like "nothing to
 	// load", least of all to a --full reload that is about to replace the tables.
 	var todo []string
+	replacing := map[string]bool{} // loaded paths -refetch replaced: their old rows go first
 	onDisk, done, unknown, changed := 0, 0, 0, 0
 	walkErr := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -405,6 +411,15 @@ func main() {
 				return err
 			}
 			if uint64(fi.Size()) != e.FileSize {
+				// A day wsprdaemon-download -refetch replaced, its earlier copy kept: loaded in
+				// place of that copy's rows. Any other change is refused.
+				if kept, ok := refetched(root, rel, e.FileSize); ok {
+					fmt.Printf("  %s: fetched again (%d bytes, was %d, kept as %s): its rows replace the earlier copy's\n",
+						rel, fi.Size(), e.FileSize, kept)
+					replacing[rel] = true
+					todo = append(todo, path)
+					return nil
+				}
 				fmt.Fprintf(os.Stderr, "  REFUSED %s: %d bytes, but the load log has it loaded at %d: a different file at the same path (reload)\n",
 					rel, fi.Size(), e.FileSize)
 				changed++
@@ -530,7 +545,7 @@ files:
 			unchecked++
 			continue
 		}
-		if have > 0 {
+		if have > 0 && !replacing[rel] {
 			fmt.Fprintf(os.Stderr, "  REFUSED %s: %s already holds %d rows from it but the load log has no record\n", rel, table, have)
 			refused++
 			continue
@@ -566,6 +581,22 @@ files:
 					}
 				}
 			}
+		}
+		if replacing[rel] && have > 0 {
+			// The earlier copy's rows out, waited for, and checked gone; then this file goes in as
+			// any other. Stopped between the two, the next run finds the path still logged at the old
+			// size with the kept copy beside it, deletes nothing more and loads it.
+			if err := conn.Do(ctx, ch.Query{
+				Body:       "DELETE FROM " + table + " WHERE " + inFile + " SETTINGS lightweight_deletes_sync = 2",
+				Parameters: []proto.Parameter{chparam.String("p", rel)},
+			}); err != nil {
+				fail("  FAIL %s: deleting the earlier copy's %d rows: %v -- stopped; nothing loaded for it", rel, have, err)
+			}
+			left, err := chparam.Count(ctx, conn, table, inFile, chparam.String("p", rel))
+			if err != nil || left != 0 {
+				fail("  FAIL %s: after deleting the earlier copy's rows %s holds %d of them (%v) -- stopped; nothing loaded for it", rel, table, left, err)
+			}
+			fmt.Printf("  %s: the earlier copy's %d rows deleted\n", rel, have)
 		}
 		written, err := httpInsert(ctx, endpoint, insertQuery(table, cols), rel, day, path)
 		if err != nil {
