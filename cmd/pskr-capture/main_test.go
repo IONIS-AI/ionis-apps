@@ -180,7 +180,7 @@ func TestLookRejoinsWhileSilent(t *testing.T) {
 	}
 }
 
-// The silence left by a restarting process is read once by the next, and is the same time.
+// The silence left by a restarting process is the same time to every start, until it ends.
 func TestSilenceKeptAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	if _, ok := takeSilence(dir); ok {
@@ -190,11 +190,14 @@ func TestSilenceKeptAcrossRestart(t *testing.T) {
 	if err := keepSilence(dir, last); err != nil {
 		t.Fatal(err)
 	}
-	got, ok := takeSilence(dir)
-	if !ok || !got.Equal(last) {
-		t.Fatalf("took %v %v, want %v", got, ok, last)
+	for i := 0; i < 2; i++ { // kept until the silence ends, so a failed start finds it again
+		got, ok := takeSilence(dir)
+		if !ok || !got.Equal(last) {
+			t.Fatalf("take %d: %v %v, want %v", i, got, ok, last)
+		}
 	}
+	endSilence(dir)
 	if _, ok := takeSilence(dir); ok {
-		t.Fatal("silence taken twice")
+		t.Fatal("silence still kept after it ended")
 	}
 }
