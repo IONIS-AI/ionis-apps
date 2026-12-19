@@ -30,6 +30,15 @@
 // only "capture running, feed quiet": while pskr-capture itself is not running (power
 // cut, reboot) nothing is written, and that gap shows as missing hours instead.
 //
+// A QUIET FEED IS REJOINED (#78:C14-02). On 2026-12-17 the broker stopped delivering on our
+// subscription for 2 h 16 min while the connection stayed up: MQTT keepalive kept passing, so
+// the client never saw a lost connection, and the capture wrote "silent" and waited, while PSK
+// Reporter's sequence advanced 3.8 million. Now, while silent, it drops the connection and
+// connects again (a clean session, so a fresh subscription) after -silent and every -silent
+// after that until messages return, each attempt a "rejoin" event and a failure "rejoin_failed".
+// The feed is never quiet for minutes in normal running (tens of thousands of messages a
+// minute), so a rejoin costs nothing when the quiet is upstream's.
+//
 // A FILE IS COMPLETE ONLY WHEN RENAMED. Each hour is written to <name>.jsonl.gz.partial
 // and renamed to <name>.jsonl.gz only after a clean close, so a crash leaves a file
 // marked incomplete by its name -- not a truncated gzip that reads as a short hour.
@@ -80,7 +89,11 @@ type capture struct {
 	lastMsg atomic.Int64 // unix nanoseconds of the last message received
 	quiet   atomic.Bool  // a "silent" event is open
 	backAt  atomic.Int64 // unix nanoseconds of the first message after it, 0 until one comes
-	stats   struct{ received, written, dropped, events atomic.Int64 }
+	// rejoin drops the connection and connects again; set by main, nil in tests that don't use it.
+	rejoin    func(reason string)
+	rejoinAt  atomic.Int64 // unix nanoseconds of the last rejoin started, 0 for none
+	rejoining atomic.Bool  // a rejoin is running
+	stats     struct{ received, written, dropped, events atomic.Int64 }
 
 	mu       sync.Mutex
 	f        *os.File
@@ -140,6 +153,12 @@ func quiet(now, last time.Time, silent bool, back time.Time, after time.Duration
 	return "", ""
 }
 
+// rejoinDue says whether to drop the connection and connect again: the feed has been silent for
+// at least after, and the last rejoin (zero: none) was at least after ago.
+func rejoinDue(now, last time.Time, silent bool, lastRejoin time.Time, after time.Duration) bool {
+	return silent && now.Sub(last) >= after && (lastRejoin.IsZero() || now.Sub(lastRejoin) >= after)
+}
+
 // watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
 // within 10 s of the threshold; a gap that ends inside those 10 s is not recorded. "resumed"
 // names the first message back, stamped on arrival.
@@ -149,29 +168,50 @@ func (c *capture) watch(ctx context.Context, after time.Duration) {
 	for {
 		select {
 		case <-t.C:
-			var back time.Time
-			if b := c.backAt.Load(); b != 0 {
-				back = time.Unix(0, b)
-			}
-			ev, d := quiet(time.Now(), time.Unix(0, c.lastMsg.Load()), c.quiet.Load(), back, after)
-			switch ev {
-			case "silent":
-				c.backAt.Store(0)
-				c.quiet.Store(true)
-				// A message that came between the look and the flag would go unseen: take it as back.
-				if l := c.lastMsg.Load(); time.Since(time.Unix(0, l)) < after {
-					c.backAt.CompareAndSwap(0, l)
-				}
-			case "resumed":
-				c.quiet.Store(false)
-				c.backAt.Store(0)
-			}
-			if ev != "" {
-				c.event(ev, d)
-			}
+			c.look(time.Now(), after)
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// look is one look of watch at time now: the silence events, then a rejoin if one is due.
+func (c *capture) look(now time.Time, after time.Duration) {
+	var back time.Time
+	if b := c.backAt.Load(); b != 0 {
+		back = time.Unix(0, b)
+	}
+	last := time.Unix(0, c.lastMsg.Load())
+	ev, d := quiet(now, last, c.quiet.Load(), back, after)
+	switch ev {
+	case "silent":
+		c.backAt.Store(0)
+		c.quiet.Store(true)
+		// A message that came between the look and the flag would go unseen: take it as back.
+		if l := c.lastMsg.Load(); now.Sub(time.Unix(0, l)) < after {
+			c.backAt.CompareAndSwap(0, l)
+		}
+	case "resumed":
+		c.quiet.Store(false)
+		c.backAt.Store(0)
+		c.rejoinAt.Store(0)
+	}
+	if ev != "" {
+		c.event(ev, d)
+	}
+	var lastRejoin time.Time
+	if r := c.rejoinAt.Load(); r != 0 {
+		lastRejoin = time.Unix(0, r)
+	}
+	// backAt: a message that came during this look (the silent case above) is a return, not a rejoin.
+	if c.rejoin != nil && c.backAt.Load() == 0 && rejoinDue(now, last, c.quiet.Load(), lastRejoin, after) &&
+		c.rejoining.CompareAndSwap(false, true) {
+		c.rejoinAt.Store(now.UnixNano())
+		reason := fmt.Sprintf("no message since %s", last.UTC().Format(time.RFC3339Nano))
+		go func() {
+			defer c.rejoining.Store(false)
+			c.rejoin(reason)
+		}()
 	}
 }
 
@@ -326,6 +366,16 @@ func main() {
 	if t := cl.Connect(); t.Wait() && t.Error() != nil {
 		log.Printf("connect: %v", t.Error())
 		os.Exit(1)
+	}
+	c.rejoin = func(reason string) {
+		c.event("rejoin", reason+"; dropping the connection and connecting again")
+		cl.Disconnect(250)
+		t := cl.Connect()
+		if !t.WaitTimeout(time.Minute) {
+			c.event("rejoin_failed", "no answer to connect within a minute")
+		} else if err := t.Error(); err != nil {
+			c.event("rejoin_failed", err.Error())
+		}
 	}
 	if *silent > 0 {
 		go c.watch(ctx, *silent)
