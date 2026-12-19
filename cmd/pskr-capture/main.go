@@ -177,20 +177,25 @@ func keepSilence(dir string, last time.Time) error {
 	return os.WriteFile(filepath.Join(dir, silentSince), []byte(fmt.Sprint(last.UnixNano())), 0o644)
 }
 
-// takeSilence reads and removes what keepSilence left: the last message's time, and whether
-// there was one.
+// takeSilence reads what keepSilence left: the last message's time, and whether there was one.
+// The file stays until the silence ends (endSilence), so a start that fails keeps it too.
 func takeSilence(dir string) (time.Time, bool) {
-	p := filepath.Join(dir, silentSince)
-	b, err := os.ReadFile(p)
+	b, err := os.ReadFile(filepath.Join(dir, silentSince))
 	if err != nil {
 		return time.Time{}, false
 	}
-	os.Remove(p)
 	var ns int64
 	if _, err := fmt.Sscan(string(b), &ns); err != nil || ns <= 0 {
 		return time.Time{}, false
 	}
 	return time.Unix(0, ns), true
+}
+
+// endSilence removes the kept silence once messages are back.
+func endSilence(dir string) {
+	if dir != "" {
+		os.Remove(filepath.Join(dir, silentSince))
+	}
 }
 
 // watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
@@ -229,6 +234,7 @@ func (c *capture) look(now time.Time, after time.Duration) {
 		c.quiet.Store(false)
 		c.backAt.Store(0)
 		c.rejoinAt.Store(0)
+		endSilence(c.dir)
 	}
 	if ev != "" {
 		c.event(ev, d)
@@ -391,7 +397,10 @@ func main() {
 		SetClientID(fmt.Sprintf("ionis-capture-%s-%d", host, os.Getpid())).
 		SetTLSConfig(&tls.Config{ServerName: "mqtt.pskreporter.info", MinVersion: tls.VersionTLS12}).
 		SetAutoReconnect(true).SetCleanSession(true).
-		SetConnectionLostHandler(func(_ mqtt.Client, err error) { c.event("connection_lost", err.Error()) }).
+		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
+			c.connected.Store(0) // no subscription until the next is granted
+			c.event("connection_lost", err.Error())
+		}).
 		SetReconnectingHandler(func(_ mqtt.Client, _ *mqtt.ClientOptions) { c.event("reconnecting", "") }).
 		SetOnConnectHandler(func(cl mqtt.Client) {
 			c.event("connected", *broker)
@@ -411,8 +420,11 @@ func main() {
 	}
 	var restart atomic.Bool
 	c.rejoin = func(reason string) {
-		if !cl.IsConnectionOpen() {
+		if !cl.IsConnectionOpen() || c.connected.Load() == 0 {
 			return // the connection is down and paho is reconnecting: leave it to
+		}
+		if c.backAt.Load() != 0 || time.Since(time.Unix(0, c.lastMsg.Load())) < *silent {
+			return // messages came back since the look
 		}
 		c.event("restart", reason+"; connected but nothing arrives: exiting for a fresh client")
 		if err := keepSilence(dir, time.Unix(0, c.lastMsg.Load())); err != nil {
