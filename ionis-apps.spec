@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.27.0
+Version:        4.28.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,15 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Sat Dec 19 2026 KI7MT <ki7mt@yahoo.com> - 4.28.0-1
+- wsprdaemon-download -refetch -consensus (#78:C3): counts each listed day on all three
+  WsprDaemon servers and fetches the copy two of them agree on, from a server that agrees.
+  A day whose copy is already the agreed one is left; a day no two servers agree on is kept
+  and not fetched. A copy of another count is refused and the other agreeing server asked;
+  one the loader could not tell from ours, or from the copy ours replaced, is refused. Rows
+  the agreed copy lacks are recorded in its fetch record, not refused. -dry-run prints the
+  plan per day and fetches nothing
+
 * Fri Dec 18 2026 KI7MT <ki7mt@yahoo.com> - 4.27.0-1
 - wsprdaemon-download -refetch DAY,... (with -tables; -dry-run lists them) fetches named days
   again (#78:C3): for days -verify finds the server holding more rows of. A new copy replaces
