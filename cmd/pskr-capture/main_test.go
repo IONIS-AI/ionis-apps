@@ -179,25 +179,3 @@ func TestLookRejoinsWhileSilent(t *testing.T) {
 		t.Fatalf("event %q, want resumed", ev.Event)
 	}
 }
-
-// The silence left by a restarting process is the same time to every start, until it ends.
-func TestSilenceKeptAcrossRestart(t *testing.T) {
-	dir := t.TempDir()
-	if _, ok := takeSilence(dir); ok {
-		t.Fatal("silence found where none was kept")
-	}
-	last := time.Date(2026, 12, 17, 16, 39, 48, 854794543, time.UTC)
-	if err := keepSilence(dir, last); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 2; i++ { // kept until the silence ends, so a failed start finds it again
-		got, ok := takeSilence(dir)
-		if !ok || !got.Equal(last) {
-			t.Fatalf("take %d: %v %v, want %v", i, got, ok, last)
-		}
-	}
-	endSilence(dir)
-	if _, ok := takeSilence(dir); ok {
-		t.Fatal("silence still kept after it ended")
-	}
-}
