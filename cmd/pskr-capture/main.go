@@ -33,11 +33,15 @@
 // A QUIET FEED IS REJOINED (#78:C14-02). On 2026-12-17 the broker stopped delivering on our
 // subscription for 2 h 16 min while the connection stayed up: MQTT keepalive kept passing, so
 // the client never saw a lost connection, and the capture wrote "silent" and waited, while PSK
-// Reporter's sequence advanced 3.8 million. Now, while silent, it drops the connection and
-// connects again (a clean session, so a fresh subscription) after -silent and every -silent
-// after that until messages return, each attempt a "rejoin" event and a failure "rejoin_failed".
-// The feed is never quiet for minutes in normal running (tens of thousands of messages a
-// minute), so a rejoin costs nothing when the quiet is upstream's.
+// Reporter's sequence advanced 3.8 million. Now, silent for -silent with the connection up, it
+// writes a "restart" event and exits through its normal shutdown (the hour's file closed and
+// renamed) with status 75, and systemd (Restart=on-failure) starts a fresh process: a new client,
+// a clean session, a fresh subscription. A new process that hears nothing for -silent does the
+// same. Exiting, rather than reconnecting the same client, is deliberate: paho warns against
+// reusing a client after Disconnect, and the shutdown path already drains and closes the file.
+// While the connection is down, paho's own reconnect is left to run. The feed is never quiet for
+// minutes in normal running (tens of thousands of messages a minute), so a restart costs nothing
+// when the quiet is upstream's.
 //
 // A FILE IS COMPLETE ONLY WHEN RENAMED. Each hour is written to <name>.jsonl.gz.partial
 // and renamed to <name>.jsonl.gz only after a clean close, so a crash leaves a file
@@ -89,7 +93,7 @@ type capture struct {
 	lastMsg atomic.Int64 // unix nanoseconds of the last message received
 	quiet   atomic.Bool  // a "silent" event is open
 	backAt  atomic.Int64 // unix nanoseconds of the first message after it, 0 until one comes
-	// rejoin drops the connection and connects again; set by main, nil in tests that don't use it.
+	// rejoin gets a fresh connection (main: a restart); nil in tests that don't use it.
 	rejoin    func(reason string)
 	rejoinAt  atomic.Int64 // unix nanoseconds of the last rejoin started, 0 for none
 	rejoining atomic.Bool  // a rejoin is running
@@ -367,15 +371,14 @@ func main() {
 		log.Printf("connect: %v", t.Error())
 		os.Exit(1)
 	}
+	var restart atomic.Bool
 	c.rejoin = func(reason string) {
-		c.event("rejoin", reason+"; dropping the connection and connecting again")
-		cl.Disconnect(250)
-		t := cl.Connect()
-		if !t.WaitTimeout(time.Minute) {
-			c.event("rejoin_failed", "no answer to connect within a minute")
-		} else if err := t.Error(); err != nil {
-			c.event("rejoin_failed", err.Error())
+		if !cl.IsConnectionOpen() {
+			return // the connection is down and paho is reconnecting: leave it to
 		}
+		c.event("restart", reason+"; connected but nothing arrives: exiting for a fresh client")
+		restart.Store(true)
+		cancel()
 	}
 	if *silent > 0 {
 		go c.watch(ctx, *silent)
@@ -395,8 +398,15 @@ func main() {
 	}()
 	<-ctx.Done()
 	cl.Disconnect(500)
-	c.lines <- record{RX: now(), Event: "stopped", Detail: "shutdown signal"}
+	why := "shutdown signal"
+	if restart.Load() {
+		why = "restart: the feed was silent"
+	}
+	c.lines <- record{RX: now(), Event: "stopped", Detail: why}
 	close(stop)
 	<-done
 	log.Printf("stopped: received=%d written=%d dropped=%d", c.stats.received.Load(), c.stats.written.Load(), c.stats.dropped.Load())
+	if restart.Load() {
+		os.Exit(75) // EX_TEMPFAIL: systemd's Restart=on-failure starts a fresh process
+	}
 }
