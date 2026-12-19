@@ -98,3 +98,75 @@ func TestQuiet(t *testing.T) {
 		t.Errorf("resumed names %q, want the first message back", d)
 	}
 }
+
+// A rejoin is due once silent for the threshold, then again each threshold until messages return.
+func TestRejoinDue(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 16, 39, 48, 0, time.UTC)
+	after := 5 * time.Minute
+	cases := []struct {
+		now        time.Duration
+		silent     bool
+		lastRejoin time.Duration // -1: none
+		want       bool
+	}{
+		{5 * time.Minute, false, -1, false},             // not marked silent yet
+		{5*time.Minute + 2*time.Second, true, -1, true}, // first rejoin
+		{7 * time.Minute, true, 5 * time.Minute, false}, // too soon after the last
+		{10 * time.Minute, true, 5 * time.Minute, true}, // again after the threshold
+		{4 * time.Minute, true, -1, false},              // silent flag but a message under the threshold ago
+	}
+	for _, c := range cases {
+		var lr time.Time
+		if c.lastRejoin >= 0 {
+			lr = t0.Add(c.lastRejoin)
+		}
+		if got := rejoinDue(t0.Add(c.now), t0, c.silent, lr, after); got != c.want {
+			t.Errorf("%+v: got %v, want %v", c, got, c.want)
+		}
+	}
+}
+
+// Dec 17 replayed: the feed stops; look writes "silent" and starts a rejoin, starts none a
+// minute later, another after the threshold, and none once a message is back.
+func TestLookRejoinsWhileSilent(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 16, 39, 48, 0, time.UTC)
+	after := 5 * time.Minute
+	c := &capture{lines: make(chan record, 100)}
+	c.lastMsg.Store(t0.UnixNano())
+	calls := make(chan string, 10)
+	c.rejoin = func(reason string) { calls <- reason }
+	wait := func(want bool, when string) {
+		t.Helper()
+		select {
+		case r := <-calls:
+			if !want {
+				t.Fatalf("%s: unexpected rejoin (%s)", when, r)
+			}
+		case <-time.After(200 * time.Millisecond):
+			if want {
+				t.Fatalf("%s: no rejoin", when)
+			}
+		}
+		for c.rejoining.Load() { // the goroutine clears it after rejoin returns
+			time.Sleep(time.Millisecond)
+		}
+	}
+	c.look(t0.Add(5*time.Minute+2*time.Second), after)
+	wait(true, "first look after the threshold")
+	if ev := <-c.lines; ev.Event != "silent" {
+		t.Fatalf("first event %q, want silent", ev.Event)
+	}
+	c.look(t0.Add(6*time.Minute), after)
+	wait(false, "a minute later")
+	c.look(t0.Add(10*time.Minute+2*time.Second), after)
+	wait(true, "a threshold later")
+	// a message arrives
+	back := t0.Add(11 * time.Minute)
+	c.lastMsg.Store(back.UnixNano())
+	c.backAt.Store(back.UnixNano())
+	c.look(t0.Add(16*time.Minute), after)
+	wait(false, "after messages return")
+	if ev := <-c.lines; ev.Event != "resumed" {
+		t.Fatalf("event %q, want resumed", ev.Event)
+	}
+}
