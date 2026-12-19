@@ -20,6 +20,8 @@ Type=simple
 User=ionis-ingest
 Group=ionis-data
 ExecStart=/usr/bin/pskr-capture --stats 60s
+# on-failure is load-bearing: silent for -silent with the connection up, the capture exits 75
+# for a fresh client and subscription (#78:C14-02).
 Restart=on-failure
 RestartSec=30
 
