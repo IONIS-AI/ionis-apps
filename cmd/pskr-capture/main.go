@@ -100,7 +100,7 @@ type capture struct {
 	// rejoin gets a fresh connection (main: a restart); nil in tests that don't use it.
 	rejoin    func(reason string)
 	rejoinAt  atomic.Int64 // unix nanoseconds of the last rejoin started, 0 for none
-	connected atomic.Int64 // unix nanoseconds the current subscription was granted, 0 for none
+	connected atomic.Int64 // unix nanoseconds the current connection was made, 0 while reconnecting
 	rejoining atomic.Bool  // a rejoin is running
 	stats     struct{ received, written, dropped, events atomic.Int64 }
 
@@ -163,7 +163,7 @@ func quiet(now, last time.Time, silent bool, back time.Time, after time.Duration
 }
 
 // rejoinDue says whether to get a fresh connection: the feed has been silent for at least after,
-// the current subscription (zero: none yet) has been up at least after, and the last rejoin
+// the current connection (zero: none yet) has been up at least after, and the last rejoin
 // (zero: none) was at least after ago.
 func rejoinDue(now, last time.Time, silent bool, connected, lastRejoin time.Time, after time.Duration) bool {
 	return silent && now.Sub(last) >= after && !connected.IsZero() && now.Sub(connected) >= after &&
@@ -370,6 +370,9 @@ func main() {
 			c.event("reconnecting", "")
 		}).
 		SetOnConnectHandler(func(cl mqtt.Client) {
+			// From the connection, not the grant: a subscribe that fails, is refused or never
+			// answers still gets its restart after -silent.
+			c.connected.Store(time.Now().UnixNano())
 			c.event("connected", *broker)
 			tok := cl.Subscribe(*topic, 1, c.onMessage)
 			tok.Wait()
@@ -377,9 +380,12 @@ func main() {
 				c.event("subscribe_failed", err.Error())
 				return
 			}
-			c.connected.Store(time.Now().UnixNano()) // refused or not, the restart after -silent retries
 			granted := tok.(*mqtt.SubscribeToken).Result()
-			if q, ok := granted[*topic]; ok && q == 0x80 {
+			refused := false
+			for _, q := range granted { // one filter; paho may key it without a $share/ prefix
+				refused = refused || q == 0x80
+			}
+			if refused {
 				c.event("subscribe_failed", fmt.Sprintf("%s refused by the broker (0x80)", *topic))
 				return
 			}
@@ -392,8 +398,10 @@ func main() {
 	}
 	var restart atomic.Bool
 	c.rejoin = func(reason string) {
-		if !cl.IsConnectionOpen() || c.connected.Load() == 0 {
+		if cn := c.connected.Load(); !cl.IsConnectionOpen() || cn == 0 {
 			return // the connection is down and paho is reconnecting: leave it to
+		} else if time.Since(time.Unix(0, cn)) < *silent {
+			return // a connection made since the look gets its full -silent first
 		}
 		if c.backAt.Load() != 0 || time.Since(time.Unix(0, c.lastMsg.Load())) < *silent {
 			return // messages came back since the look
