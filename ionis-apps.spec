@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.28.0
+Version:        4.29.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -485,6 +485,15 @@ fi
 %systemd_postun_with_restart pota-spots.timer
 
 %changelog
+* Sat Dec 19 2026 KI7MT <ki7mt@yahoo.com> - 4.29.0-1
+- pskr-capture (#78:C14-02): when the feed has been silent for -silent (5 min) with the
+  connection up, and the connection has been up as long, it writes a "restart" event, shuts
+  down as usual (the hour's file closed and renamed) and exits 75; the unit's
+  Restart=on-failure starts a fresh client and subscription. On 2026-12-17 the broker stopped
+  delivering for 2 h 16 min with the connection up, and the capture only waited. While the
+  connection is down, paho's own reconnect is left to run. A subscription the broker refuses
+  is a "subscribe_failed" event
+
 * Sat Dec 19 2026 KI7MT <ki7mt@yahoo.com> - 4.28.0-1
 - wsprdaemon-download -refetch -consensus (#78:C3): counts each listed day on all three
   WsprDaemon servers and fetches the copy two of them agree on, from a server that agrees.
