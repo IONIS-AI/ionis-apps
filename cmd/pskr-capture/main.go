@@ -37,10 +37,11 @@
 // writes a "restart" event and exits through its normal shutdown (the hour's file closed and
 // renamed) with status 75, and systemd (Restart=on-failure) starts a fresh process: a new client,
 // a clean session, a fresh subscription. A restart needs a full -silent on the current
-// subscription too, so a connection paho has just restored is given time to deliver. The
-// silence stays open across the restart: the exiting process leaves the last message's time in
-// <capture root>/.silent-since, and the new one starts silent from it, so the outage is one
-// "silent" and one "resumed" however many restarts it takes. Exiting, rather than reconnecting the same client, is deliberate: paho warns against
+// subscription too, so a connection paho has just restored is given time to deliver. An outage
+// that outlasts a restart is read from its first "silent" to the first message after its last
+// "restart" (each new process starts unsilent); the messages' own times and sequence numbers
+// carry the gap either way. A subscription the broker refuses is a "subscribe_failed" event, and
+// the restart after -silent is its retry: a capture subscribed to nothing must not sit there. Exiting, rather than reconnecting the same client, is deliberate: paho warns against
 // reusing a client after Disconnect, and the shutdown path already drains and closes the file.
 // While the connection is down, paho's own reconnect is left to run. The feed is never quiet for
 // minutes in normal running (tens of thousands of messages a minute), so a restart costs nothing
@@ -169,35 +170,6 @@ func rejoinDue(now, last time.Time, silent bool, connected, lastRejoin time.Time
 		(lastRejoin.IsZero() || now.Sub(lastRejoin) >= after)
 }
 
-const silentSince = ".silent-since"
-
-// keepSilence records an open silence for the next process: the last message's time, in the
-// capture root, which the ingester never reads (it takes only capture-*.jsonl.gz).
-func keepSilence(dir string, last time.Time) error {
-	return os.WriteFile(filepath.Join(dir, silentSince), []byte(fmt.Sprint(last.UnixNano())), 0o644)
-}
-
-// takeSilence reads what keepSilence left: the last message's time, and whether there was one.
-// The file stays until the silence ends (endSilence), so a start that fails keeps it too.
-func takeSilence(dir string) (time.Time, bool) {
-	b, err := os.ReadFile(filepath.Join(dir, silentSince))
-	if err != nil {
-		return time.Time{}, false
-	}
-	var ns int64
-	if _, err := fmt.Sscan(string(b), &ns); err != nil || ns <= 0 {
-		return time.Time{}, false
-	}
-	return time.Unix(0, ns), true
-}
-
-// endSilence removes the kept silence once messages are back.
-func endSilence(dir string) {
-	if dir != "" {
-		os.Remove(filepath.Join(dir, silentSince))
-	}
-}
-
 // watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
 // within 10 s of the threshold; a gap that ends inside those 10 s is not recorded. "resumed"
 // names the first message back, stamped on arrival.
@@ -234,7 +206,6 @@ func (c *capture) look(now time.Time, after time.Duration) {
 		c.quiet.Store(false)
 		c.backAt.Store(0)
 		c.rejoinAt.Store(0)
-		endSilence(c.dir)
 	}
 	if ev != "" {
 		c.event(ev, d)
@@ -381,10 +352,6 @@ func main() {
 	}
 	c := &capture{dir: dir, rotate: *rotate, lines: make(chan record, *buf)}
 	c.lastMsg.Store(time.Now().UnixNano())
-	if last, ok := takeSilence(dir); ok { // restarted in a silence: it is still open
-		c.lastMsg.Store(last.UnixNano())
-		c.quiet.Store(true)
-	}
 	log.Printf("pskr-capture v%s  broker %s  topic %s  -> %s", Version, *broker, *topic, dir)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -397,11 +364,11 @@ func main() {
 		SetClientID(fmt.Sprintf("ionis-capture-%s-%d", host, os.Getpid())).
 		SetTLSConfig(&tls.Config{ServerName: "mqtt.pskreporter.info", MinVersion: tls.VersionTLS12}).
 		SetAutoReconnect(true).SetCleanSession(true).
-		SetConnectionLostHandler(func(_ mqtt.Client, err error) {
-			c.connected.Store(0) // no subscription until the next is granted
-			c.event("connection_lost", err.Error())
+		SetConnectionLostHandler(func(_ mqtt.Client, err error) { c.event("connection_lost", err.Error()) }).
+		SetReconnectingHandler(func(_ mqtt.Client, _ *mqtt.ClientOptions) {
+			c.connected.Store(0) // before each attempt: no subscription until the next is granted
+			c.event("reconnecting", "")
 		}).
-		SetReconnectingHandler(func(_ mqtt.Client, _ *mqtt.ClientOptions) { c.event("reconnecting", "") }).
 		SetOnConnectHandler(func(cl mqtt.Client) {
 			c.event("connected", *broker)
 			tok := cl.Subscribe(*topic, 1, c.onMessage)
@@ -410,8 +377,13 @@ func main() {
 				c.event("subscribe_failed", err.Error())
 				return
 			}
-			c.connected.Store(time.Now().UnixNano())
-			c.event("subscribed", fmt.Sprintf("%s granted %v", *topic, tok.(*mqtt.SubscribeToken).Result()))
+			c.connected.Store(time.Now().UnixNano()) // refused or not, the restart after -silent retries
+			granted := tok.(*mqtt.SubscribeToken).Result()
+			if q, ok := granted[*topic]; ok && q == 0x80 {
+				c.event("subscribe_failed", fmt.Sprintf("%s refused by the broker (0x80)", *topic))
+				return
+			}
+			c.event("subscribed", fmt.Sprintf("%s granted %v", *topic, granted))
 		})
 	cl := mqtt.NewClient(opts)
 	if t := cl.Connect(); t.Wait() && t.Error() != nil {
@@ -427,9 +399,6 @@ func main() {
 			return // messages came back since the look
 		}
 		c.event("restart", reason+"; connected but nothing arrives: exiting for a fresh client")
-		if err := keepSilence(dir, time.Unix(0, c.lastMsg.Load())); err != nil {
-			c.event("restart", "could not keep the silence for the next process: "+err.Error())
-		}
 		restart.Store(true)
 		cancel()
 	}
