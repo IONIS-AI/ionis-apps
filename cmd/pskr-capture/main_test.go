@@ -99,28 +99,36 @@ func TestQuiet(t *testing.T) {
 	}
 }
 
-// A rejoin is due once silent for the threshold, then again each threshold until messages return.
+// A rejoin is due once silent for the threshold on a subscription up as long, then again each
+// threshold until messages return.
 func TestRejoinDue(t *testing.T) {
 	t0 := time.Date(2026, 12, 17, 16, 39, 48, 0, time.UTC)
 	after := 5 * time.Minute
 	cases := []struct {
 		now        time.Duration
 		silent     bool
+		connected  time.Duration // -1: no subscription yet
 		lastRejoin time.Duration // -1: none
 		want       bool
 	}{
-		{5 * time.Minute, false, -1, false},             // not marked silent yet
-		{5*time.Minute + 2*time.Second, true, -1, true}, // first rejoin
-		{7 * time.Minute, true, 5 * time.Minute, false}, // too soon after the last
-		{10 * time.Minute, true, 5 * time.Minute, true}, // again after the threshold
-		{4 * time.Minute, true, -1, false},              // silent flag but a message under the threshold ago
+		{5 * time.Minute, false, -time.Hour, -1, false},             // not marked silent yet
+		{5*time.Minute + 2*time.Second, true, -time.Hour, -1, true}, // first rejoin
+		{7 * time.Minute, true, -time.Hour, 5 * time.Minute, false}, // too soon after the last
+		{10 * time.Minute, true, -time.Hour, 5 * time.Minute, true}, // again after the threshold
+		{4 * time.Minute, true, -time.Hour, -1, false},              // a message under the threshold ago
+		{6 * time.Minute, true, 4 * time.Minute, -1, false},         // subscription restored 2 min ago
+		{9 * time.Minute, true, 4 * time.Minute, -1, true},          // ... and silent 5 min on it
+		{9 * time.Minute, true, -1, -1, false},                      // never subscribed
 	}
 	for _, c := range cases {
-		var lr time.Time
+		var lr, cn time.Time
 		if c.lastRejoin >= 0 {
 			lr = t0.Add(c.lastRejoin)
 		}
-		if got := rejoinDue(t0.Add(c.now), t0, c.silent, lr, after); got != c.want {
+		if c.connected != -1 {
+			cn = t0.Add(c.connected)
+		}
+		if got := rejoinDue(t0.Add(c.now), t0, c.silent, cn, lr, after); got != c.want {
 			t.Errorf("%+v: got %v, want %v", c, got, c.want)
 		}
 	}
@@ -133,6 +141,7 @@ func TestLookRejoinsWhileSilent(t *testing.T) {
 	after := 5 * time.Minute
 	c := &capture{lines: make(chan record, 100)}
 	c.lastMsg.Store(t0.UnixNano())
+	c.connected.Store(t0.Add(-time.Hour).UnixNano())
 	calls := make(chan string, 10)
 	c.rejoin = func(reason string) { calls <- reason }
 	wait := func(want bool, when string) {
@@ -168,5 +177,24 @@ func TestLookRejoinsWhileSilent(t *testing.T) {
 	wait(false, "after messages return")
 	if ev := <-c.lines; ev.Event != "resumed" {
 		t.Fatalf("event %q, want resumed", ev.Event)
+	}
+}
+
+// The silence left by a restarting process is read once by the next, and is the same time.
+func TestSilenceKeptAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	if _, ok := takeSilence(dir); ok {
+		t.Fatal("silence found where none was kept")
+	}
+	last := time.Date(2026, 12, 17, 16, 39, 48, 854794543, time.UTC)
+	if err := keepSilence(dir, last); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := takeSilence(dir)
+	if !ok || !got.Equal(last) {
+		t.Fatalf("took %v %v, want %v", got, ok, last)
+	}
+	if _, ok := takeSilence(dir); ok {
+		t.Fatal("silence taken twice")
 	}
 }

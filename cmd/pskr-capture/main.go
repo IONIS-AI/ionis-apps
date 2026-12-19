@@ -36,8 +36,11 @@
 // Reporter's sequence advanced 3.8 million. Now, silent for -silent with the connection up, it
 // writes a "restart" event and exits through its normal shutdown (the hour's file closed and
 // renamed) with status 75, and systemd (Restart=on-failure) starts a fresh process: a new client,
-// a clean session, a fresh subscription. A new process that hears nothing for -silent does the
-// same. Exiting, rather than reconnecting the same client, is deliberate: paho warns against
+// a clean session, a fresh subscription. A restart needs a full -silent on the current
+// subscription too, so a connection paho has just restored is given time to deliver. The
+// silence stays open across the restart: the exiting process leaves the last message's time in
+// <capture root>/.silent-since, and the new one starts silent from it, so the outage is one
+// "silent" and one "resumed" however many restarts it takes. Exiting, rather than reconnecting the same client, is deliberate: paho warns against
 // reusing a client after Disconnect, and the shutdown path already drains and closes the file.
 // While the connection is down, paho's own reconnect is left to run. The feed is never quiet for
 // minutes in normal running (tens of thousands of messages a minute), so a restart costs nothing
@@ -96,6 +99,7 @@ type capture struct {
 	// rejoin gets a fresh connection (main: a restart); nil in tests that don't use it.
 	rejoin    func(reason string)
 	rejoinAt  atomic.Int64 // unix nanoseconds of the last rejoin started, 0 for none
+	connected atomic.Int64 // unix nanoseconds the current subscription was granted, 0 for none
 	rejoining atomic.Bool  // a rejoin is running
 	stats     struct{ received, written, dropped, events atomic.Int64 }
 
@@ -157,10 +161,36 @@ func quiet(now, last time.Time, silent bool, back time.Time, after time.Duration
 	return "", ""
 }
 
-// rejoinDue says whether to drop the connection and connect again: the feed has been silent for
-// at least after, and the last rejoin (zero: none) was at least after ago.
-func rejoinDue(now, last time.Time, silent bool, lastRejoin time.Time, after time.Duration) bool {
-	return silent && now.Sub(last) >= after && (lastRejoin.IsZero() || now.Sub(lastRejoin) >= after)
+// rejoinDue says whether to get a fresh connection: the feed has been silent for at least after,
+// the current subscription (zero: none yet) has been up at least after, and the last rejoin
+// (zero: none) was at least after ago.
+func rejoinDue(now, last time.Time, silent bool, connected, lastRejoin time.Time, after time.Duration) bool {
+	return silent && now.Sub(last) >= after && !connected.IsZero() && now.Sub(connected) >= after &&
+		(lastRejoin.IsZero() || now.Sub(lastRejoin) >= after)
+}
+
+const silentSince = ".silent-since"
+
+// keepSilence records an open silence for the next process: the last message's time, in the
+// capture root, which the ingester never reads (it takes only capture-*.jsonl.gz).
+func keepSilence(dir string, last time.Time) error {
+	return os.WriteFile(filepath.Join(dir, silentSince), []byte(fmt.Sprint(last.UnixNano())), 0o644)
+}
+
+// takeSilence reads and removes what keepSilence left: the last message's time, and whether
+// there was one.
+func takeSilence(dir string) (time.Time, bool) {
+	p := filepath.Join(dir, silentSince)
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return time.Time{}, false
+	}
+	os.Remove(p)
+	var ns int64
+	if _, err := fmt.Sscan(string(b), &ns); err != nil || ns <= 0 {
+		return time.Time{}, false
+	}
+	return time.Unix(0, ns), true
 }
 
 // watch writes the silence events until ctx ends. It looks every 10 s, so "silent" is written
@@ -203,12 +233,15 @@ func (c *capture) look(now time.Time, after time.Duration) {
 	if ev != "" {
 		c.event(ev, d)
 	}
-	var lastRejoin time.Time
+	var lastRejoin, connected time.Time
 	if r := c.rejoinAt.Load(); r != 0 {
 		lastRejoin = time.Unix(0, r)
 	}
+	if t := c.connected.Load(); t != 0 {
+		connected = time.Unix(0, t)
+	}
 	// backAt: a message that came during this look (the silent case above) is a return, not a rejoin.
-	if c.rejoin != nil && c.backAt.Load() == 0 && rejoinDue(now, last, c.quiet.Load(), lastRejoin, after) &&
+	if c.rejoin != nil && c.backAt.Load() == 0 && rejoinDue(now, last, c.quiet.Load(), connected, lastRejoin, after) &&
 		c.rejoining.CompareAndSwap(false, true) {
 		c.rejoinAt.Store(now.UnixNano())
 		reason := fmt.Sprintf("no message since %s", last.UTC().Format(time.RFC3339Nano))
@@ -342,6 +375,10 @@ func main() {
 	}
 	c := &capture{dir: dir, rotate: *rotate, lines: make(chan record, *buf)}
 	c.lastMsg.Store(time.Now().UnixNano())
+	if last, ok := takeSilence(dir); ok { // restarted in a silence: it is still open
+		c.lastMsg.Store(last.UnixNano())
+		c.quiet.Store(true)
+	}
 	log.Printf("pskr-capture v%s  broker %s  topic %s  -> %s", Version, *broker, *topic, dir)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -364,6 +401,7 @@ func main() {
 				c.event("subscribe_failed", err.Error())
 				return
 			}
+			c.connected.Store(time.Now().UnixNano())
 			c.event("subscribed", fmt.Sprintf("%s granted %v", *topic, tok.(*mqtt.SubscribeToken).Result()))
 		})
 	cl := mqtt.NewClient(opts)
@@ -377,6 +415,9 @@ func main() {
 			return // the connection is down and paho is reconnecting: leave it to
 		}
 		c.event("restart", reason+"; connected but nothing arrives: exiting for a fresh client")
+		if err := keepSilence(dir, time.Unix(0, c.lastMsg.Load())); err != nil {
+			c.event("restart", "could not keep the silence for the next process: "+err.Error())
+		}
 		restart.Store(true)
 		cancel()
 	}
