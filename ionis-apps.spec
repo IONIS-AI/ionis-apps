@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.29.0
+Version:        4.30.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -450,6 +450,14 @@ fi
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
 %changelog
+* Wed Dec 23 2026 KI7MT <ki7mt@yahoo.com> - 4.30.0-1
+- POTA collection retired (#106): pota-spots and the ionis-apps-pota subpackage are gone,
+  with their units, preset line and the IONIS_POTA_DATA_DIR setting. The meta package
+  Obsoletes ionis-apps-pota, so this upgrade removes it; on 4.29.0 a dnf remove of it would
+  have taken ionis-apps and every subpackage with it. pota.spots was exported to
+  /mnt/pota-data/archive and dropped. An upgraded host keeps its paths.conf (noreplace):
+  the IONIS_POTA_DATA_DIR line stays until fleet-ops ionis-raw-layer.yml removes it
+
 * Sat Dec 19 2026 KI7MT <ki7mt@yahoo.com> - 4.29.0-1
 - pskr-capture (#78:C14-02): when the feed has been silent for -silent (5 min) with the
   connection up, and the connection has been up as long, it writes a "restart" event, shuts
