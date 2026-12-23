@@ -77,7 +77,6 @@ func TestHTTPSClient(t *testing.T) {
 // client, are the named exceptions.
 func TestNoUnguardedClients(t *testing.T) {
 	allowed := map[string]bool{
-		"cmd/pota-spots/main.go":          true, // refuses every redirect
 		"cmd/wsprdaemon-download/main.go": true, // refuses every redirect
 		"cmd/wsprdaemon-ingest/main.go":   true, // loopback ClickHouse only, refuses redirects
 		"internal/common/httpsclient.go":  true, // the one place a client is built
