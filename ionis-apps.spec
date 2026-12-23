@@ -31,7 +31,8 @@ Requires:       %{name}-wspr = %{version}-%{release}
 Requires:       %{name}-solar = %{version}-%{release}
 Requires:       %{name}-contest = %{version}-%{release}
 Requires:       %{name}-pskr = %{version}-%{release}
-Requires:       %{name}-pota = %{version}-%{release}
+# POTA collection was retired (not needed for IONIS-AI): an upgrade removes the old subpackage.
+Obsoletes:      %{name}-pota < %{version}-%{release}
 
 %description
 High-performance Go applications for IONIS WSPR (Weak Signal
@@ -121,15 +122,6 @@ PSK Reporter data collection and ingestion tools:
                    Writes gzip JSONL to disk with hourly rotation.
                    Forward-only collection from mqtt.pskreporter.info.
 
-%package pota
-Summary:        Parks on the Air spot collector
-Requires:       %{name} = %{version}-%{release}
-%{?systemd_requires}
-
-%description pota
-Polls the Parks on the Air activator spot feed every two minutes and
-inserts spot frequencies, bands and modes into ClickHouse pota.spots.
-
 %prep
 %autosetup -n %{name}-%{version}
 
@@ -205,8 +197,6 @@ install -p -m 0644 systemd/rbn-ingest.timer               %{buildroot}%{_unitdir
 install -p -m 0644 systemd/pskr-capture.service           %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pskr-capture-ingest.service    %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/pskr-capture-ingest.timer      %{buildroot}%{_unitdir}/
-install -p -m 0644 systemd/pota-spots.service            %{buildroot}%{_unitdir}/
-install -p -m 0644 systemd/pota-spots.timer              %{buildroot}%{_unitdir}/
 
 %files
 %config(noreplace) %{_sysconfdir}/%{name}/paths.conf
@@ -458,31 +448,6 @@ fi
 
 %postun pskr
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
-
-%files pota
-%{_bindir}/pota-spots
-%{_unitdir}/pota-spots.service
-%{_unitdir}/pota-spots.timer
-
-%pre pota
-# A first install: %%posttrans applies the presets (see %%posttrans wspr).
-[ $1 -eq 1 ] && touch /run/ionis-apps-pota-fresh || :
-
-%post pota
-%systemd_post pota-spots.timer
-
-%posttrans pota
-if [ -e /run/ionis-apps-pota-fresh ]; then
-    systemctl daemon-reload >/dev/null 2>&1 || :
-    systemctl preset pota-spots.timer >/dev/null 2>&1 || :
-    rm -f /run/ionis-apps-pota-fresh
-fi
-
-%preun pota
-%systemd_preun pota-spots.timer
-
-%postun pota
-%systemd_postun_with_restart pota-spots.timer
 
 %changelog
 * Sat Dec 19 2026 KI7MT <ki7mt@yahoo.com> - 4.29.0-1
