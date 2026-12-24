@@ -80,6 +80,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	b, _ = json.Marshal(map[string]any{"file": "noaa_kp_index.json", "url": "https://swpc/kp", "sha256": shaOf(kp),
 		"received_at": "2026-12-11T06:45:04.123Z", "collector": "solar-download", "etag": "e1"})
 	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.meta.json"), b)
+	putB(t, filepath.Join(solar, "history/false-zeros-20261216T075343Z/dscovr.parquet"), []byte("PAR1 before the repair\n"))
 	putB(t, filepath.Join(solar, "live-history/2026/12/23/193013-goes_xray_flux.json.gz"), gz(t, []byte("xray\n")))
 	xr := []byte("xray now\n")
 	putB(t, filepath.Join(solar, "goes_xray_flux.json"), xr)
@@ -175,6 +176,7 @@ func TestInventoryDecides(t *testing.T) {
 	if l := want("rbn-data/2009/link", "link", "none"); l.sha != "" {
 		t.Errorf("link was read: %s", l.sha)
 	}
+	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/dscovr.parquet")
 	want("state-solar_versions/solar_kp_versions.parquet", "state", "state/solar_versions/version=1/solar_kp_versions.parquet")
 }
 

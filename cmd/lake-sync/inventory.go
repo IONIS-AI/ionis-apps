@@ -202,7 +202,10 @@ func classify(e *entry, r roots) {
 		}
 	case func() bool { _, ok := under(r.solar); return ok }():
 		rel, _ := under(r.solar)
-		if !strings.Contains(rel, "/") && safeName.MatchString(rel) && !operFile.MatchString(rel) {
+		if strings.HasPrefix(rel, "history/false-zeros-") && strings.Count(rel, "/") == 2 {
+			// solar.dscovr's rows as they were before the C6 repair restored their NULLs: ours, not refetchable
+			e.kind, e.stateOf, e.name = "state", "dscovr_false_zeros", filepath.Base(rel)
+		} else if !strings.Contains(rel, "/") && safeName.MatchString(rel) && !operFile.MatchString(rel) {
 			raw("solar", map[string]any{"file": rel}, "file="+rel, rel)
 		} else if m := stampGz.FindStringSubmatch(rel); m != nil {
 			raw("solar", map[string]any{"file": m[6]}, "file="+m[6], m[6])
@@ -301,7 +304,9 @@ func hashEntry(e *entry) error {
 	return err
 }
 
-func recKey(source, partDir, name, sha string) string { return source + "|" + partDir + "|" + name + "|" + sha }
+func recKey(source, partDir, name, sha string) string {
+	return source + "|" + partDir + "|" + name + "|" + sha
+}
 
 // parseTime reads a record's fetch time and how fine it is.
 func parseTime(s string) (time.Time, string, bool) {
@@ -372,9 +377,9 @@ func records(es []*entry, r roots) (map[string]fetchRec, []string) {
 		case strings.HasSuffix(b, ".fetch.json") || strings.HasSuffix(b, ".fetch.json.kept"):
 			var rec struct {
 				File, Table, Day, Server, Query, SHA256, Downloader string
-				ServerDisplayName                               string `json:"server_display_name"`
-				FetchedAt                                       string `json:"fetched_at"`
-				Rows                                            *int64
+				ServerDisplayName                                   string `json:"server_display_name"`
+				FetchedAt                                           string `json:"fetched_at"`
+				Rows                                                *int64
 			}
 			if !readJSON(e.abs, &rec, &problems) {
 				continue
