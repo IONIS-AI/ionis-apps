@@ -20,7 +20,8 @@
 //
 // The inventory (inventory.parquet, inventory-summary.md, SHA256SUMS last) is written to
 // manifests/opening-<date>/ only when every file was listed and every copy made: it certifies what
-// the lake opened with. With -dry-run nothing is copied and the inventory goes to -out.
+// the lake opened with, and is made once per lake. Any problem in listing the files means nothing is
+// copied; the inventory then goes to -out, as it does with -dry-run, for the problems to be fixed.
 package main
 
 import (
@@ -64,6 +65,7 @@ type entry struct {
 	name    string // the file's name in the lake
 	gz      bool   // stored gzipped by us: the fetch is the content
 	meta    bool   // solar history: the fetch's record is the .meta.json beside it
+	writes  bool   // its collector writes receipts (since 4.31.0)
 	cBytes  int64  // the fetch's size and SHA-256 (the content, for gz)
 	cSHA    string
 	status  string // ok or quarantined
@@ -125,7 +127,10 @@ var (
 	refetchDay = regexp.MustCompile(`^wspr-live-(refetch|quarantine)-(\d{4}-\d{2}-\d{2})/(?:[a-z]+/)?(\d{4})/(\d{2})/(\d{2})\.jsonl\.gz$`)
 	stampGz    = regexp.MustCompile(`^(history|live-history|dscovr-rtsw)/(\d{4})/(\d{2})/(\d{2})/(\d{6})-(?:\d+-)?([A-Za-z0-9][A-Za-z0-9._-]*?)(?:-\d+)?\.gz$`)
 	asServed   = regexp.MustCompile(`^(?:dscovr/[a-z0-9]+|goes-xrs/goes\d+)/\d{4}/\d{2}/([A-Za-z0-9][A-Za-z0-9._-]*\.nc(?:\.gz)?)$`)
-	operFile   = regexp.MustCompile(`(\.log|\.sh|\.days|\.lock|\.etag|\.partial)$|(^|/)\.[^/]*lock$`)
+	operFile   = regexp.MustCompile(`(\.log|\.sh|\.days|\.lock|\.etag|\.partial|\.tmp)$|(^|/)\.[^/]*lock$|(^|/)\.partial-`)
+	falseZeros = regexp.MustCompile(`^(?:dscovr-rtsw/)?history/false-zeros-[^/]+/[^/]+$`)
+	wdExtract  = regexp.MustCompile(`^spots-minute-0-9/((\d{4})-(\d{2})-(\d{2})\.parquet)$`)
+	wsprnetTSV = regexp.MustCompile(`^wsprspots-(\d{4})-(\d{2})\.csv\.gz$`)
 )
 
 // classify decides what one file is, from where it is.
@@ -159,10 +164,19 @@ func classify(e *entry, r roots) {
 			strings.HasSuffix(b, ".fetch.json") || strings.HasSuffix(b, ".fetch.json.kept") || strings.HasSuffix(b, ".provenance.json")
 	}
 	raw := func(source string, part map[string]any, partDir, name string) {
-		e.kind, e.source, e.part, e.partDir, e.name = "raw", source, part, partDir, name
+		e.kind, e.source, e.part, e.partDir, e.name, e.writes = "raw", source, part, partDir, name, true
+	}
+	extract := func(m []string) { // scripts/wsprdaemon-backfill.sh's minutes 0-9, from WsprDaemon's server
+		p, d := ymd(m[2], m[3], m[4])
+		p["table"] = "spots_minute_0_9"
+		raw("wsprdaemon", p, "table=spots_minute_0_9/"+d, m[1])
+		e.writes = false
+		e.origin = receipt.Origin{URL: "https://wsprdaemon.org",
+			Query: "SELECT * FROM wsprdaemon.spots WHERE toMinute(time) < 10 (one UTC day, FORMAT Parquet)"}
+		e.collector = "scripts/wsprdaemon-backfill.sh"
 	}
 	for dir, set := range r.states {
-		if rel, ok := under(dir); ok && !strings.Contains(rel, "/") {
+		if rel, ok := under(dir); ok {
 			e.kind, e.stateOf, e.name = "state", set, rel
 			return
 		}
@@ -189,6 +203,8 @@ func classify(e *entry, r roots) {
 			p, d := ymd(m[3], m[4], m[5])
 			p["table"] = m[1]
 			raw("wsprdaemon", p, "table="+m[1]+"/"+d, m[2])
+		} else if m := wdExtract.FindStringSubmatch(rel); m != nil {
+			extract(m)
 		} else if m := wdKept.FindStringSubmatch(rel); m != nil {
 			p, d := ymd(m[3], m[4], m[5])
 			p["table"] = m[1]
@@ -202,15 +218,24 @@ func classify(e *entry, r roots) {
 		}
 	case func() bool { _, ok := under(r.solar); return ok }():
 		rel, _ := under(r.solar)
-		if strings.HasPrefix(rel, "history/false-zeros-") && strings.Count(rel, "/") == 2 {
+		if falseZeros.MatchString(rel) {
 			// solar.dscovr's rows as they were before the C6 repair restored their NULLs: ours, not refetchable
 			e.kind, e.stateOf, e.name = "state", "dscovr_false_zeros", filepath.Base(rel)
-		} else if !strings.Contains(rel, "/") && safeName.MatchString(rel) && !operFile.MatchString(rel) {
+		} else if isReceipt(rel) {
+			e.kind = "receipt"
+		} else if isRecord(rel) {
+			e.kind = "record"
+		} else if operFile.MatchString(rel) {
+			e.kind = "operational"
+		} else if rel == "live_conditions.json" {
+			e.kind = "derived" // solar-live-update's, computed here from the feeds it keeps in live-history/
+		} else if !strings.Contains(rel, "/") && safeName.MatchString(rel) {
 			raw("solar", map[string]any{"file": rel}, "file="+rel, rel)
 		} else if m := stampGz.FindStringSubmatch(rel); m != nil {
 			raw("solar", map[string]any{"file": m[6]}, "file="+m[6], m[6])
 			e.gz, e.meta = true, m[1] == "history"
-			if !e.meta { // history's time is in its .meta.json; these have only the name's
+			e.writes = e.meta // live-history and dscovr-rtsw come from collectors that write no receipt
+			if !e.meta {      // history's time is in its .meta.json; these have only the name's
 				t, err := time.Parse("20060102150405", m[2]+m[3]+m[4]+m[5])
 				if err == nil {
 					e.fetched, e.precision = &t, "second"
@@ -219,6 +244,7 @@ func classify(e *entry, r roots) {
 			}
 		} else if m := asServed.FindStringSubmatch(rel); m != nil {
 			raw("solar", map[string]any{"file": m[1]}, "file="+m[1], m[1])
+			e.writes = false // goes-xrs-download and dscovr-archive-download write no receipt
 		} else if isReceipt(rel) {
 			e.kind = "receipt"
 		} else if isRecord(rel) {
@@ -233,16 +259,12 @@ func classify(e *entry, r roots) {
 		} else if m := refetchDay.FindStringSubmatch(rel); m != nil {
 			p, d := ymd(m[3], m[4], m[5])
 			raw("wspr.live", p, d, m[5]+".jsonl.gz")
+			e.writes = false // a one-off refetch's folder, not the collector's spool
 			if m[1] == "quarantine" {
 				e.status, e.reason = "quarantined", "set aside in wspr-live-quarantine-"+m[2]+" when it was refetched"
 			}
 		} else if m := extractDay.FindStringSubmatch(rel); m != nil {
-			p, d := ymd(m[2], m[3], m[4])
-			p["table"] = "spots_minute_0_9"
-			raw("wsprdaemon", p, "table=spots_minute_0_9/"+d, m[1])
-			e.origin = receipt.Origin{URL: "https://wsprdaemon.org",
-				Query: "SELECT * FROM wsprdaemon.spots WHERE toMinute(time) < 10 (one UTC day, FORMAT Parquet)"}
-			e.collector = "scripts/wsprdaemon-backfill.sh"
+			extract(m)
 		} else if strings.HasPrefix(rel, "wspr-bronze-export-") && strings.Count(rel, "/") == 1 {
 			e.kind, e.stateOf, e.name = "state", "wspr_bronze_export", filepath.Base(rel)
 		} else if isReceipt(rel) {
@@ -364,7 +386,9 @@ func records(es []*entry, r roots) (map[string]fetchRec, []string) {
 					continue
 				}
 				fr := fetchRec{at: t, precision: p, origin: receipt.Origin{URL: c[4]}}
-				if strings.HasSuffix(c[0], ".jsonl.gz") { // wspr.live: <dir> is YYYY/MM
+				if m := wsprnetTSV.FindStringSubmatch(c[0]); m != nil {
+					add(recKey("wsprnet", "year="+m[1]+"/month="+m[2], c[0], c[2]), fr)
+				} else if strings.HasSuffix(c[0], ".jsonl.gz") { // wspr.live: <dir> is YYYY/MM
 					m := filepath.Base(dir)
 					y := filepath.Base(filepath.Dir(dir))
 					d := strings.TrimSuffix(c[0], ".jsonl.gz")
@@ -417,10 +441,20 @@ func solarMeta(e *entry, problems *[]string) {
 		LastModified                       string `json:"last_modified"`
 	}
 	meta := strings.TrimSuffix(e.abs, ".gz") + ".meta.json"
-	if _, err := os.Lstat(meta); err != nil {
+	fi, err := os.Lstat(meta)
+	if err != nil {
 		return
 	}
-	if !readJSON(meta, &rec, problems) || rec.SHA256 != e.cSHA {
+	if !fi.Mode().IsRegular() {
+		*problems = append(*problems, meta+": not a regular file: not read")
+		return
+	}
+	if !readJSON(meta, &rec, problems) {
+		return
+	}
+	if rec.SHA256 != e.cSHA {
+		e.result = "refused: its record names other bytes"
+		*problems = append(*problems, fmt.Sprintf("%s: its .meta.json names sha256 %s, the file holds %s", e.abs, rec.SHA256, e.cSHA))
 		return
 	}
 	at := rec.ReceivedAt
@@ -438,35 +472,43 @@ func solarMeta(e *entry, problems *[]string) {
 	}
 }
 
-// spoolReceipts indexes the receipts the collectors wrote: those fetches are the hourly sync's.
-func spoolReceipts(es []*entry, problems *[]string) map[string]string {
-	idx := map[string]string{}
-	for _, e := range es {
-		if e.kind != "receipt" || !strings.HasSuffix(e.abs, ".receipt.json") {
-			continue
-		}
-		var r receipt.Receipt
-		if !readJSON(e.abs, &r, problems) {
-			continue
-		}
-		var s source
-		for _, c := range sources("x", "x", "x") {
-			if c.name == r.Source {
-				s = c
+// receiptedAs is a fetch a collector's receipt names: the hourly sync's to copy.
+type receiptedAs struct{ target, rev, precision string }
+
+// spoolReceipts indexes the receipts the collectors wrote, checked as the hourly sync checks them; a
+// receipt it would refuse is a problem, not a fetch left to it. since is when each source's receipts begin.
+func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receiptedAs, map[string]time.Time) {
+	idx, since := map[string]receiptedAs{}, map[string]time.Time{}
+	for _, s := range sources(rt.live, rt.data, rt.solar) {
+		dir := filepath.Join(s.spool, "receipts") + string(filepath.Separator)
+		for _, e := range es {
+			if e.kind != "receipt" || !strings.HasPrefix(e.abs, dir) || !strings.HasSuffix(e.abs, ".receipt.json") ||
+				!strings.Contains(filepath.Base(e.abs), "."+s.name+".") {
+				continue
+			}
+			var r receipt.Receipt
+			if !readJSON(e.abs, &r, problems) {
+				continue
+			}
+			bad := r.ReceiptVersion != receipt.Version || r.Source != s.name || !revFolder.MatchString(r.Rev) || len(r.Files) == 0
+			pd, err := s.part(r.Partition)
+			for _, f := range r.Files {
+				bad = bad || !safeName.MatchString(f.Name) || f.Name == "_receipt.json" || len(f.SHA256) != 64
+			}
+			if bad || err != nil {
+				*problems = append(*problems, e.abs+": a receipt the hourly sync would refuse")
+				continue
+			}
+			t, _ := time.Parse(receipt.RevLayout, r.Rev)
+			if old, ok := since[s.name]; !ok || t.Before(old) {
+				since[s.name] = t
+			}
+			for _, f := range r.Files {
+				idx[recKey(r.Source, pd, f.Name, f.SHA256)] = receiptedAs{"raw/" + r.Source + "/" + pd + "/rev=" + r.Rev + "/" + f.Name, r.Rev, r.FetchedAtPrecision}
 			}
 		}
-		if s.part == nil {
-			continue
-		}
-		pd, err := s.part(r.Partition)
-		if err != nil {
-			continue
-		}
-		for _, f := range r.Files {
-			idx[recKey(r.Source, pd, f.Name, f.SHA256)] = "raw/" + r.Source + "/" + pd + "/rev=" + r.Rev + "/" + f.Name
-		}
 	}
-	return idx
+	return idx, since
 }
 
 // walk lists every file under each spool. An unreadable folder is a problem: the inventory would
@@ -538,7 +580,7 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 
 	idx, p := records(es, r)
 	problems = append(problems, p...)
-	rcpts := spoolReceipts(es, &problems)
+	rcpts, since := spoolReceipts(es, r, &problems)
 	etags := map[string]string{}
 	for _, e := range es {
 		if e.kind == "record" && strings.HasSuffix(e.abs, ".etag") {
@@ -593,8 +635,15 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 			return a.abs < b.abs
 		})
 		c := g[0]
-		if t, ok := rcpts[k]; ok {
-			c.result, c.target = "receipted: the hourly sync copies it", t
+		if sy, ok := rcpts[k]; ok {
+			c.result, c.target, c.rev, c.precision = "receipted: the hourly sync copies it", sy.target, sy.rev, sy.precision
+		} else if st, ok := since[c.source]; ok && c.writes && c.fetched != nil && !c.fetched.Before(st) {
+			// fetched since this collector began writing receipts, yet without one: the collector
+			// retries it, and a revision the inventory made would conflict with the one it writes
+			c.result = "refused: fetched after receipts began, but no receipt"
+			problems = append(problems, c.abs+": fetched "+c.fetched.Format(time.RFC3339)+", after its collector's receipts began, with no receipt")
+		} else if c.result != "" {
+			// refused already (a record that names other bytes)
 		} else {
 			if c.fetched != nil {
 				c.rev = c.fetched.UTC().Format(receipt.RevLayout)
@@ -620,7 +669,7 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 		case e.target == "" && e.kind != "raw":
 			e.target = "none (" + map[string]string{"unmapped": "not yet mapped", "record": "a record: in the receipt",
 				"receipt": "a receipt: the hourly sync's", "operational": "operational", "link": "a link, not followed",
-				"other": "not a regular file"}[e.kind] + ")"
+				"other": "not a regular file", "derived": "made here from kept fetches"}[e.kind] + ")"
 		}
 	}
 	return es, problems
@@ -820,14 +869,14 @@ func opening(lake, date, out string, spools map[string]string, r roots, workers 
 	}
 	manDir := filepath.Join(lake, "manifests", "opening-"+date)
 	if !dry {
-		if _, err := os.Lstat(filepath.Join(manDir, "SHA256SUMS")); err == nil {
-			return fmt.Errorf("%s is written already: the opening inventory is made once", manDir)
+		if m, _ := filepath.Glob(filepath.Join(lake, "manifests", "opening-*", "SHA256SUMS")); len(m) > 0 {
+			return fmt.Errorf("%s is written already: the opening inventory is made once", filepath.Dir(m[0]))
 		}
 	}
 	es, problems := inventory(spools, r, date, workers)
 	log.Printf("%d files listed, %d problems", len(es), len(problems))
-	if !dry {
-		problems = append(problems, copyAll(lake, es)...)
+	if !dry && len(problems) == 0 { // nothing is copied from an inventory that is already not right
+		problems = copyAll(lake, es)
 	}
 	sum := summary(es, date, problems)
 	if dry || len(problems) > 0 {

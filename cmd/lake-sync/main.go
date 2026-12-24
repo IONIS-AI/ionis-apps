@@ -529,6 +529,9 @@ func main() {
 		log.Fatal(err)
 	}
 	checkMount = !*unmounted
+	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry) {
+		log.Fatal("-spools, -state, -out and -dry-run are -opening's: nothing done")
+	}
 	if *openingF != "" {
 		pairs := func(s string) (map[string]string, error) {
 			m := map[string]string{}
@@ -554,8 +557,20 @@ func main() {
 		}
 		r := roots{live: os.Getenv("IONIS_WSPR_LIVE_DIR"), data: os.Getenv("IONIS_WSPR_DATA_DIR"),
 			solar: os.Getenv("IONIS_SOLAR_DATA_DIR"), states: map[string]string{}}
-		if r.data != "" {
-			r.wd = filepath.Join(r.data, "wsprdaemon")
+		if r.live == "" || r.data == "" || r.solar == "" {
+			log.Fatal("-opening needs IONIS_WSPR_LIVE_DIR, IONIS_WSPR_DATA_DIR and IONIS_SOLAR_DATA_DIR: without them every fetch would be unmapped")
+		}
+		r.wd = filepath.Join(r.data, "wsprdaemon")
+		for _, d := range []string{r.live, r.data, r.solar} {
+			in := false
+			for _, sp := range spools {
+				if rel, err := filepath.Rel(sp, d); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+					in = true
+				}
+			}
+			if !in {
+				log.Fatalf("%s is in none of -spools: its fetches would not be listed", d)
+			}
 		}
 		for name, dir := range states {
 			r.states[dir] = name

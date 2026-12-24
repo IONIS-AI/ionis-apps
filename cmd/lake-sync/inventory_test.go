@@ -81,6 +81,16 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 		"received_at": "2026-12-11T06:45:04.123Z", "collector": "solar-download", "etag": "e1"})
 	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.meta.json"), b)
 	putB(t, filepath.Join(solar, "history/false-zeros-20261216T075343Z/dscovr.parquet"), []byte("PAR1 before the repair\n"))
+	putB(t, filepath.Join(solar, "dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json"), []byte("{}\n"))
+	putB(t, filepath.Join(solar, "live_conditions.json"), []byte("{}\n"))
+	putB(t, filepath.Join(solar, "README.md"), []byte("readme\n"))
+	putB(t, filepath.Join(solar, "noaa_kp_index.json.tmp"), []byte("partial\n"))
+	putB(t, filepath.Join(data, "wsprdaemon/spots-minute-0-9/2023-10-02.parquet"), []byte("PAR1 minutes 0-9, default folder\n"))
+	month := []byte("month 2026-11\n")
+	putB(t, filepath.Join(data, "wsprspots-2026-11.csv.gz"), month)
+	putB(t, filepath.Join(data, "fetched.tsv"), []byte("file\tbytes\tsha256\tfetched_at\turl\tnote\n"+
+		fmt.Sprintf("wsprspots-2026-11.csv.gz\t%d\t%s\t2026-12-02T03:04:05Z\thttps://wsprnet.org/archive/wsprspots-2026-11.csv.gz\t\n", len(month), shaOf(month))))
+	putB(t, filepath.Join(state, "nested/2026/part.parquet"), []byte("PAR1 nested\n"))
 	putB(t, filepath.Join(solar, "live-history/2026/12/23/193013-goes_xray_flux.json.gz"), gz(t, []byte("xray\n")))
 	xr := []byte("xray now\n")
 	putB(t, filepath.Join(solar, "goes_xray_flux.json"), xr)
@@ -164,6 +174,11 @@ func TestInventoryDecides(t *testing.T) {
 	if l := want("solar-data/raw/noaa_kp_index.json", "raw", k.target); l.result != "duplicate" {
 		t.Errorf("solar live copy: %s", l.result)
 	}
+	putB(t, filepath.Join(r.solar, "live-history/2026/12/24/130000-noaa_kp_index.json.gz"), gz(t, []byte("kp after\n")))
+	es2, p2 := inventory(spools, r, "20261224", 2)
+	if lh := byPath(es2)["solar-data/raw/live-history/2026/12/24/130000-noaa_kp_index.json.gz"]; len(p2) != 0 || lh.result != "" {
+		t.Errorf("a collector without receipts, fetched after they began: %v, %s", p2, lh.result)
+	}
 	want("solar-data/raw/live-history/2026/12/23/193013-goes_xray_flux.json.gz", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261223T193013.000000Z/")
 	// a fetch with a receipt is the hourly sync's
 	if x := want("solar-data/raw/goes_xray_flux.json", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261224T124513.000000Z/"); !strings.HasPrefix(x.result, "receipted") {
@@ -177,6 +192,18 @@ func TestInventoryDecides(t *testing.T) {
 		t.Errorf("link was read: %s", l.sha)
 	}
 	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/dscovr.parquet")
+	want("solar-data/raw/dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json", "state", "state/dscovr_false_zeros/version=1/meta.json")
+	want("solar-data/raw/live_conditions.json", "derived", "none (made here")
+	want("solar-data/raw/README.md", "record", "none")
+	want("solar-data/raw/noaa_kp_index.json.tmp", "operational", "none")
+	want("wspr-data/wsprdaemon/spots-minute-0-9/2023-10-02.parquet", "raw", "raw/wsprdaemon/table=spots_minute_0_9/year=2023/month=10/day=02/rev=opening-")
+	if w := want("wspr-data/wsprspots-2026-11.csv.gz", "raw", "raw/wsprnet/year=2026/month=11/rev=20261202T030405.000000Z/"); w.precision != "second" {
+		t.Errorf("wsprnet recorded: %s", w.precision)
+	}
+	want("state-solar_versions/nested/2026/part.parquet", "state", "state/solar_versions/version=1/nested/2026/part.parquet")
+	if x := m["solar-data/raw/goes_xray_flux.json"]; x.rev != "20261224T124513.000000Z" || x.precision != "microsecond" {
+		t.Errorf("receipted row: rev %s, precision %s", x.rev, x.precision)
+	}
 	want("state-solar_versions/solar_kp_versions.parquet", "state", "state/solar_versions/version=1/solar_kp_versions.parquet")
 }
 
@@ -293,5 +320,52 @@ func TestInventoryRevCollision(t *testing.T) {
 		if strings.Contains(e.rel, "000010-plasma") && !strings.HasPrefix(e.result, "refused") {
 			t.Errorf("%s: %s", e.rel, e.result)
 		}
+	}
+}
+
+// Each of these is a problem: the run is not certified, and the file is not copied.
+func TestInventoryProblems(t *testing.T) {
+	cases := map[string]func(t *testing.T, r roots){
+		"a record naming other bytes": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.gz"), gz(t, []byte("sfi\n")))
+			putB(t, filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.meta.json"), []byte(`{"file":"sfi.txt","sha256":"`+strings.Repeat("0", 64)+`","received_at":"2026-12-12T01:01:01Z"}`))
+		},
+		"a record that is a link": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.gz"), gz(t, []byte("sfi\n")))
+			os.Symlink("/etc/hostname", filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.meta.json"))
+		},
+		"a receipt the hourly sync would refuse": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "receipts/2026/12/x.solar.sfi.txt.receipt.json"), []byte(`{"receipt_version":1,"source":"solar","partition":{"file":"sfi.txt"},"files":[{"name":"sfi.txt"}]}`))
+		},
+		"a fetch after receipts began, without one": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/130000-sfi.txt.gz"), gz(t, []byte("sfi late\n")))
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/130000-sfi.txt.meta.json"), []byte(`{"file":"sfi.txt","sha256":"`+shaOf([]byte("sfi late\n"))+`","received_at":"2026-12-24T13:00:00.000001Z"}`))
+		},
+	}
+	for name, plantIt := range cases {
+		t.Run(name, func(t *testing.T) {
+			spools, r, lake := plant(t)
+			plantIt(t, r)
+			if err := opening(lake, "20261224", t.TempDir(), spools, r, 2, false); err == nil {
+				t.Fatal("certified")
+			}
+			if m, _ := filepath.Glob(filepath.Join(lake, "raw/solar/file=sfi.txt/*")); len(m) != 0 {
+				t.Fatalf("copied: %v", m)
+			}
+			if _, err := os.Lstat(filepath.Join(lake, "manifests/opening-20261224/SHA256SUMS")); err == nil {
+				t.Fatal("manifest written")
+			}
+		})
+	}
+}
+
+// Made once per lake, whatever date the second run is given.
+func TestInventoryOncePerLake(t *testing.T) {
+	spools, r, lake := plant(t)
+	if err := opening(lake, "20261224", t.TempDir(), spools, r, 2, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := opening(lake, "20261225", t.TempDir(), spools, r, 2, false); err == nil || !strings.Contains(err.Error(), "made once") {
+		t.Fatalf("another date: %v", err)
 	}
 }
