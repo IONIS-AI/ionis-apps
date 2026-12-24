@@ -245,6 +245,14 @@ if [ -r %{_datadir}/%{name}/units.list ]; then
     done < %{_datadir}/%{name}/units.list
 fi
 
+# lake-sync.timer is opt-in (not preset), but once a host has enabled it, removal stops and
+# disables it with the package, and an upgrade restarts it, as for contest-refresh.timer.
+%preun
+%systemd_preun lake-sync.timer lake-sync.service
+
+%postun
+%systemd_postun_with_restart lake-sync.timer
+
 %files wspr
 %{_bindir}/wspr-download
 %{_bindir}/wspr-live-download

@@ -28,6 +28,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -154,22 +155,42 @@ func sources(liveDir, dataDir, solarDir string) []source {
 				}
 				return "file=" + n, nil
 			},
-			find: func(spool string, f receipt.File, _ map[string]any) []candidate {
-				c := []candidate{{path: filepath.Join(spool, f.Name)}}
-				m, _ := filepath.Glob(filepath.Join(spool, "history", "*", "*", "*", "*-"+f.Name+".gz"))
-				for i := len(m) - 1; i >= 0; i-- { // newest first
-					var rec struct {
-						SHA256 string `json:"sha256"`
-					}
-					b, err := os.ReadFile(strings.TrimSuffix(m[i], ".gz") + ".meta.json")
-					if err == nil && json.Unmarshal(b, &rec) == nil && rec.SHA256 == f.SHA256 {
-						c = append(c, candidate{path: m[i], gz: true})
-					}
-				}
-				return c
-			}})
+			find: solarFinder()})
 	}
 	return out
+}
+
+// solarFinder finds a solar fetch's bytes: the top-level copy, else the history entry whose record
+// names the same SHA-256. The history is indexed once, on the first receipt the top-level copy
+// doesn't answer, not read again for every receipt.
+func solarFinder() func(spool string, f receipt.File, _ map[string]any) []candidate {
+	var index map[string][]string // "<name> <sha256>" -> history entries
+	return func(spool string, f receipt.File, _ map[string]any) []candidate {
+		live := candidate{path: filepath.Join(spool, f.Name)}
+		if matches(live, f) {
+			return []candidate{live}
+		}
+		if index == nil {
+			index = map[string][]string{}
+			m, _ := filepath.Glob(filepath.Join(spool, "history", "*", "*", "*", "*.meta.json"))
+			for _, meta := range m {
+				var rec struct {
+					File   string `json:"file"`
+					SHA256 string `json:"sha256"`
+				}
+				b, err := os.ReadFile(meta)
+				if err == nil && json.Unmarshal(b, &rec) == nil {
+					k := rec.File + " " + rec.SHA256
+					index[k] = append(index[k], strings.TrimSuffix(meta, ".meta.json")+".gz")
+				}
+			}
+		}
+		var c []candidate
+		for _, p := range index[f.Name+" "+f.SHA256] {
+			c = append(c, candidate{path: p, gz: true})
+		}
+		return c
+	}
 }
 
 // open is c's bytes as the receipt names them (ungzipped for solar's history). A lake copy is read
@@ -226,54 +247,53 @@ func copyVerified(c candidate, f receipt.File, dst string) error {
 			return fmt.Errorf("%s is in the lake with other bytes", dst)
 		}
 		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
-	part := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".part")
-	os.Remove(part) // a stopped run's, never anything else's: only this program writes .part here
 	r, err := c.open()
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	out, err := os.OpenFile(part, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o444)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(part)
-	_, cerr := io.Copy(out, r)
-	serr := out.Sync()
-	if err := errors.Join(cerr, serr, out.Close()); err != nil {
-		return err
-	}
-	if !matches(candidate{path: part, lake: true}, f) {
-		return fmt.Errorf("the lake's copy of %s does not read back as %s", c.path, f.SHA256)
-	}
-	return os.Rename(part, dst)
+	return publish(dst, func(w io.Writer) error { _, err := io.Copy(w, r); return err },
+		func(tmp string) bool { return matches(candidate{path: tmp, lake: true}, f) })
 }
 
-// writeReceipt puts the receipt's bytes at dst, unchanged, through a temporary name.
-func writeReceipt(b []byte, dst string) error {
-	tmp := filepath.Join(filepath.Dir(dst), "._receipt.json.part")
-	os.Remove(tmp)
-	if err := os.WriteFile(tmp, b, 0o444); err != nil {
-		os.Remove(tmp)
+// publish writes dst, which must not exist, through a temporary name of its own in dst's folder:
+// fill writes it, verify reads it back, and only then is it linked to dst, which never replaces a
+// file. If another run published dst first, dst must pass verify too.
+func publish(dst string, fill func(io.Writer) error, verify func(path string) bool) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".*.part")
+	if err != nil {
 		return err
 	}
-	f, err := os.Open(tmp)
-	if err == nil {
-		err = errors.Join(f.Sync(), f.Close())
+	defer os.Remove(tmp.Name())
+	ferr := fill(tmp)
+	if err := errors.Join(ferr, tmp.Sync(), tmp.Close()); err != nil {
+		return err
 	}
-	if err == nil {
-		if got, rerr := readUncached(tmp); rerr != nil || !bytes.Equal(got, b) {
-			err = fmt.Errorf("the lake's copy of the receipt does not read back: %v", rerr)
+	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
+		return err
+	}
+	if !verify(tmp.Name()) {
+		return fmt.Errorf("the lake's copy of %s does not read back as it was written", filepath.Base(dst))
+	}
+	if err := os.Link(tmp.Name(), dst); err != nil {
+		if errors.Is(err, fs.ErrExist) && verify(dst) {
+			return nil
 		}
+		return fmt.Errorf("publish %s: %w", dst, err)
 	}
-	if err == nil {
-		err = os.Rename(tmp, dst)
+	return nil
+}
+
+// writeReceipt puts the receipt's bytes at dst, unchanged.
+func writeReceipt(b []byte, dst string) error {
+	same := func(p string) bool {
+		got, err := readUncached(p)
+		return err == nil && bytes.Equal(got, b)
 	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
+	return publish(dst, func(w io.Writer) error { _, err := w.Write(b); return err }, same)
 }
 
 func readUncached(path string) ([]byte, error) {
@@ -316,6 +336,8 @@ func syncOne(lake string, s source, path string) (result, error) {
 			return 0, fmt.Errorf("%s is in the lake with another receipt", dir)
 		}
 		return already, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return 0, err
 	}
 	for _, f := range r.Files {
 		if !safeName.MatchString(f.Name) || f.Name == "_receipt.json" || len(f.SHA256) != 64 {
@@ -353,11 +375,34 @@ func mounted(dir string) bool {
 	return a.Dev != b.Dev
 }
 
+// receipts lists dir's receipts of source, by fetch time. A folder that can't be read is an error,
+// not an empty list; a spool with no receipts/ yet (nothing fetched since receipts began) is none.
+func receipts(dir, source string) ([]string, error) {
+	var out []string
+	suffix, prefix := ".receipt.json", "."+source+"."
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == dir && errors.Is(err, fs.ErrNotExist) {
+				return filepath.SkipAll
+			}
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), suffix) && strings.Contains(d.Name(), prefix) {
+			out = append(out, p)
+		}
+		return nil
+	})
+	sort.Strings(out)
+	return out, err
+}
+
 // run syncs every receipt of every source and returns the counts and the failures.
 func run(lake string, srcs []source) (done, skipped int, failures []string) {
 	for _, s := range srcs {
-		paths, _ := filepath.Glob(filepath.Join(s.spool, "receipts", "*", "*", "*."+s.name+".*.receipt.json"))
-		sort.Strings(paths) // by fetch time
+		paths, err := receipts(filepath.Join(s.spool, "receipts"), s.name)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s receipts: %v", s.name, err))
+		}
 		for _, p := range paths {
 			res, err := syncOne(lake, s, p)
 			switch {
@@ -394,6 +439,18 @@ func main() {
 	if len(srcs) == 0 {
 		log.Fatal("no spool configured: IONIS_WSPR_LIVE_DIR, IONIS_WSPR_DATA_DIR, IONIS_SOLAR_DATA_DIR")
 	}
+	lockDir := os.Getenv("IONIS_STATE_DIR")
+	if lockDir == "" {
+		lockDir = os.TempDir()
+	}
+	l, err := common.OpenLock(filepath.Join(lockDir, "lake-sync.lock"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := syscall.Flock(int(l.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		log.Fatal("another lake-sync is running")
+	}
+	defer l.Close()
 	done, skipped, failures := run(lake, srcs)
 	for _, f := range failures {
 		log.Print(f)

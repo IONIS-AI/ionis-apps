@@ -72,7 +72,7 @@ func spools(t *testing.T) (live, data, solar string) {
 	zw.Write([]byte("kp v1"))
 	zw.Close()
 	gz.Close()
-	os.WriteFile(h+".meta.json", []byte(`{"sha256":"`+f.SHA256+`"}`), 0o644)
+	os.WriteFile(h+".meta.json", []byte(`{"file":"kp.txt","sha256":"`+f.SHA256+`"}`), 0o644)
 	rcpt(t, solar, "solar", map[string]any{"file": "kp.txt"}, at, f)
 	return live, data, solar
 }
@@ -158,5 +158,23 @@ func TestABadPartitionIsRefused(t *testing.T) {
 	rcpt(t, spool, "solar", map[string]any{"file": "../../etc"}, at, f)
 	if _, _, failures := run(t.TempDir(), sources("", "", spool)); len(failures) != 1 || !strings.Contains(failures[0], "partition") {
 		t.Fatalf("failures %v", failures)
+	}
+}
+
+// A receipts folder that can't be read is a failure, not an empty spool; a spool with no
+// receipts/ at all is none.
+func TestAnUnreadableReceiptsFolderIsReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	_, data, _ := spools(t)
+	month := filepath.Join(data, "receipts", "2026", "12")
+	os.Chmod(month, 0)
+	defer os.Chmod(month, 0o755)
+	if _, _, failures := run(t.TempDir(), sources("", data, "")[:1]); len(failures) != 1 || !strings.Contains(failures[0], "receipts") {
+		t.Fatalf("failures %v", failures)
+	}
+	if done, _, failures := run(t.TempDir(), sources(t.TempDir(), "", "")); done != 0 || len(failures) != 0 {
+		t.Fatalf("an empty spool: done %d failures %v", done, failures)
 	}
 }

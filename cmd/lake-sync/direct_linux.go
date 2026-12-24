@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"os"
 	"syscall"
@@ -12,8 +13,11 @@ import (
 // filesystem that refuses O_DIRECT (tmpfs) is read the ordinary way.
 func openUncached(path string) (io.ReadCloser, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECT, 0)
+	if errors.Is(err, syscall.EINVAL) {
+		return os.Open(path) // O_DIRECT not supported here; any other error is the lake's, and reported
+	}
 	if err != nil {
-		return os.Open(path)
+		return nil, err
 	}
 	return &alignedReader{f: f, buf: aligned(1 << 20)}, nil
 }
