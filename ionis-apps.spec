@@ -182,6 +182,8 @@ install -p -m 0644 systemd/wspr-live-ingest.service   %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wspr-live-ingest.timer     %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wsprdaemon-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/wsprdaemon-refresh.timer   %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/lake-sync.service              %{buildroot}%{_unitdir}/
+install -p -m 0644 systemd/lake-sync.timer                %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-ingest.service          %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.service %{buildroot}%{_unitdir}/
 install -p -m 0644 systemd/dscovr-archive-refresh.timer   %{buildroot}%{_unitdir}/
@@ -209,6 +211,10 @@ install -p -m 0644 systemd/pskr-capture-ingest.timer      %{buildroot}%{_unitdir
 %dir %{_datadir}/%{name}
 %dir %{_sysconfdir}/%{name}
 %{_bindir}/db-validate
+# Not in the preset: a host enables lake-sync.timer once its lake is mounted (fleet-ops).
+%{_bindir}/lake-sync
+%{_unitdir}/lake-sync.service
+%{_unitdir}/lake-sync.timer
 
 # The accounts the units run as. Creating them here rather than in a playbook is what makes
 # a rebuilt host complete from packages alone — the property #183 is about. Idempotent:

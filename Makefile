@@ -59,7 +59,7 @@ SOLAR_CMDS   := solar-download dscovr-ingest dscovr-archive-download dscovr-arch
                 goes-xrs-download goes-xrs-ingest
 CONTEST_CMDS := contest-download rbn-download rbn-ingest contest-ingest
 PSKR_CMDS    := pskr-capture pskr-capture-ingest
-UTIL_CMDS    := db-validate
+UTIL_CMDS    := db-validate lake-sync
 ALL_CMDS     := $(WSPR_CMDS) $(SOLAR_CMDS) $(CONTEST_CMDS) $(PSKR_CMDS) $(UTIL_CMDS)
 
 # Shell scripts to install
@@ -101,6 +101,7 @@ help:
 	@printf "\n"
 	@printf "Utility Tools:\n"
 	@printf "  db-validate          Validate ClickHouse table row counts\n"
+	@printf "  lake-sync            Copy the collectors' fetches into the lake, verified\n"
 	@printf "\n"
 	@printf "Usage: make [target]\n"
 	@printf "\n"
