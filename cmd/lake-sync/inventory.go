@@ -222,7 +222,7 @@ func classify(e *entry, r roots) {
 	case func() bool { _, ok := under(r.solar); return ok }():
 		rel, _ := under(r.solar)
 		if falseZeros.MatchString(rel) {
-			// solar.dscovr's rows as they were before the C6 repair restored their NULLs: ours, not refetchable
+			// solar.dscovr's rows as they were before dscovr-ingest -null-false-zeros restored their NULLs: ours, not refetchable
 			e.kind, e.stateOf, e.name = "state", "dscovr_false_zeros", filepath.Base(filepath.Dir(rel))+"/"+filepath.Base(rel)
 		} else if isReceipt(rel) {
 			e.kind = "receipt"
