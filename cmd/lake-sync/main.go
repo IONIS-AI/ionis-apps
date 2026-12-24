@@ -36,6 +36,7 @@ import (
 	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/receipt"
@@ -272,6 +273,9 @@ func publish(dst string, fill func(io.Writer) error, verify func(path string) bo
 	if err := errors.Join(ferr, tmp.Sync(), tmp.Close()); err != nil {
 		return err
 	}
+	if afterFill != nil {
+		afterFill(tmp.Name())
+	}
 	if err := os.Chmod(tmp.Name(), 0o444); err != nil {
 		return err
 	}
@@ -286,6 +290,9 @@ func publish(dst string, fill func(io.Writer) error, verify func(path string) bo
 	}
 	return nil
 }
+
+// afterFill is a test's: it changes a written copy before it is read back, which must then be refused.
+var afterFill func(tmp string)
 
 // writeReceipt puts the receipt's bytes at dst, unchanged.
 func writeReceipt(b []byte, dst string) error {
@@ -325,11 +332,10 @@ func syncOne(lake string, s source, path string) (result, error) {
 	if r.ReceiptVersion != receipt.Version || r.Source != s.name || !revFolder.MatchString(r.Rev) || len(r.Files) == 0 {
 		return 0, fmt.Errorf("receipt version %d, source %q, rev %q, %d files", r.ReceiptVersion, r.Source, r.Rev, len(r.Files))
 	}
-	part, err := s.part(r.Partition)
+	dir, err := revDir(lake, s, r)
 	if err != nil {
 		return 0, err
 	}
-	dir := filepath.Join(lake, "raw", s.name, filepath.FromSlash(part), "rev="+r.Rev)
 	rcpt := filepath.Join(dir, "_receipt.json")
 	if old, err := os.ReadFile(rcpt); err == nil {
 		if !bytes.Equal(old, b) {
@@ -363,6 +369,48 @@ func syncOne(lake string, s source, path string) (result, error) {
 		}
 	}
 	return synced, writeReceipt(b, rcpt)
+}
+
+// revDir is the lake folder of r's revision.
+func revDir(lake string, s source, r receipt.Receipt) (string, error) {
+	part, err := s.part(r.Partition)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(lake, "raw", s.name, filepath.FromSlash(part), "rev="+r.Rev), nil
+}
+
+// backlog counts the receipts fetched more than maxAge before now whose revision is not complete in
+// the lake (no _receipt.json), and names the oldest. A run's own errors fail it already; this is what
+// catches a sync that has stopped getting through, whatever the reason, once it runs again.
+func backlog(lake string, srcs []source, maxAge time.Duration, now time.Time) (n int, oldest string) {
+	cutoff := now.Add(-maxAge)
+	var oldestRev string
+	for _, s := range srcs {
+		paths, _ := receipts(filepath.Join(s.spool, "receipts"), s.name) // an unreadable folder is a failure of run's
+		for _, p := range paths {
+			var r receipt.Receipt
+			b, err := os.ReadFile(p)
+			if err != nil || json.Unmarshal(b, &r) != nil {
+				continue // reported by run
+			}
+			t, err := time.Parse(receipt.RevLayout, r.Rev)
+			if err != nil || !t.Before(cutoff) {
+				continue
+			}
+			dir, err := revDir(lake, s, r)
+			if err == nil {
+				if _, err := os.Lstat(filepath.Join(dir, "_receipt.json")); err == nil {
+					continue
+				}
+			}
+			n++
+			if oldestRev == "" || r.Rev < oldestRev {
+				oldestRev, oldest = r.Rev, r.Rev+" ("+s.name+")"
+			}
+		}
+	}
+	return n, oldest
 }
 
 // mkdirUnder makes dir, under root, refusing any folder on the way that is a link: a revision
@@ -463,6 +511,7 @@ func run(lake string, srcs []source) (done, skipped int, failures []string) {
 func main() {
 	lakeF := flag.String("lake", "", "The lake (default: $IONIS_LAKE_DIR); raw/ under it must be a mount of its own")
 	unmounted := flag.Bool("allow-unmounted", false, "Accept a raw/ that is not a mount (tests and trial runs only)")
+	maxAge := flag.Duration("max-age", 24*time.Hour, "Fail when a receipt fetched longer ago than this is not in the lake")
 	version := flag.Bool("version", false, "Print the version and exit")
 	flag.Parse()
 	if *version {
@@ -498,7 +547,11 @@ func main() {
 		log.Print(f)
 	}
 	log.Printf("%d revisions copied, %d already in the lake, %d failed", done, skipped, len(failures))
-	if len(failures) > 0 {
+	behind, oldest := backlog(lake, srcs, *maxAge, time.Now())
+	if behind > 0 {
+		log.Printf("BACKLOG: %d receipts fetched more than %s ago are not in the lake; the oldest is %s", behind, *maxAge, oldest)
+	}
+	if len(failures) > 0 || behind > 0 {
 		os.Exit(1)
 	}
 }

@@ -206,3 +206,46 @@ func lakeDir(t *testing.T) string {
 	}
 	return lake
 }
+
+// A copy that does not read back as written is refused: no file, no receipt, no temporary left.
+func TestACopyThatDoesNotReadBackIsRefused(t *testing.T) {
+	_, data, _ := spools(t)
+	lake := lakeDir(t)
+	afterFill = func(tmp string) {
+		if !strings.HasSuffix(tmp, ".part") || strings.Contains(tmp, "_receipt") {
+			return
+		}
+		os.Chmod(tmp, 0o644)
+		os.WriteFile(tmp, []byte("damaged"), 0o644)
+	}
+	defer func() { afterFill = nil }()
+	done, _, failures := run(lake, sources("", data, "")[:1])
+	if done != 0 || len(failures) != 1 || !strings.Contains(failures[0], "does not read back") {
+		t.Fatalf("done %d failures %v", done, failures)
+	}
+	dir := filepath.Join(lake, "raw/wsprnet/year=2026/month=11/rev=20261223T201959.123456Z")
+	ents, _ := os.ReadDir(dir)
+	if len(ents) != 0 {
+		t.Fatalf("left in the lake: %v", ents)
+	}
+}
+
+// A receipt older than -max-age that is not in the lake is backlog; a fresh one, or one synced, is not.
+func TestBacklog(t *testing.T) {
+	_, data, _ := spools(t)
+	lake := lakeDir(t)
+	srcs := sources("", data, "")[:1] // wsprnet: one receipt, fetched at `at`
+	if n, _ := backlog(lake, srcs, 24*time.Hour, at.Add(23*time.Hour)); n != 0 {
+		t.Fatalf("a receipt 23 h old is backlog: %d", n)
+	}
+	n, oldest := backlog(lake, srcs, 24*time.Hour, at.Add(25*time.Hour))
+	if n != 1 || !strings.HasPrefix(oldest, "20261223T201959.123456Z") {
+		t.Fatalf("backlog %d oldest %q", n, oldest)
+	}
+	if _, _, failures := run(lake, srcs); len(failures) != 0 {
+		t.Fatal(failures)
+	}
+	if n, _ := backlog(lake, srcs, 24*time.Hour, at.Add(25*time.Hour)); n != 0 {
+		t.Fatalf("a synced receipt is backlog: %d", n)
+	}
+}
