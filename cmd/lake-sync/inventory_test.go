@@ -1,0 +1,295 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
+)
+
+func shaOf(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func putB(t *testing.T, path string, b []byte) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func gz(t *testing.T, b []byte) []byte {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	w.Write(b)
+	w.Close()
+	return buf.Bytes()
+}
+
+// plant lays out spools the way the collectors do, with one of each case the inventory must get right.
+func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
+	base := t.TempDir()
+	data := filepath.Join(base, "wspr-data")
+	live := filepath.Join(data, "live")
+	solar := filepath.Join(base, "solar-data", "raw")
+	other := filepath.Join(base, "rbn-data")
+	state := filepath.Join(base, "export")
+	lake = filepath.Join(base, "lake")
+	for _, z := range []string{"raw", "state", "manifests"} {
+		os.MkdirAll(filepath.Join(lake, z), 0o755)
+	}
+
+	day := []byte("day 15, first fetch\n")
+	putB(t, filepath.Join(live, "2026/09/15.jsonl.gz"), day)
+	putB(t, filepath.Join(live, "2026/09/fetched.tsv"), []byte("file\tbytes\tsha256\tfetched_at\turl\tnote\n"+
+		fmt.Sprintf("15.jsonl.gz\t%d\t%s\t2026-09-16T20:01:02Z\thttps://db1.wspr.live\t\n", len(day), shaOf(day))))
+	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.kept"), []byte("day 15, an older copy\n"))
+	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.meta.json"), []byte(`{"day":"2026-09-15"}`))
+	putB(t, filepath.Join(live, ".wspr-live-download.lock"), nil)
+	// an identical refetch, a differing one, and a quarantined one
+	putB(t, filepath.Join(data, "wspr-live-refetch-2026-12-12/2026/09/15.jsonl.gz"), day)
+	putB(t, filepath.Join(data, "wspr-live-refetch-2026-12-12/2026/09/16.jsonl.gz"), []byte("day 16, refetched\n"))
+	putB(t, filepath.Join(live, "2026/09/16.jsonl.gz"), []byte("day 16, as held\n"))
+	putB(t, filepath.Join(data, "wspr-live-quarantine-2026-12-13/refetch/2025/09/26.jsonl.gz"), []byte("day 26, short\n"))
+	// WSPRnet with its ETag; WsprDaemon with its record
+	putB(t, filepath.Join(data, "wsprspots-2008-03.csv.gz"), []byte("month\n"))
+	putB(t, filepath.Join(data, "wsprspots-2008-03.csv.gz.etag"), []byte(`"abc"`+"\n"))
+	putB(t, filepath.Join(data, "wspr-live-refetch-2026-12-12.log"), []byte("log\n"))
+	wdDay := []byte("PAR1 spots\n")
+	putB(t, filepath.Join(data, "wsprdaemon/spots/2020-03-29.parquet"), wdDay)
+	b, _ := json.Marshal(map[string]any{"file": "2020-03-29.parquet", "table": "spots", "day": "2020-03-29", "server": "wd20.wsprdaemon.org",
+		"query": "SELECT 1", "fetched_at": "2026-12-12T00:04:30Z", "server_display_name": "wd2", "bytes": len(wdDay), "sha256": shaOf(wdDay),
+		"rows": 15, "downloader": "ionis-wsprdaemon-download/4.17.0"})
+	putB(t, filepath.Join(data, "wsprdaemon/spots/2020-03-29.parquet.fetch.json"), b)
+	putB(t, filepath.Join(data, "wsprdaemon-extract/spots-minute-0-9/2023-10-01.parquet"), []byte("PAR1 minutes 0-9\n"))
+	putB(t, filepath.Join(data, "wspr-bronze-export-2026-12-13/wspr-bronze-2026-05.parquet"), []byte("PAR1 bronze\n"))
+	// solar: a kept fetch with its record, the same bytes at the top level, and one with a receipt
+	kp := []byte("kp\n")
+	putB(t, filepath.Join(solar, "noaa_kp_index.json"), kp)
+	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.gz"), gz(t, kp))
+	b, _ = json.Marshal(map[string]any{"file": "noaa_kp_index.json", "url": "https://swpc/kp", "sha256": shaOf(kp),
+		"received_at": "2026-12-11T06:45:04.123Z", "collector": "solar-download", "etag": "e1"})
+	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.meta.json"), b)
+	putB(t, filepath.Join(solar, "live-history/2026/12/23/193013-goes_xray_flux.json.gz"), gz(t, []byte("xray\n")))
+	xr := []byte("xray now\n")
+	putB(t, filepath.Join(solar, "goes_xray_flux.json"), xr)
+	rc := receipt.New("solar", map[string]any{"file": "goes_xray_flux.json"}, time.Date(2026, 12, 24, 12, 45, 13, 0, time.UTC),
+		receipt.Origin{URL: "u"}, "solar-download", receipt.File{Name: "goes_xray_flux.json", Bytes: int64(len(xr)), SHA256: shaOf(xr), RowsBasis: "unknown"})
+	if _, err := receipt.Write(solar, rc); err != nil {
+		t.Fatal(err)
+	}
+	// a spool the lake doesn't take yet, with a link in it
+	putB(t, filepath.Join(other, "2009/rbn.zip"), []byte("rbn\n"))
+	os.Symlink("/etc/passwd", filepath.Join(other, "2009/link"))
+	putB(t, filepath.Join(state, "solar_kp_versions.parquet"), []byte("PAR1 versions\n"))
+
+	spools = map[string]string{"wspr-data": data, "solar-data": filepath.Dir(solar), "rbn-data": other, "state-solar_versions": state}
+	r = roots{live: live, data: data, wd: filepath.Join(data, "wsprdaemon"), solar: solar, states: map[string]string{state: "solar_versions"}}
+	return spools, r, lake
+}
+
+func byPath(es []*entry) map[string]*entry {
+	m := map[string]*entry{}
+	for _, e := range es {
+		m[e.spool+"/"+e.rel] = e
+	}
+	return m
+}
+
+func TestInventoryDecides(t *testing.T) {
+	spools, r, _ := plant(t)
+	es, problems := inventory(spools, r, "20261224", 2)
+	if len(problems) > 0 {
+		t.Fatalf("problems: %v", problems)
+	}
+	m := byPath(es)
+	want := func(path, kind, target string) *entry {
+		t.Helper()
+		e := m[path]
+		if e == nil {
+			t.Fatalf("%s not listed", path)
+		}
+		if e.kind != kind || !strings.HasPrefix(e.target, target) {
+			t.Errorf("%s: kind %s, target %s; want %s, %s…", path, e.kind, e.target, kind, target)
+		}
+		return e
+	}
+	// a recorded fetch is dated by its record, to the second
+	e := want("wspr-data/live/2026/09/15.jsonl.gz", "raw", "raw/wspr.live/year=2026/month=09/day=15/rev=20260916T200102.000000Z/15.jsonl.gz")
+	if e.precision != "second" || e.result != "" {
+		t.Errorf("recorded: precision %s, result %s", e.precision, e.result)
+	}
+	// an identical refetch is the same revision, not copied twice
+	d := want("wspr-data/wspr-live-refetch-2026-12-12/2026/09/15.jsonl.gz", "raw", e.target)
+	if d.result != "duplicate" || d.dupOf != "wspr-data/live/2026/09/15.jsonl.gz" {
+		t.Errorf("identical refetch: %s, duplicate_of %s", d.result, d.dupOf)
+	}
+	// a differing one, and the copy we held, are two opening revisions named by their bytes
+	a := want("wspr-data/wspr-live-refetch-2026-12-12/2026/09/16.jsonl.gz", "raw", "raw/wspr.live/year=2026/month=09/day=16/rev=opening-20261224-")
+	b := want("wspr-data/live/2026/09/16.jsonl.gz", "raw", "raw/wspr.live/year=2026/month=09/day=16/rev=opening-20261224-")
+	if a.target == b.target || a.result != "" || b.result != "" || a.precision != "unknown" {
+		t.Errorf("differing refetch: %s %s, %s %s", a.target, a.result, b.target, b.result)
+	}
+	want("wspr-data/live/history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.kept", "raw", "raw/wspr.live/year=2026/month=09/day=15/rev=opening-20261224-")
+	if q := want("wspr-data/wspr-live-quarantine-2026-12-13/refetch/2025/09/26.jsonl.gz", "raw", "raw/wspr.live/year=2025/month=09/day=26/rev=opening-"); q.status != "quarantined" {
+		t.Errorf("quarantine: status %s", q.status)
+	}
+	if w := want("wspr-data/wsprspots-2008-03.csv.gz", "raw", "raw/wsprnet/year=2008/month=03/rev=opening-"); w.upstream.ETag == nil || *w.upstream.ETag != `"abc"` {
+		t.Errorf("wsprnet: etag %v", w.upstream.ETag)
+	}
+	if w := want("wspr-data/wsprdaemon/spots/2020-03-29.parquet", "raw", "raw/wsprdaemon/table=spots/year=2020/month=03/day=29/rev=20261212T000430.000000Z/"); w.rows == nil || *w.rows != 15 || w.origin.Server != "wd2" {
+		t.Errorf("wsprdaemon: rows %v, origin %+v", w.rows, w.origin)
+	}
+	want("wspr-data/wsprdaemon/spots/2020-03-29.parquet.fetch.json", "record", "none")
+	want("wspr-data/wsprdaemon-extract/spots-minute-0-9/2023-10-01.parquet", "raw", "raw/wsprdaemon/table=spots_minute_0_9/year=2023/month=10/day=01/rev=opening-")
+	want("wspr-data/wspr-bronze-export-2026-12-13/wspr-bronze-2026-05.parquet", "state", "state/wspr_bronze_export/version=1/wspr-bronze-2026-05.parquet")
+	want("wspr-data/wspr-live-refetch-2026-12-12.log", "operational", "none")
+	want("wspr-data/live/.wspr-live-download.lock", "operational", "none")
+	// solar: the kept fetch's record dates it to the millisecond; the live copy of the same bytes is a duplicate
+	k := want("solar-data/raw/history/2026/12/11/064504-noaa_kp_index.json.gz", "raw", "raw/solar/file=noaa_kp_index.json/rev=20261211T064504.123000Z/noaa_kp_index.json")
+	if k.precision != "millisecond" || k.upstream.ETag == nil {
+		t.Errorf("solar history: precision %s, etag %v", k.precision, k.upstream.ETag)
+	}
+	if l := want("solar-data/raw/noaa_kp_index.json", "raw", k.target); l.result != "duplicate" {
+		t.Errorf("solar live copy: %s", l.result)
+	}
+	want("solar-data/raw/live-history/2026/12/23/193013-goes_xray_flux.json.gz", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261223T193013.000000Z/")
+	// a fetch with a receipt is the hourly sync's
+	if x := want("solar-data/raw/goes_xray_flux.json", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261224T124513.000000Z/"); !strings.HasPrefix(x.result, "receipted") {
+		t.Errorf("receipted: %s", x.result)
+	}
+	// an unmapped spool is listed, and a link in it is never followed
+	if u := want("rbn-data/2009/rbn.zip", "unmapped", "none (not yet mapped)"); u.sha != shaOf([]byte("rbn\n")) {
+		t.Errorf("unmapped: sha %s", u.sha)
+	}
+	if l := want("rbn-data/2009/link", "link", "none"); l.sha != "" {
+		t.Errorf("link was read: %s", l.sha)
+	}
+	want("state-solar_versions/solar_kp_versions.parquet", "state", "state/solar_versions/version=1/solar_kp_versions.parquet")
+}
+
+func TestInventoryCopies(t *testing.T) {
+	spools, r, lake := plant(t)
+	if err := opening(lake, "20261224", filepath.Join(t.TempDir(), "out"), spools, r, 2, false); err != nil {
+		t.Fatal(err)
+	}
+	// the recorded fetch, with its receipt
+	dir := filepath.Join(lake, "raw/wspr.live/year=2026/month=09/day=15/rev=20260916T200102.000000Z")
+	if got, _ := os.ReadFile(filepath.Join(dir, "15.jsonl.gz")); string(got) != "day 15, first fetch\n" {
+		t.Fatalf("copy: %q", got)
+	}
+	var rc receipt.Receipt
+	b, _ := os.ReadFile(filepath.Join(dir, "_receipt.json"))
+	if err := json.Unmarshal(b, &rc); err != nil || rc.FetchedAtPrecision != "second" || rc.FetchedAt == nil || *rc.FetchedAt != "2026-09-16T20:01:02.000000Z" {
+		t.Fatalf("receipt: %s", b)
+	}
+	// solar history is stored ungzipped, as the fetch was
+	if got, _ := os.ReadFile(filepath.Join(lake, "raw/solar/file=noaa_kp_index.json/rev=20261211T064504.123000Z/noaa_kp_index.json")); string(got) != "kp\n" {
+		t.Fatalf("solar: %q", got)
+	}
+	// an opening revision says it has no fetch time
+	m, _ := filepath.Glob(filepath.Join(lake, "raw/wsprnet/year=2008/month=03/rev=opening-20261224-*/_receipt.json"))
+	if len(m) != 1 {
+		t.Fatalf("wsprnet revisions: %v", m)
+	}
+	b, _ = os.ReadFile(m[0])
+	if json.Unmarshal(b, &rc) != nil || rc.FetchedAt != nil || rc.FetchedAtPrecision != "unknown" || rc.FileMtime == "" {
+		t.Fatalf("opening receipt: %s", b)
+	}
+	// a receipted fetch, a duplicate, a link and an unmapped spool are not copied
+	for _, p := range []string{"raw/solar/file=goes_xray_flux.json/rev=20261224T124513.000000Z", "raw/rbn-data"} {
+		if _, err := os.Lstat(filepath.Join(lake, p)); err == nil {
+			t.Errorf("%s was copied", p)
+		}
+	}
+	if n, _ := filepath.Glob(filepath.Join(lake, "raw/wspr.live/year=2026/month=09/day=15/rev=*")); len(n) != 2 {
+		t.Errorf("day 15 revisions: %v (the recorded one and the kept older copy)", n)
+	}
+	for _, f := range []string{"inventory.parquet", "inventory-summary.md", "SHA256SUMS"} {
+		if _, err := os.Lstat(filepath.Join(lake, "manifests/opening-20261224", f)); err != nil {
+			t.Errorf("manifest: %v", err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(lake, "state/solar_versions/version=1/solar_kp_versions.parquet")); err != nil {
+		t.Error(err)
+	}
+	// made once
+	if err := opening(lake, "20261224", t.TempDir(), spools, r, 2, false); err == nil || !strings.Contains(err.Error(), "made once") {
+		t.Fatalf("second run: %v", err)
+	}
+}
+
+// A file that changes after it was hashed is not copied, and the inventory is not certified.
+func TestInventoryChangedAfterHash(t *testing.T) {
+	spools, r, lake := plant(t)
+	es, problems := inventory(spools, r, "20261224", 2)
+	if len(problems) > 0 {
+		t.Fatal(problems)
+	}
+	p := filepath.Join(r.live, "2026/09/16.jsonl.gz")
+	putB(t, p, []byte("day 16, rewritten meanwhile\n"))
+	problems = copyAll(lake, es)
+	e := byPath(es)["wspr-data/live/2026/09/16.jsonl.gz"]
+	if len(problems) != 1 || !strings.HasPrefix(e.result, "failed: no copy of it holds") {
+		t.Fatalf("problems %v, result %s", problems, e.result)
+	}
+	if _, err := os.Lstat(filepath.Join(lake, e.target)); err == nil {
+		t.Fatal("copied anyway")
+	}
+	// the run as a whole: nothing written to manifests/
+	out := t.TempDir()
+	putB(t, filepath.Join(r.live, "2026/09/16.jsonl.gz"), []byte("day 16, as held\n"))
+	afterFill = func(tmp string) { os.Chmod(tmp, 0o644); os.WriteFile(tmp, []byte("bad"), 0o644) }
+	defer func() { afterFill = nil }()
+	if err := opening(lake, "20261224", out, spools, r, 2, false); err == nil {
+		t.Fatal("a copy that read back wrong was certified")
+	}
+	if _, err := os.Lstat(filepath.Join(lake, "manifests/opening-20261224/SHA256SUMS")); err == nil {
+		t.Fatal("manifest written")
+	}
+	if _, err := os.Lstat(filepath.Join(out, "inventory.parquet")); err != nil {
+		t.Fatal("no inventory for the failed run:", err)
+	}
+}
+
+func TestInventoryDryRun(t *testing.T) {
+	spools, r, lake := plant(t)
+	out := t.TempDir()
+	if err := opening(lake, "20261224", out, spools, r, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := os.ReadDir(filepath.Join(lake, "raw")); len(n) != 0 {
+		t.Fatalf("dry run copied: %v", n)
+	}
+	s, _ := os.ReadFile(filepath.Join(out, "inventory-summary.md"))
+	if !strings.Contains(string(s), "not copied (dry run)") {
+		t.Fatalf("summary:\n%s", s)
+	}
+}
+
+// Two different fetches recorded at the same second can't share a revision.
+func TestInventoryRevCollision(t *testing.T) {
+	spools, r, _ := plant(t)
+	a, b := []byte("rtsw a\n"), []byte("rtsw b\n")
+	putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/22/000010-plasma.gz"), gz(t, a))
+	putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/22/000010-plasma-2.gz"), gz(t, b))
+	es, problems := inventory(spools, r, "20261224", 2)
+	if len(problems) != 1 {
+		t.Fatalf("problems: %v", problems)
+	}
+	for _, e := range es {
+		if strings.Contains(e.rel, "000010-plasma") && !strings.HasPrefix(e.result, "refused") {
+			t.Errorf("%s: %s", e.rel, e.result)
+		}
+	}
+}

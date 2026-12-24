@@ -513,6 +513,12 @@ func main() {
 	unmounted := flag.Bool("allow-unmounted", false, "Accept a raw/ that is not a mount (tests and trial runs only)")
 	maxAge := flag.Duration("max-age", 24*time.Hour, "Fail when a receipt fetched longer ago than this is not in the lake")
 	version := flag.Bool("version", false, "Print the version and exit")
+	openingF := flag.String("opening", "", "Make the lake's opening inventory, dated YYYYMMDD (once; see inventory.go)")
+	spoolsF := flag.String("spools", "", "-opening: the spools to list, name=dir,name=dir")
+	stateF := flag.String("state", "", "-opening: folders to keep as state, name=dir,name=dir")
+	out := flag.String("out", "", "-opening: where the inventory goes on a dry run or when it is not certified")
+	dry := flag.Bool("dry-run", false, "-opening: list and hash only; copy nothing")
+	workers := flag.Int("workers", 4, "-opening: files hashed at once")
 	flag.Parse()
 	if *version {
 		fmt.Println("lake-sync", Version)
@@ -523,6 +529,65 @@ func main() {
 		log.Fatal(err)
 	}
 	checkMount = !*unmounted
+	if *openingF != "" {
+		pairs := func(s string) (map[string]string, error) {
+			m := map[string]string{}
+			for _, kv := range strings.Split(s, ",") {
+				k, v, ok := strings.Cut(kv, "=")
+				if kv == "" {
+					continue
+				}
+				if !ok || !safeName.MatchString(k) || !filepath.IsAbs(v) {
+					return nil, fmt.Errorf("%q: name=/absolute/dir", kv)
+				}
+				m[k] = filepath.Clean(v)
+			}
+			return m, nil
+		}
+		spools, err := pairs(*spoolsF)
+		if err != nil || len(spools) == 0 {
+			log.Fatalf("-spools: %v (at least one)", err)
+		}
+		states, err := pairs(*stateF)
+		if err != nil {
+			log.Fatalf("-state: %v", err)
+		}
+		r := roots{live: os.Getenv("IONIS_WSPR_LIVE_DIR"), data: os.Getenv("IONIS_WSPR_DATA_DIR"),
+			solar: os.Getenv("IONIS_SOLAR_DATA_DIR"), states: map[string]string{}}
+		if r.data != "" {
+			r.wd = filepath.Join(r.data, "wsprdaemon")
+		}
+		for name, dir := range states {
+			r.states[dir] = name
+			spools["state-"+name] = dir
+		}
+		if *dry {
+			checkMount = false
+		} else {
+			for _, z := range []string{"raw", "state", "manifests"} {
+				if checkMount && !mounted(filepath.Join(lake, z)) {
+					log.Fatalf("%s is not mounted: nothing copied", filepath.Join(lake, z))
+				}
+			}
+		}
+		lockDir := os.Getenv("IONIS_STATE_DIR")
+		if lockDir == "" {
+			lockDir = os.TempDir()
+		}
+		l, err := common.OpenLock(filepath.Join(lockDir, "lake-inventory.lock"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := syscall.Flock(int(l.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			log.Fatal("another lake-sync -opening is running")
+		}
+		defer l.Close()
+		if err := opening(lake, *openingF, *out, spools, r, max(*workers, 1), *dry); err != nil {
+			log.Print(err)
+			os.Exit(1)
+		}
+		return
+	}
 	if checkMount && !mounted(filepath.Join(lake, "raw")) {
 		log.Fatalf("%s is not mounted: nothing copied", filepath.Join(lake, "raw"))
 	}
