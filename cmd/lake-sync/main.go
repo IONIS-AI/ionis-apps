@@ -562,6 +562,9 @@ func main() {
 		}
 		r.wd = filepath.Join(r.data, "wsprdaemon")
 		for _, d := range []string{r.live, r.data, r.solar} {
+			if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+				log.Fatalf("%s is not a folder (missing, or a link): its fetches would not be listed", d)
+			}
 			in := false
 			for _, sp := range spools {
 				if rel, err := filepath.Rel(sp, d); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
@@ -570,6 +573,18 @@ func main() {
 			}
 			if !in {
 				log.Fatalf("%s is in none of -spools: its fetches would not be listed", d)
+			}
+		}
+		for _, dir := range states {
+			for _, other := range append(mapValues(spools), mapValues(states)...) {
+				if other == dir {
+					continue
+				}
+				for _, pair := range [][2]string{{dir, other}, {other, dir}} {
+					if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
+						log.Fatalf("-state %s overlaps %s: its files would be listed twice", dir, other)
+					}
+				}
 			}
 		}
 		for name, dir := range states {
@@ -634,4 +649,12 @@ func main() {
 	if len(failures) > 0 || behind > 0 {
 		os.Exit(1)
 	}
+}
+
+func mapValues(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for _, v := range m {
+		out = append(out, v)
+	}
+	return out
 }

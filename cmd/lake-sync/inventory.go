@@ -59,18 +59,20 @@ type entry struct {
 	mtime           time.Time
 
 	// raw and state only
-	source  string
-	part    map[string]any
-	partDir string // the partition as the lake's folder path
-	name    string // the file's name in the lake
-	gz      bool   // stored gzipped by us: the fetch is the content
-	meta    bool   // solar history: the fetch's record is the .meta.json beside it
-	writes  bool   // its collector writes receipts (since 4.31.0)
-	cBytes  int64  // the fetch's size and SHA-256 (the content, for gz)
-	cSHA    string
-	status  string // ok or quarantined
-	reason  string
-	stateOf string // state: the state set's name
+	source   string
+	part     map[string]any
+	partDir  string // the partition as the lake's folder path
+	name     string // the file's name in the lake
+	gz       bool   // stored gzipped by us: the fetch is the content
+	meta     bool   // solar history: the fetch's record is the .meta.json beside it
+	writes   bool   // its collector writes receipts (since 4.31.0)
+	keptMeta string // wspr.live: the .meta.json of a kept copy
+	era      bool   // its record is one KeepFetch wrote with a receipt (it has received_at)
+	cBytes   int64  // the fetch's size and SHA-256 (the content, for gz)
+	cSHA     string
+	status   string // ok or quarantined
+	reason   string
+	stateOf  string // state: the state set's name
 
 	// from the collector's record, if any
 	fetched   *time.Time
@@ -190,6 +192,7 @@ func classify(e *entry, r roots) {
 		} else if m := keptDay.FindStringSubmatch(rel); m != nil {
 			p, d := ymd(m[1], m[2], m[3])
 			raw("wspr.live", p, d, m[3]+".jsonl.gz")
+			e.keptMeta = strings.TrimSuffix(e.abs, ".kept") + ".meta.json"
 		} else if isReceipt(rel) {
 			e.kind = "receipt"
 		} else if isRecord(rel) {
@@ -220,7 +223,7 @@ func classify(e *entry, r roots) {
 		rel, _ := under(r.solar)
 		if falseZeros.MatchString(rel) {
 			// solar.dscovr's rows as they were before the C6 repair restored their NULLs: ours, not refetchable
-			e.kind, e.stateOf, e.name = "state", "dscovr_false_zeros", filepath.Base(rel)
+			e.kind, e.stateOf, e.name = "state", "dscovr_false_zeros", filepath.Base(filepath.Dir(rel))+"/"+filepath.Base(rel)
 		} else if isReceipt(rel) {
 			e.kind = "receipt"
 		} else if isRecord(rel) {
@@ -376,6 +379,7 @@ func records(es []*entry, r roots) (map[string]fetchRec, []string) {
 				continue
 			}
 			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 64*1024), 16<<20)
 			for sc.Scan() {
 				c := strings.Split(sc.Text(), "\t")
 				if len(c) < 5 || c[0] == "file" {
@@ -396,6 +400,9 @@ func records(es []*entry, r roots) (map[string]fetchRec, []string) {
 				} else {
 					add(recKey("solar", "file="+c[0], c[0], c[2]), fr)
 				}
+			}
+			if err := sc.Err(); err != nil {
+				problems = append(problems, fmt.Sprintf("%s: %v", e.abs, err))
 			}
 			f.Close()
 		case strings.HasSuffix(b, ".fetch.json") || strings.HasSuffix(b, ".fetch.json.kept"):
@@ -457,6 +464,7 @@ func solarMeta(e *entry, problems *[]string) {
 		*problems = append(*problems, fmt.Sprintf("%s: its .meta.json names sha256 %s, the file holds %s", e.abs, rec.SHA256, e.cSHA))
 		return
 	}
+	e.era = rec.ReceivedAt != ""
 	at := rec.ReceivedAt
 	if at == "" {
 		at = rec.FetchedAt
@@ -473,7 +481,41 @@ func solarMeta(e *entry, problems *[]string) {
 }
 
 // receiptedAs is a fetch a collector's receipt names: the hourly sync's to copy.
-type receiptedAs struct{ target, rev, precision string }
+type receiptedAs struct {
+	target, rev, precision string
+	bytes                  int64
+}
+
+// keptMeta reads a wspr.live kept copy's record: a copy kept damaged is quarantined, never certified ok.
+func keptMeta(e *entry, problems *[]string) {
+	fi, err := os.Lstat(e.keptMeta)
+	if err != nil {
+		return
+	}
+	var rec struct {
+		SHA256  string `json:"sha256"`
+		Rows    *int64 `json:"rows"`
+		RowsErr string `json:"rows_error"`
+	}
+	if !fi.Mode().IsRegular() {
+		*problems = append(*problems, e.keptMeta+": not a regular file: not read")
+		return
+	}
+	if !readJSON(e.keptMeta, &rec, problems) {
+		return
+	}
+	if rec.SHA256 != e.cSHA {
+		e.result = "refused: its record names other bytes"
+		*problems = append(*problems, fmt.Sprintf("%s: its .meta.json names sha256 %s, the file holds %s", e.abs, rec.SHA256, e.cSHA))
+		return
+	}
+	if rec.Rows != nil && e.rows == nil {
+		e.rows = rec.Rows
+	}
+	if rec.RowsErr != "" {
+		e.status, e.reason = "quarantined", "kept damaged: "+rec.RowsErr
+	}
+}
 
 // spoolReceipts indexes the receipts the collectors wrote, checked as the hourly sync checks them; a
 // receipt it would refuse is a problem, not a fetch left to it. since is when each source's receipts begin.
@@ -504,7 +546,10 @@ func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receip
 				since[s.name] = t
 			}
 			for _, f := range r.Files {
-				idx[recKey(r.Source, pd, f.Name, f.SHA256)] = receiptedAs{"raw/" + r.Source + "/" + pd + "/rev=" + r.Rev + "/" + f.Name, r.Rev, r.FetchedAtPrecision}
+				k := recKey(r.Source, pd, f.Name, f.SHA256)
+				if old, ok := idx[k]; !ok || r.Rev < old.rev { // the earliest receipt of the same bytes dates them
+					idx[k] = receiptedAs{"raw/" + r.Source + "/" + pd + "/rev=" + r.Rev + "/" + f.Name, r.Rev, r.FetchedAtPrecision, f.Bytes}
+				}
 			}
 		}
 	}
@@ -596,6 +641,9 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 		if e.meta {
 			solarMeta(e, &problems)
 		}
+		if e.keptMeta != "" {
+			keptMeta(e, &problems)
+		}
 		if f, ok := idx[recKey(e.source, e.partDir, e.name, e.cSHA)]; ok && e.fetched == nil {
 			t := f.at
 			e.fetched, e.precision, e.origin, e.collector, e.rows = &t, f.precision, f.origin, f.collector, f.rows
@@ -637,6 +685,13 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 		c := g[0]
 		if sy, ok := rcpts[k]; ok {
 			c.result, c.target, c.rev, c.precision = "receipted: the hourly sync copies it", sy.target, sy.rev, sy.precision
+			if sy.bytes != c.cBytes { // the hourly sync would find no file holding what it names
+				c.result = "refused: its receipt names another size"
+				problems = append(problems, fmt.Sprintf("%s: its receipt says %d bytes, the file holds %d", c.abs, sy.bytes, c.cBytes))
+			}
+		} else if c.era {
+			c.result = "refused: recorded with a receipt that is missing"
+			problems = append(problems, c.abs+": its record is from a collector that wrote a receipt, and there is none: the collector retries it")
 		} else if st, ok := since[c.source]; ok && c.writes && c.fetched != nil && !c.fetched.Before(st) {
 			// fetched since this collector began writing receipts, yet without one: the collector
 			// retries it, and a revision the inventory made would conflict with the one it writes
@@ -662,10 +717,19 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 			d.rev, d.precision, d.target, d.dupOf, d.result = c.rev, c.precision, c.target, c.spool+"/"+c.rel, "duplicate"
 		}
 	}
+	stateAt := map[string]*entry{}
 	for _, e := range es {
 		switch {
 		case e.kind == "state":
 			e.target = "state/" + e.stateOf + "/version=1/" + e.name
+			if o, ok := stateAt[e.target]; ok && o.sha != e.sha {
+				o.result, e.result = "refused: other bytes for the same state file", "refused: other bytes for the same state file"
+				problems = append(problems, fmt.Sprintf("%s and %s: both %s", o.abs, e.abs, e.target))
+			} else if ok {
+				e.dupOf, e.result = o.spool+"/"+o.rel, "duplicate"
+			} else {
+				stateAt[e.target] = e
+			}
 		case e.target == "" && e.kind != "raw":
 			e.target = "none (" + map[string]string{"unmapped": "not yet mapped", "record": "a record: in the receipt",
 				"receipt": "a receipt: the hourly sync's", "operational": "operational", "link": "a link, not followed",
@@ -869,8 +933,20 @@ func opening(lake, date, out string, spools map[string]string, r roots, workers 
 	}
 	manDir := filepath.Join(lake, "manifests", "opening-"+date)
 	if !dry {
-		if m, _ := filepath.Glob(filepath.Join(lake, "manifests", "opening-*", "SHA256SUMS")); len(m) > 0 {
-			return fmt.Errorf("%s is written already: the opening inventory is made once", filepath.Dir(m[0]))
+		ds, err := os.ReadDir(filepath.Join(lake, "manifests"))
+		if err != nil {
+			return fmt.Errorf("manifests: %w: can't tell whether the opening inventory was made", err)
+		}
+		for _, d := range ds {
+			if !strings.HasPrefix(d.Name(), "opening-") {
+				continue
+			}
+			p := filepath.Join(lake, "manifests", d.Name(), "SHA256SUMS")
+			if _, err := os.Lstat(p); err == nil {
+				return fmt.Errorf("%s is written already: the opening inventory is made once", filepath.Dir(p))
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return fmt.Errorf("%s: %w: can't tell whether the opening inventory was made", p, err)
+			}
 		}
 	}
 	es, problems := inventory(spools, r, date, workers)

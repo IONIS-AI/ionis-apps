@@ -53,9 +53,13 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(live, "2026/09/15.jsonl.gz"), day)
 	putB(t, filepath.Join(live, "2026/09/fetched.tsv"), []byte("file\tbytes\tsha256\tfetched_at\turl\tnote\n"+
 		fmt.Sprintf("15.jsonl.gz\t%d\t%s\t2026-09-16T20:01:02Z\thttps://db1.wspr.live\t\n", len(day), shaOf(day))))
-	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.kept"), []byte("day 15, an older copy\n"))
-	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.meta.json"), []byte(`{"day":"2026-09-15"}`))
+	older := []byte("day 15, an older copy\n")
+	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.kept"), older)
+	putB(t, filepath.Join(live, "history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.meta.json"), []byte(`{"day":"2026-09-15","sha256":"`+shaOf(older)+`","rows":1}`))
 	putB(t, filepath.Join(live, ".wspr-live-download.lock"), nil)
+	dmg := []byte("damaged\n")
+	putB(t, filepath.Join(live, "history/2026/09/21.20260922T200102Z.cccccccccccc.jsonl.gz.kept"), dmg)
+	putB(t, filepath.Join(live, "history/2026/09/21.20260922T200102Z.cccccccccccc.jsonl.gz.meta.json"), []byte(`{"sha256":"`+shaOf(dmg)+`","rows":null,"rows_error":"unexpected EOF"}`))
 	// an identical refetch, a differing one, and a quarantined one
 	putB(t, filepath.Join(data, "wspr-live-refetch-2026-12-12/2026/09/15.jsonl.gz"), day)
 	putB(t, filepath.Join(data, "wspr-live-refetch-2026-12-12/2026/09/16.jsonl.gz"), []byte("day 16, refetched\n"))
@@ -78,7 +82,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(solar, "noaa_kp_index.json"), kp)
 	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.gz"), gz(t, kp))
 	b, _ = json.Marshal(map[string]any{"file": "noaa_kp_index.json", "url": "https://swpc/kp", "sha256": shaOf(kp),
-		"received_at": "2026-12-11T06:45:04.123Z", "collector": "solar-download", "etag": "e1"})
+		"fetched_at": "2026-12-11T06:45:04.123Z", "fetched_at_kind": "receipt", "etag": "e1"})
 	putB(t, filepath.Join(solar, "history/2026/12/11/064504-noaa_kp_index.json.meta.json"), b)
 	putB(t, filepath.Join(solar, "history/false-zeros-20261216T075343Z/dscovr.parquet"), []byte("PAR1 before the repair\n"))
 	putB(t, filepath.Join(solar, "dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json"), []byte("{}\n"))
@@ -152,6 +156,9 @@ func TestInventoryDecides(t *testing.T) {
 		t.Errorf("differing refetch: %s %s, %s %s", a.target, a.result, b.target, b.result)
 	}
 	want("wspr-data/live/history/2026/09/15.20260916T200102Z.aaaaaaaaaaaa.jsonl.gz.kept", "raw", "raw/wspr.live/year=2026/month=09/day=15/rev=opening-20261224-")
+	if k := want("wspr-data/live/history/2026/09/21.20260922T200102Z.cccccccccccc.jsonl.gz.kept", "raw", "raw/wspr.live/year=2026/month=09/day=21/rev=opening-"); k.status != "quarantined" || !strings.Contains(k.reason, "unexpected EOF") {
+		t.Errorf("kept damaged: %s %s", k.status, k.reason)
+	}
 	if q := want("wspr-data/wspr-live-quarantine-2026-12-13/refetch/2025/09/26.jsonl.gz", "raw", "raw/wspr.live/year=2025/month=09/day=26/rev=opening-"); q.status != "quarantined" {
 		t.Errorf("quarantine: status %s", q.status)
 	}
@@ -191,8 +198,8 @@ func TestInventoryDecides(t *testing.T) {
 	if l := want("rbn-data/2009/link", "link", "none"); l.sha != "" {
 		t.Errorf("link was read: %s", l.sha)
 	}
-	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/dscovr.parquet")
-	want("solar-data/raw/dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json", "state", "state/dscovr_false_zeros/version=1/meta.json")
+	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261216T075343Z/dscovr.parquet")
+	want("solar-data/raw/dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261217T000000Z/meta.json")
 	want("solar-data/raw/live_conditions.json", "derived", "none (made here")
 	want("solar-data/raw/README.md", "record", "none")
 	want("solar-data/raw/noaa_kp_index.json.tmp", "operational", "none")
@@ -334,6 +341,30 @@ func TestInventoryProblems(t *testing.T) {
 			putB(t, filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.gz"), gz(t, []byte("sfi\n")))
 			os.Symlink("/etc/hostname", filepath.Join(r.solar, "history/2026/12/12/010101-sfi.txt.meta.json"))
 		},
+		"a receipt naming another size": func(t *testing.T, r roots) {
+			sfi := []byte("sfi\n")
+			putB(t, filepath.Join(r.solar, "sfi.txt"), sfi)
+			rc := receipt.New("solar", map[string]any{"file": "sfi.txt"}, time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC), receipt.Origin{URL: "u"},
+				"solar-download", receipt.File{Name: "sfi.txt", Bytes: 99, SHA256: shaOf(sfi), RowsBasis: "unknown"})
+			receipt.Write(r.solar, rc)
+		},
+		"a receipt-era record without its receipt": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "history/2026/12/10/010101-sfi.txt.gz"), gz(t, []byte("sfi early\n")))
+			putB(t, filepath.Join(r.solar, "history/2026/12/10/010101-sfi.txt.meta.json"), []byte(`{"file":"sfi.txt","sha256":"`+shaOf([]byte("sfi early\n"))+`","received_at":"2026-12-10T01:01:01.000001Z","collector":"solar-download"}`))
+		},
+		"a kept wspr.live copy whose record names other bytes": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n")) // the run copies nothing at all, sfi.txt included
+			putB(t, filepath.Join(r.live, "history/2026/09/20.20260921T200102Z.bbbbbbbbbbbb.jsonl.gz.kept"), []byte("kept\n"))
+			putB(t, filepath.Join(r.live, "history/2026/09/20.20260921T200102Z.bbbbbbbbbbbb.jsonl.gz.meta.json"), []byte(`{"sha256":"`+strings.Repeat("1", 64)+`"}`))
+		},
+		"a fetched.tsv line too long to read": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			putB(t, filepath.Join(r.live, "2026/10/fetched.tsv"), append([]byte("file\tbytes\n"), bytes.Repeat([]byte("x"), 17<<20)...))
+		},
+		"two state files for one target": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			putB(t, filepath.Join(r.data, "wspr-bronze-export-2026-12-20/wspr-bronze-2026-05.parquet"), []byte("PAR1 another export\n"))
+		},
 		"a receipt the hourly sync would refuse": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "receipts/2026/12/x.solar.sfi.txt.receipt.json"), []byte(`{"receipt_version":1,"source":"solar","partition":{"file":"sfi.txt"},"files":[{"name":"sfi.txt"}]}`))
 		},
@@ -367,5 +398,16 @@ func TestInventoryOncePerLake(t *testing.T) {
 	}
 	if err := opening(lake, "20261225", t.TempDir(), spools, r, 2, false); err == nil || !strings.Contains(err.Error(), "made once") {
 		t.Fatalf("another date: %v", err)
+	}
+}
+
+func TestInventoryManifestsUnreadable(t *testing.T) {
+	spools, r, lake := plant(t)
+	os.RemoveAll(filepath.Join(lake, "manifests"))
+	if err := opening(lake, "20261224", t.TempDir(), spools, r, 2, false); err == nil || !strings.Contains(err.Error(), "can't tell") {
+		t.Fatalf("no manifests folder: %v", err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(lake, "raw", "*")); len(m) != 0 {
+		t.Fatalf("copied: %v", m)
 	}
 }
