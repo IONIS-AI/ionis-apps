@@ -117,6 +117,7 @@ type fetchRec struct {
 type roots struct {
 	live, data, wd, solar string
 	states                map[string]string // -state: folder -> state set name
+	lake                  string            // where a receipted fetch no spool file holds may already be
 }
 
 var (
@@ -128,7 +129,7 @@ var (
 	extractDay = regexp.MustCompile(`^wsprdaemon-extract/spots-minute-0-9/((\d{4})-(\d{2})-(\d{2})\.parquet)$`)
 	refetchDay = regexp.MustCompile(`^wspr-live-(refetch|quarantine)-(\d{4}-\d{2}-\d{2})/(?:[a-z]+/)?(\d{4})/(\d{2})/(\d{2})\.jsonl\.gz$`)
 	stampGz    = regexp.MustCompile(`^(history|live-history|dscovr-rtsw)/(\d{4})/(\d{2})/(\d{2})/(\d{6})-(?:\d+-)?([A-Za-z0-9][A-Za-z0-9._-]*?)(?:-\d+)?\.gz$`)
-	asServed   = regexp.MustCompile(`^(?:dscovr/[a-z0-9]+|goes-xrs/goes\d+)/\d{4}/\d{2}/([A-Za-z0-9][A-Za-z0-9._-]*\.nc(?:\.gz)?)$`)
+	asServed   = regexp.MustCompile(`^(?:dscovr/[a-z0-9]+|goes-xrs/goes\d+)/\d{4}/\d{2}/([A-Za-z0-9][A-Za-z0-9._-]*\.nc(?:\.gz)?)(?:\.\d{8}T\d{6}Z\.[0-9a-f]{12}\.kept)?$`)
 	operFile   = regexp.MustCompile(`(\.log|\.sh|\.days|\.lock|\.etag|\.partial|\.tmp)$|(^|/)\.[^/]*lock$|(^|/)\.partial-`)
 	falseZeros = regexp.MustCompile(`^(?:dscovr-rtsw/)?history/false-zeros-[^/]+/[^/]+$`)
 	wdExtract  = regexp.MustCompile(`^spots-minute-0-9/((\d{4})-(\d{2})-(\d{2})\.parquet)$`)
@@ -533,8 +534,8 @@ func collectorName(c string) string {
 
 // spoolReceipts indexes the receipts the collectors wrote, checked as the hourly sync checks them; a
 // receipt it would refuse is a problem, not a fetch left to it. since is when each source's receipts begin.
-func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receiptedAs, map[string]time.Time) {
-	idx, since := map[string]receiptedAs{}, map[string]time.Time{}
+func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receiptedAs, map[string]time.Time, map[string]bool) {
+	idx, since, revs := map[string]receiptedAs{}, map[string]time.Time{}, map[string]bool{}
 	for _, s := range sources(rt.live, rt.data, rt.solar) {
 		dir := filepath.Join(s.spool, "receipts") + string(filepath.Separator)
 		for _, e := range es {
@@ -563,13 +564,14 @@ func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receip
 			}
 			for _, f := range r.Files {
 				k := recKey(r.Source, pd, f.Name, f.SHA256)
+				revs[k+"|"+r.Rev] = true
 				if old, ok := idx[k]; !ok || r.Rev < old.rev { // the earliest receipt of the same bytes dates them
 					idx[k] = receiptedAs{"raw/" + r.Source + "/" + pd + "/rev=" + r.Rev + "/" + f.Name, r.Rev, r.FetchedAtPrecision, f.Bytes}
 				}
 			}
 		}
 	}
-	return idx, since
+	return idx, since, revs
 }
 
 // walk lists every file under each spool. An unreadable folder is a problem: the inventory would
@@ -641,7 +643,7 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 
 	idx, p := records(es, r)
 	problems = append(problems, p...)
-	rcpts, since := spoolReceipts(es, r, &problems)
+	rcpts, since, revs := spoolReceipts(es, r, &problems)
 	etags := map[string]string{}
 	for _, e := range es {
 		if e.kind == "record" && strings.HasSuffix(e.abs, ".etag") {
@@ -662,7 +664,16 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 		}
 		if f, ok := idx[recKey(e.source, e.partDir, e.name, e.cSHA)]; ok && e.fetched == nil {
 			t := f.at
-			e.fetched, e.precision, e.origin, e.collector, e.rows = &t, f.precision, f.origin, f.collector, f.rows
+			e.fetched, e.precision, e.origin, e.collector = &t, f.precision, f.origin, f.collector
+			if f.rows != nil {
+				e.rows = f.rows
+			}
+		} else if e.source == "wsprdaemon" && !ok {
+			// a day's .fetch.json beside it names other bytes: the file or its record is wrong
+			if fi, err := os.Lstat(e.abs + ".fetch.json"); err == nil && fi.Mode().IsRegular() {
+				e.result = "refused: its .fetch.json names other bytes"
+				problems = append(problems, e.abs+": its .fetch.json names other bytes")
+			}
 		}
 		if et, ok := etags[e.abs]; ok {
 			e.upstream.ETag = receipt.Optional(et)
@@ -699,15 +710,18 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 			return a.abs < b.abs
 		})
 		c := g[0]
+		for _, m := range g { // each record written with a receipt must have its own, not another fetch's of the same bytes
+			if m.era && m.fetched != nil && !revs[k+"|"+m.fetched.UTC().Format(receipt.RevLayout)] {
+				m.result = "refused: recorded with a receipt that is missing"
+				problems = append(problems, m.abs+": its record is from a collector that wrote a receipt, and there is none: the collector retries it")
+			}
+		}
 		if sy, ok := rcpts[k]; ok {
 			c.result, c.target, c.rev, c.precision = "receipted: the hourly sync copies it", sy.target, sy.rev, sy.precision
 			if sy.bytes != c.cBytes { // the hourly sync would find no file holding what it names
 				c.result = "refused: its receipt names another size"
 				problems = append(problems, fmt.Sprintf("%s: its receipt says %d bytes, the file holds %d", c.abs, sy.bytes, c.cBytes))
 			}
-		} else if c.era {
-			c.result = "refused: recorded with a receipt that is missing"
-			problems = append(problems, c.abs+": its record is from a collector that wrote a receipt, and there is none: the collector retries it")
 		} else if st, ok := since[c.coll]; ok && c.coll != "" && c.fetched != nil && !c.fetched.Before(st) {
 			// fetched since this collector began writing receipts, yet without one: the collector
 			// retries it, and a revision the inventory made would conflict with the one it writes
@@ -730,7 +744,26 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 			}
 		}
 		for _, d := range g[1:] {
+			if strings.HasPrefix(d.result, "refused") {
+				continue
+			}
 			d.rev, d.precision, d.target, d.dupOf, d.result = c.rev, c.precision, c.target, c.spool+"/"+c.rel, "duplicate"
+		}
+	}
+	// A receipt whose bytes no file in the spools holds must already be in the lake: otherwise the
+	// hourly sync can never copy it, and the opening would certify a fetch nobody has.
+	rkeys := make([]string, 0, len(rcpts))
+	for k := range rcpts {
+		rkeys = append(rkeys, k)
+	}
+	sort.Strings(rkeys)
+	for _, k := range rkeys {
+		if _, ok := groups[k]; ok {
+			continue
+		}
+		dir := filepath.Dir(filepath.Join(r.lake, filepath.FromSlash(rcpts[k].target)))
+		if _, err := os.Lstat(filepath.Join(dir, "_receipt.json")); r.lake == "" || err != nil {
+			problems = append(problems, fmt.Sprintf("%s: a receipt names bytes no spool file holds, and the lake doesn't have them", rcpts[k].target))
 		}
 	}
 	stateAt := map[string]*entry{}
@@ -965,6 +998,7 @@ func opening(lake, date, out string, spools map[string]string, r roots, workers 
 			}
 		}
 	}
+	r.lake = lake
 	es, problems := inventory(spools, r, date, workers)
 	log.Printf("%d files listed, %d problems", len(es), len(problems))
 	if !dry && len(problems) == 0 { // nothing is copied from an inventory that is already not right

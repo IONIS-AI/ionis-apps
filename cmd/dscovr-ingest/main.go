@@ -388,6 +388,11 @@ func main() {
 		}
 		rawDir = filepath.Join(base, "dscovr-rtsw")
 	}
+	// A poll's receipt goes in the solar spool, rawDir's parent, where the lake's sync reads it and
+	// looks for the poll under dscovr-rtsw/: another layout would keep polls the lake never gets.
+	if needRaw && !*repairF && filepath.Base(rawDir) != "dscovr-rtsw" {
+		log.Fatalf("-raw-dir %s: must be the solar spool's dscovr-rtsw folder, where the lake's sync finds the polls", rawDir)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -424,7 +429,7 @@ func main() {
 		if *dryRun {
 			return
 		}
-		at := time.Now().UTC().Truncate(time.Microsecond) // the kept name's second is the receipt's
+		at := receipt.At(time.Now()) // never earlier than the poll; the kept name's second is the receipt's
 		path, err := rawsave.Save(rawDir, name, body, at)
 		if err != nil {
 			log.Fatalf("Keeping the raw %s response failed, so nothing was inserted: %v", name, err)

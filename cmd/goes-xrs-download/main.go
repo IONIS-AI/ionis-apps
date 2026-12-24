@@ -80,6 +80,12 @@ func main() {
 		}
 		root = filepath.Join(sd, "goes-xrs")
 	}
+	// Each file's receipt goes in the solar spool, root's parent, where the lake's sync reads it and
+	// looks for the file under goes-xrs/: another layout would keep files the lake never gets.
+	if filepath.Base(filepath.Clean(root)) != "goes-xrs" {
+		fmt.Fprintf(os.Stderr, "-dest %s: must be the solar spool's goes-xrs folder, where the lake's sync finds the files\n", root)
+		os.Exit(2)
+	}
 	c := common.HTTPSClient(*timeout)
 	fmt.Printf("goes-xrs-download v%s\n  mirror %s\n", Version, root)
 

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 var Version = "dev"
@@ -77,6 +78,12 @@ func main() {
 			os.Exit(1)
 		}
 		root = filepath.Join(sd, "dscovr")
+	}
+	// Each file's receipt goes in the solar spool, root's parent, where the lake's sync reads it and
+	// looks for the file under dscovr/: another layout would keep files the lake never gets.
+	if filepath.Base(filepath.Clean(root)) != "dscovr" {
+		fmt.Fprintf(os.Stderr, "-dest %s: must be the solar spool's dscovr folder, where the lake's sync finds the files\n", root)
+		os.Exit(2)
 	}
 	client := common.HTTPSClient(*timeout)
 	fmt.Printf("dscovr-archive-download v%s\n  mirror %s\n", Version, root)
@@ -207,6 +214,20 @@ func fetch(c *http.Client, base string, o object, dst, spool string) error {
 	if err := common.RecordFile(tmp, dst, u, time.Now()); err != nil { // #78:A3
 		os.Remove(tmp)
 		return err
+	}
+	// A file NCEI has replaced (its listed size changed) is fetched again: the earlier copy is kept
+	// beside it as <name>.<mtime>.<sha12>.kept, never overwritten, since its receipt names those bytes.
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+		_, sum, err := receipt.HashFile(dst)
+		if err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		kept := dst + "." + fi.ModTime().UTC().Format("20060102T150405Z") + "." + sum[:12] + ".kept"
+		if err := os.Link(dst, kept); err != nil && !os.IsExist(err) {
+			os.Remove(tmp)
+			return fmt.Errorf("keeping the earlier %s: %w", filepath.Base(dst), err)
+		}
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		return err

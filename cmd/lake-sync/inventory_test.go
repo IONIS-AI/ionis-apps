@@ -87,6 +87,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(solar, "history/false-zeros-20261216T075343Z/dscovr.parquet"), []byte("PAR1 before the repair\n"))
 	putB(t, filepath.Join(solar, "dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json"), []byte("{}\n"))
 	putB(t, filepath.Join(solar, "live_conditions.json"), []byte("{}\n"))
+	putB(t, filepath.Join(solar, "dscovr/m1m/2017/09/oe_m1m.nc.gz.20260924T000000Z.aaaaaaaaaaaa.kept"), []byte("\x1f\x8b m1m old\n"))
 	putB(t, filepath.Join(solar, "README.md"), []byte("readme\n"))
 	putB(t, filepath.Join(solar, "noaa_kp_index.json.tmp"), []byte("partial\n"))
 	putB(t, filepath.Join(data, "wsprdaemon/spots-minute-0-9/2023-10-02.parquet"), []byte("PAR1 minutes 0-9, default folder\n"))
@@ -109,7 +110,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(state, "solar_kp_versions.parquet"), []byte("PAR1 versions\n"))
 
 	spools = map[string]string{"wspr-data": data, "solar-data": filepath.Dir(solar), "rbn-data": other, "state-solar_versions": state}
-	r = roots{live: live, data: data, wd: filepath.Join(data, "wsprdaemon"), solar: solar, states: map[string]string{state: "solar_versions"}}
+	r = roots{live: live, data: data, wd: filepath.Join(data, "wsprdaemon"), solar: solar, states: map[string]string{state: "solar_versions"}, lake: lake}
 	return spools, r, lake
 }
 
@@ -207,6 +208,7 @@ func TestInventoryDecides(t *testing.T) {
 	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261216T075343Z/dscovr.parquet")
 	want("solar-data/raw/dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261217T000000Z/meta.json")
 	want("solar-data/raw/live_conditions.json", "derived", "none (made here")
+	want("solar-data/raw/dscovr/m1m/2017/09/oe_m1m.nc.gz.20260924T000000Z.aaaaaaaaaaaa.kept", "raw", "raw/solar/file=oe_m1m.nc.gz/rev=opening-")
 	want("solar-data/raw/README.md", "record", "none")
 	want("solar-data/raw/noaa_kp_index.json.tmp", "operational", "none")
 	want("wspr-data/wsprdaemon/spots-minute-0-9/2023-10-02.parquet", "raw", "raw/wsprdaemon/table=spots_minute_0_9/year=2023/month=10/day=02/rev=opening-")
@@ -379,6 +381,23 @@ func TestInventoryProblems(t *testing.T) {
 				"ionis-dscovr-ingest/4.32.0 (+https://github.com/IONIS-AI/ionis-apps)", receipt.File{Name: "plasma", Bytes: int64(len(first)), SHA256: shaOf(first), RowsBasis: "unknown"})
 			receipt.Write(r.solar, rc)
 			putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/141500-plasma.gz"), gz(t, []byte("plasma later, no receipt\n")))
+		},
+		"a receipt whose bytes are nowhere": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi now\n"))
+			rc := receipt.New("solar", map[string]any{"file": "sfi.txt"}, time.Date(2026, 12, 24, 12, 50, 0, 0, time.UTC), receipt.Origin{URL: "u"},
+				"solar-download", receipt.File{Name: "sfi.txt", Bytes: 7, SHA256: shaOf([]byte("sfi old")), RowsBasis: "unknown"})
+			receipt.Write(r.solar, rc)
+		},
+		"a WsprDaemon day whose .fetch.json names other bytes": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			putB(t, filepath.Join(r.wd, "noise/2020-04-01.parquet"), []byte("PAR1 noise\n"))
+			putB(t, filepath.Join(r.wd, "noise/2020-04-01.parquet.fetch.json"), []byte(`{"file":"2020-04-01.parquet","table":"noise","day":"2020-04-01","fetched_at":"2026-12-12T00:00:00Z","sha256":"`+strings.Repeat("2", 64)+`"}`))
+		},
+		"a later receipt-era fetch of bytes seen before, without its receipt": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			kp := []byte("kp\n") // the same bytes as the fixture's 2026-12-11 history entry
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/131500-noaa_kp_index.json.gz"), gz(t, kp))
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/131500-noaa_kp_index.json.meta.json"), []byte(`{"file":"noaa_kp_index.json","sha256":"`+shaOf(kp)+`","received_at":"2026-12-24T13:15:00.000001Z","collector":"x"}`))
 		},
 		"a receipt the hourly sync would refuse": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "receipts/2026/12/x.solar.sfi.txt.receipt.json"), []byte(`{"receipt_version":1,"source":"solar","partition":{"file":"sfi.txt"},"files":[{"name":"sfi.txt"}]}`))

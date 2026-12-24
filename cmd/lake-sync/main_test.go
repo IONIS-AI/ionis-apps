@@ -274,8 +274,14 @@ func TestOtherSolarCollectorsAreFound(t *testing.T) {
 	gzf := put(t, filepath.Join(solar, "dscovr/f1m/2017/09/oe_f1m.nc.gz"), "\x1f\x8b f1m\n")
 	rcpt(t, solar, "solar", map[string]any{"file": gzf.Name}, at, gzf)
 
+	// a DSCOVR file NCEI replaced: the earlier copy is kept beside it, and its receipt finds it there
+	old := put(t, filepath.Join(solar, "dscovr/m1m/2017/09/oe_m1m.nc.gz.20260924T000000Z.aaaaaaaaaaaa.kept"), "\x1f\x8b m1m old\n")
+	old.Name = "oe_m1m.nc.gz"
+	rcpt(t, solar, "solar", map[string]any{"file": old.Name}, at, old)
+	put(t, filepath.Join(solar, "dscovr/m1m/2017/09/oe_m1m.nc.gz"), "\x1f\x8b m1m new\n")
+
 	done, _, failures := run(lake, sources("", "", solar))
-	if len(failures) > 0 || done != 4 {
+	if len(failures) > 0 || done != 5 {
 		t.Fatalf("done %d, failures %v", done, failures)
 	}
 	rev := "rev=" + at.Format(receipt.RevLayout)
@@ -284,6 +290,7 @@ func TestOtherSolarCollectorsAreFound(t *testing.T) {
 		"raw/solar/file=mag/rev=" + at.Add(time.Microsecond).Format(receipt.RevLayout) + "/mag": "mag two\n",
 		"raw/solar/file=sci_x_d20261215.nc/" + rev + "/sci_x_d20261215.nc":                      "HDF5 x\n",
 		"raw/solar/file=oe_f1m.nc.gz/" + rev + "/oe_f1m.nc.gz":                                  "\x1f\x8b f1m\n",
+		"raw/solar/file=oe_m1m.nc.gz/" + rev + "/oe_m1m.nc.gz":                                  "\x1f\x8b m1m old\n",
 	} {
 		if got := read(t, filepath.Join(lake, p)); got != want {
 			t.Errorf("%s: %q", p, got)
