@@ -1,0 +1,11 @@
+[Unit]
+Description=Copy the collectors' fetches into the lake, verified
+
+[Timer]
+# Hourly. A fetch stays on its spool until it is in the lake, and the spool is never changed by
+# this, so an hour's lag loses nothing.
+OnCalendar=*:20
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,17 @@
+[Unit]
+# Every fetch the collectors recorded (a receipt in a spool's receipts/), copied into the lake's
+# raw zone and checked by SHA-256 there (IONIS Data Spec LAKE.md, IONIS-LAKE-0010 to -0012). Reads
+# the spools only. Fails on any receipt it could not copy, so the morning health check names it.
+Description=Copy the collectors' fetches into the lake, verified
+Documentation=https://github.com/IONIS-AI/ionis-apps
+# Not enabled by the package: the host's lake mounts come first (fleet-ops), and the timer with them.
+
+[Service]
+Type=oneshot
+User=ionis-ingest
+Group=ionis-data
+# Site paths. The binaries ship none; see /etc/ionis-apps/paths.conf.
+EnvironmentFile=-/etc/ionis-apps/paths.conf
+ExecStart=/usr/bin/lake-sync
+Nice=10
+IOSchedulingClass=idle

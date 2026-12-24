@@ -16,7 +16,8 @@
 # =============================================================================
 set -e
 
-SOLAR_DATA_DIR="${SOLAR_DATA_DIR:-/mnt/solar-data/raw}"
+# The site's solar spool, the one the archive collectors and lake-sync use (paths.conf).
+SOLAR_DATA_DIR="${SOLAR_DATA_DIR:-${IONIS_SOLAR_DATA_DIR:-/mnt/solar-data/raw}}"
 DO_REFRESH=false
 
 # Parse args
