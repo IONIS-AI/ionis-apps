@@ -344,7 +344,7 @@ func syncOne(lake string, s source, path string) (result, error) {
 			return 0, fmt.Errorf("file %q, sha256 %q", f.Name, f.SHA256)
 		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirUnder(filepath.Join(lake, "raw"), dir); err != nil {
 		return 0, err
 	}
 	for _, f := range r.Files {
@@ -365,6 +365,40 @@ func syncOne(lake string, s source, path string) (result, error) {
 	return synced, writeReceipt(b, rcpt)
 }
 
+// mkdirUnder makes dir, under root, refusing any folder on the way that is a link: a revision
+// written through one would land outside the lake while the run reported it copied. root must
+// still be a mount of its own (checked again here, for every revision).
+func mkdirUnder(root, dir string) error {
+	if checkMount && !mounted(root) {
+		return fmt.Errorf("%s is no longer mounted", root)
+	}
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("%s is not under %s", dir, root)
+	}
+	p := root
+	for _, c := range strings.Split(rel, string(filepath.Separator)) {
+		p = filepath.Join(p, c)
+		fi, err := os.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			if err := os.Mkdir(p, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+				return err
+			}
+			fi, err = os.Lstat(p)
+		}
+		if err != nil {
+			return err
+		}
+		if !fi.IsDir() {
+			return fmt.Errorf("%s is not a folder (a link?): refused", p)
+		}
+	}
+	return nil
+}
+
+// checkMount is main's: tests and -allow-unmounted run on an ordinary folder.
+var checkMount = false
+
 // mounted says whether dir is a mount of its own, not a folder on its parent's filesystem: an
 // unmounted mount point would take the lake's copies onto the local disk.
 func mounted(dir string) bool {
@@ -380,12 +414,19 @@ func mounted(dir string) bool {
 func receipts(dir, source string) ([]string, error) {
 	var out []string
 	suffix, prefix := ".receipt.json", "."+source+"."
+	if fi, err := os.Lstat(dir); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a folder (a link?): its receipts would not be read", dir)
+	}
 	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if p == dir && errors.Is(err, fs.ErrNotExist) {
-				return filepath.SkipAll
-			}
 			return err
+		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("%s is a link: its receipts would not be read", p)
 		}
 		if !d.IsDir() && strings.HasSuffix(d.Name(), suffix) && strings.Contains(d.Name(), prefix) {
 			out = append(out, p)
@@ -432,7 +473,8 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if !*unmounted && !mounted(filepath.Join(lake, "raw")) {
+	checkMount = !*unmounted
+	if checkMount && !mounted(filepath.Join(lake, "raw")) {
 		log.Fatalf("%s is not mounted: nothing copied", filepath.Join(lake, "raw"))
 	}
 	srcs := sources(os.Getenv("IONIS_WSPR_LIVE_DIR"), os.Getenv("IONIS_WSPR_DATA_DIR"), os.Getenv("IONIS_SOLAR_DATA_DIR"))

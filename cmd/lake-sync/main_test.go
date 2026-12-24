@@ -79,7 +79,7 @@ func spools(t *testing.T) (live, data, solar string) {
 
 func TestEveryRevisionIsCopiedAndVerified(t *testing.T) {
 	live, data, solar := spools(t)
-	lake := t.TempDir()
+	lake := lakeDir(t)
 	done, skipped, failures := run(lake, sources(live, data, solar))
 	if len(failures) != 0 || done != 5 || skipped != 0 {
 		t.Fatalf("done %d skipped %d failures %v", done, skipped, failures)
@@ -121,7 +121,7 @@ func TestEveryRevisionIsCopiedAndVerified(t *testing.T) {
 func TestBytesNowhereAreRefusedAndNothingIsWritten(t *testing.T) {
 	live, _, _ := spools(t)
 	os.WriteFile(filepath.Join(live, "2026", "12", "03.jsonl.gz"), []byte("changed under us"), 0o644)
-	lake := t.TempDir()
+	lake := lakeDir(t)
 	done, _, failures := run(lake, sources(live, "", ""))
 	if done != 1 || len(failures) != 1 || !strings.Contains(failures[0], "refused") {
 		t.Fatalf("done %d failures %v", done, failures)
@@ -133,7 +133,7 @@ func TestBytesNowhereAreRefusedAndNothingIsWritten(t *testing.T) {
 
 func TestTheLakeIsNeverReplaced(t *testing.T) {
 	_, data, _ := spools(t)
-	lake := t.TempDir()
+	lake := lakeDir(t)
 	dir := filepath.Join(lake, "raw/wsprnet/year=2026/month=11/rev=20261223T201959.123456Z")
 	os.MkdirAll(dir, 0o755)
 	os.WriteFile(filepath.Join(dir, "wsprspots-2026-11.csv.gz"), []byte("other"), 0o644)
@@ -156,7 +156,7 @@ func TestABadPartitionIsRefused(t *testing.T) {
 	spool := t.TempDir()
 	f := put(t, filepath.Join(spool, "..x"), "x")
 	rcpt(t, spool, "solar", map[string]any{"file": "../../etc"}, at, f)
-	if _, _, failures := run(t.TempDir(), sources("", "", spool)); len(failures) != 1 || !strings.Contains(failures[0], "partition") {
+	if _, _, failures := run(lakeDir(t), sources("", "", spool)); len(failures) != 1 || !strings.Contains(failures[0], "partition") {
 		t.Fatalf("failures %v", failures)
 	}
 }
@@ -171,10 +171,38 @@ func TestAnUnreadableReceiptsFolderIsReported(t *testing.T) {
 	month := filepath.Join(data, "receipts", "2026", "12")
 	os.Chmod(month, 0)
 	defer os.Chmod(month, 0o755)
-	if _, _, failures := run(t.TempDir(), sources("", data, "")[:1]); len(failures) != 1 || !strings.Contains(failures[0], "receipts") {
+	if _, _, failures := run(lakeDir(t), sources("", data, "")[:1]); len(failures) != 1 || !strings.Contains(failures[0], "receipts") {
 		t.Fatalf("failures %v", failures)
 	}
-	if done, _, failures := run(t.TempDir(), sources(t.TempDir(), "", "")); done != 0 || len(failures) != 0 {
+	if done, _, failures := run(lakeDir(t), sources(t.TempDir(), "", "")); done != 0 || len(failures) != 0 {
 		t.Fatalf("an empty spool: done %d failures %v", done, failures)
 	}
+}
+
+// A link on the way into the lake, or in a spool's receipts/, is refused, never followed or skipped.
+func TestLinksAreRefused(t *testing.T) {
+	_, data, _ := spools(t)
+	lake, elsewhere := lakeDir(t), t.TempDir()
+	os.MkdirAll(filepath.Join(lake, "raw"), 0o755)
+	os.Symlink(elsewhere, filepath.Join(lake, "raw", "wsprnet"))
+	if _, _, failures := run(lake, sources("", data, "")[:1]); len(failures) != 1 || !strings.Contains(failures[0], "link") {
+		t.Fatalf("failures %v", failures)
+	}
+	if ents, _ := os.ReadDir(elsewhere); len(ents) != 0 {
+		t.Fatalf("written through the link: %v", ents)
+	}
+	spool := t.TempDir()
+	os.Symlink(filepath.Join(data, "receipts"), filepath.Join(spool, "receipts"))
+	if _, _, failures := run(lakeDir(t), []source{{name: "wsprnet", spool: spool}}); len(failures) != 1 || !strings.Contains(failures[0], "link") {
+		t.Fatalf("failures %v", failures)
+	}
+}
+
+// lakeDir is a lake with its raw/ (in production, a mount of its own).
+func lakeDir(t *testing.T) string {
+	lake := t.TempDir()
+	if err := os.Mkdir(filepath.Join(lake, "raw"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return lake
 }
