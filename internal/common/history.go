@@ -47,6 +47,16 @@ type FetchRecord struct {
 func KeepFetch(root, name, src string, resp *http.Response, body []byte, received time.Time) (string, error) {
 	sum := sha256.Sum256(body)
 	if last, ok := lastKept(filepath.Join(root, "history"), name); ok && last.SHA256 == hex.EncodeToString(sum[:]) {
+		// The last kept fetch's receipt, if an earlier run kept the fetch but failed to write it.
+		if last.FetchedAtKind == "receipt" {
+			if t, err := time.Parse(ReceiptLayout, last.FetchedAt); err == nil {
+				if r := solarReceipt(last, t, resp); !receipt.Exists(root, r) {
+					if _, err := receipt.Write(root, r); err != nil {
+						return "", fmt.Errorf("the receipt of the kept %s of %s: %w", name, last.FetchedAt, err)
+					}
+				}
+			}
+		}
 		return "", nil
 	}
 	t := ReceiptTime(received)
@@ -79,15 +89,21 @@ func KeepFetch(root, name, src string, resp *http.Response, body []byte, receive
 		os.Remove(base + ".gz") // ours, written a moment ago: a body without its record is no entry
 		return "", err
 	}
-	// The lake's receipt (IONIS-LAKE-0010), beside the record: the bytes it names are this entry's,
-	// ungzipped. A failure is returned, so the fetch is reported and the next one tries again.
-	r := receipt.New("solar", map[string]any{"file": name}, received, receipt.Origin{URL: rec.URL}, collector(resp),
-		receipt.File{Name: name, Bytes: int64(len(body)), SHA256: rec.SHA256, RowsBasis: "unknown"})
-	r.Upstream = receipt.Upstream{ETag: receipt.Optional(rec.ETag), LastModified: receipt.Optional(rec.LastModified)}
-	if _, err := receipt.Write(root, r); err != nil {
+	// The lake's receipt (IONIS-LAKE-0010), after the entry it names (its bytes, ungzipped), at the
+	// record's millisecond. A failure is returned; the next fetch of the same bytes writes it.
+	if _, err := receipt.Write(root, solarReceipt(rec, t, resp)); err != nil {
 		return base + ".gz", fmt.Errorf("kept %s, but its receipt: %w", base+".gz", err)
 	}
 	return base + ".gz", nil
+}
+
+// solarReceipt is the receipt of the kept fetch rec, made at t (its record's millisecond).
+func solarReceipt(rec FetchRecord, t time.Time, resp *http.Response) receipt.Receipt {
+	r := receipt.New("solar", map[string]any{"file": rec.File}, t, receipt.Origin{URL: rec.URL}, collector(resp),
+		receipt.File{Name: rec.File, Bytes: int64(rec.Bytes), SHA256: rec.SHA256, RowsBasis: "unknown"})
+	r.SetFetched(t, "millisecond")
+	r.Upstream = receipt.Upstream{ETag: receipt.Optional(rec.ETag), LastModified: receipt.Optional(rec.LastModified)}
+	return r
 }
 
 // collector names the program that made a fetch: the User-Agent its request carried.

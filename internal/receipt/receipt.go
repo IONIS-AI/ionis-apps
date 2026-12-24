@@ -82,10 +82,23 @@ func At(t time.Time) time.Time {
 // New is a receipt for a fetch completed at fetched (after the body was read), with the
 // fields every receipt has; the caller adds the rest.
 func New(source string, partition map[string]any, fetched time.Time, origin Origin, collector string, files ...File) Receipt {
-	t := At(fetched)
-	s := t.Format("2006-01-02T15:04:05.000000Z")
-	return Receipt{ReceiptVersion: Version, Source: source, Partition: partition, Rev: t.Format(RevLayout),
-		FetchedAt: &s, FetchedAtPrecision: "microsecond", Origin: origin, Collector: collector, Status: "ok", Files: files}
+	r := Receipt{ReceiptVersion: Version, Source: source, Partition: partition, Origin: origin, Collector: collector,
+		Status: "ok", Files: files}
+	r.SetFetched(At(fetched), "microsecond")
+	return r
+}
+
+// SetFetched sets the fetch time and the revision it names, at a precision of microsecond or
+// millisecond: a collector whose own record holds milliseconds (solar's history) uses those, so the
+// receipt and the record agree and the receipt can be written again from the record.
+func (r *Receipt) SetFetched(t time.Time, precision string) {
+	t = t.UTC()
+	layout := "2006-01-02T15:04:05.000000Z"
+	if precision == "millisecond" {
+		layout = "2006-01-02T15:04:05.000Z"
+	}
+	s := t.Format(layout)
+	r.FetchedAt, r.FetchedAtPrecision, r.Rev = &s, precision, t.Format(RevLayout)
 }
 
 // Optional is s, or nil for "": an absent header is null in a receipt, never "".
@@ -118,7 +131,7 @@ func Write(spool string, r Receipt) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	path := filepath.Join(dir, r.Rev+"."+r.Source+"."+filepath.Base(r.Files[0].Name)+".receipt.json")
+	path := pathOf(spool, r, t)
 	tmp, err := os.CreateTemp(dir, ".receipt-*")
 	if err != nil {
 		return "", err
@@ -139,12 +152,60 @@ func Write(spool string, r Receipt) (string, error) {
 		return "", err
 	}
 	if err := os.Link(tmp.Name(), path); err != nil {
-		if old, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(old, b) {
+		if old, rerr := os.ReadFile(path); rerr == nil {
+			if bytes.Equal(old, b) {
+				return path, nil
+			}
+			return "", fmt.Errorf("receipt %s: another receipt for the same fetch time, file and source", path)
+		}
+		if !os.IsExist(err) {
+			// a filesystem without hard links: created exclusively in place instead
+			if werr := writeExclusive(path, b); werr != nil {
+				return "", fmt.Errorf("receipt %s: %w", path, werr)
+			}
 			return path, nil
 		}
-		return "", fmt.Errorf("receipt %s: %w (another receipt for the same fetch time, file and source)", path, err)
+		return "", fmt.Errorf("receipt %s: %w", path, err)
 	}
 	return path, nil
+}
+
+// writeExclusive creates path, which must not exist, with b, and removes it again if the write fails.
+func writeExclusive(path string, b []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+func pathOf(spool string, r Receipt, t time.Time) string {
+	return filepath.Join(spool, "receipts", t.Format("2006"), t.Format("01"),
+		r.Rev+"."+r.Source+"."+filepath.Base(r.Files[0].Name)+".receipt.json")
+}
+
+// Exists says whether a receipt for r's fetch time, source and first file is already in spool.
+func Exists(spool string, r Receipt) bool {
+	t, err := time.Parse(RevLayout, r.Rev)
+	if err != nil || len(r.Files) == 0 {
+		return false
+	}
+	_, err = os.Lstat(pathOf(spool, r, t))
+	return err == nil
 }
 
 // HashFile is the size and SHA-256 (hex) of the file at path.

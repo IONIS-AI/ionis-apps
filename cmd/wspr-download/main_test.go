@@ -78,3 +78,23 @@ func TestARefusedCopyHasNoReceipt(t *testing.T) {
 		t.Fatalf("receipts %v", recs)
 	}
 }
+
+// A kept copy already there with other bytes stops the replacement: the live archive stays.
+func TestAKeptCopyWithOtherBytesStopsTheReplacement(t *testing.T) {
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "wsprspots-2026-04.csv.gz")
+	os.WriteFile(dest, []byte("part"), 0o644)
+	if err := keepEarlier(dest); err != nil {
+		t.Fatal(err)
+	}
+	kept, _ := filepath.Glob(filepath.Join(dir, "history", "*.kept"))
+	os.Remove(kept[0])
+	os.WriteFile(kept[0], []byte("else"), 0o644)
+	srv := serve(t, "the whole month")
+	if _, err := downloadFile(context.Background(), srv.Client(), srv.URL, dest); err == nil {
+		t.Fatal("replaced with a mismatched kept copy")
+	}
+	if got, _ := os.ReadFile(dest); string(got) != "part" {
+		t.Fatalf("live archive %q", got)
+	}
+}

@@ -510,6 +510,7 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	h := sha256.New()
 	w := &errWriter{w: out}
 	n, copyErr := io.Copy(io.MultiWriter(w, h), io.LimitReader(resp.Body, maxBody+1))
+	received := f.now() // the body read: the receipt's fetch time (IONIS-LAKE-0010)
 	closeErr := out.Close()
 	if w.err != nil {
 		return FetchRecord{}, 0, localError{w.err}
@@ -658,10 +659,12 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		if err := writeRecord(final+".fetch.json", rec); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
-		if err := writeReceipt(final, rec, fetched); err != nil {
+		if err := os.Rename(part, final); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
-		if err := os.Rename(part, final); err != nil {
+		// the lake's receipt, once the file and its record are in place: a failure leaves a day
+		// without one, which the lake's sync reports
+		if err := writeReceipt(final, rec, received); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
 		return rec, 0, nil
@@ -675,10 +678,10 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 	if err := writeRecord(final+".fetch.json", rec); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
-	if err := writeReceipt(final, rec, fetched); err != nil {
+	if err := os.Link(part, final); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
-	if err := os.Link(part, final); err != nil {
+	if err := writeReceipt(final, rec, received); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
 	return rec, 0, nil // the part file, now a second name, goes with the deferred clean-up

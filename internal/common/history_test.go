@@ -123,3 +123,24 @@ func TestReceiptTime(t *testing.T) {
 		}
 	}
 }
+
+// A kept fetch whose receipt was never written gets it from the next identical fetch.
+func TestKeepFetchRepairsAMissingReceipt(t *testing.T) {
+	root := t.TempDir()
+	t0 := time.Date(2026, 12, 11, 5, 40, 7, 0, time.UTC)
+	if _, err := KeepFetch(root, "kp.txt", "u", nil, []byte("v1"), t0); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := filepath.Glob(filepath.Join(root, "receipts/*/*/*.receipt.json"))
+	if len(m) != 1 {
+		t.Fatalf("receipts %v", m)
+	}
+	want, _ := os.ReadFile(m[0])
+	os.Remove(m[0])
+	if kept, err := KeepFetch(root, "kp.txt", "u", nil, []byte("v1"), t0.Add(time.Hour)); err != nil || kept != "" {
+		t.Fatalf("kept %q err %v", kept, err)
+	}
+	if got, err := os.ReadFile(m[0]); err != nil || string(got) != string(want) {
+		t.Fatalf("repaired receipt %s, want %s: %v", got, want, err)
+	}
+}
