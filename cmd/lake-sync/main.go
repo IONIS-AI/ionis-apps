@@ -554,6 +554,7 @@ func main() {
 	out := flag.String("out", "", "-opening: where the inventory goes on a dry run or when it is not certified")
 	dry := flag.Bool("dry-run", false, "-opening: list and hash only; copy nothing")
 	workers := flag.Int("workers", 4, "-opening: files hashed at once")
+	attach := flag.String("attach", "", "-opening: documents to write into the manifest beside the inventory, path,path")
 	flag.Parse()
 	if *version {
 		fmt.Println("lake-sync", Version)
@@ -564,8 +565,8 @@ func main() {
 		log.Fatal(err)
 	}
 	checkMount = !*unmounted
-	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry) {
-		log.Fatal("-spools, -state, -out and -dry-run are -opening's: nothing done")
+	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry || *attach != "") {
+		log.Fatal("-spools, -state, -out, -attach and -dry-run are -opening's: nothing done")
 	}
 	if *openingF != "" {
 		pairs := func(s string) (map[string]string, error) {
@@ -595,6 +596,11 @@ func main() {
 		}
 		r := roots{live: os.Getenv("IONIS_WSPR_LIVE_DIR"), data: os.Getenv("IONIS_WSPR_DATA_DIR"),
 			solar: os.Getenv("IONIS_SOLAR_DATA_DIR"), states: map[string]string{}}
+		for _, p := range strings.Split(*attach, ",") {
+			if p != "" {
+				r.attach = append(r.attach, p)
+			}
+		}
 		if r.live == "" || r.data == "" || r.solar == "" {
 			log.Fatal("-opening needs IONIS_WSPR_LIVE_DIR, IONIS_WSPR_DATA_DIR and IONIS_SOLAR_DATA_DIR: without them every fetch would be unmapped")
 		}

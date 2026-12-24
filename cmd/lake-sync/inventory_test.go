@@ -224,6 +224,9 @@ func TestInventoryDecides(t *testing.T) {
 
 func TestInventoryCopies(t *testing.T) {
 	spools, r, lake := plant(t)
+	doc := filepath.Join(t.TempDir(), "cannot-reconstruct.md")
+	putB(t, doc, []byte("# What the lake cannot reconstruct\n"))
+	r.attach = []string{doc}
 	if err := opening(lake, "20261224", filepath.Join(t.TempDir(), "out"), spools, r, 2, false); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +262,10 @@ func TestInventoryCopies(t *testing.T) {
 	if n, _ := filepath.Glob(filepath.Join(lake, "raw/wspr.live/year=2026/month=09/day=15/rev=*")); len(n) != 2 {
 		t.Errorf("day 15 revisions: %v (the recorded one and the kept older copy)", n)
 	}
-	for _, f := range []string{"inventory.parquet", "inventory-summary.md", "SHA256SUMS"} {
+	if sums, _ := os.ReadFile(filepath.Join(lake, "manifests/opening-20261224/SHA256SUMS")); !strings.Contains(string(sums), "  cannot-reconstruct.md\n") {
+		t.Errorf("SHA256SUMS:\n%s", sums)
+	}
+	for _, f := range []string{"inventory.parquet", "inventory-summary.md", "cannot-reconstruct.md", "SHA256SUMS"} {
 		if _, err := os.Lstat(filepath.Join(lake, "manifests/opening-20261224", f)); err != nil {
 			t.Errorf("manifest: %v", err)
 		}

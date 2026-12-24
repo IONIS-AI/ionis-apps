@@ -118,6 +118,7 @@ type roots struct {
 	live, data, wd, solar string
 	states                map[string]string // -state: folder -> state set name
 	lake                  string            // where a receipted fetch no spool file holds may already be
+	attach                []string          // -attach: documents written into the manifest beside the inventory
 }
 
 var (
@@ -940,7 +941,7 @@ func summary(es []*entry, date string, problems []string) string {
 
 // writeManifest writes the inventory into dir: the Parquet, the summary, and SHA256SUMS last, so a
 // folder with SHA256SUMS is complete. publish never replaces a file.
-func writeManifest(dir string, es []*entry, sum string) error {
+func writeManifest(dir string, es []*entry, sum string, attached map[string][]byte) error {
 	tmp, err := os.CreateTemp("", "inventory-*.parquet")
 	if err != nil {
 		return err
@@ -958,6 +959,17 @@ func writeManifest(dir string, es []*entry, sum string) error {
 		name string
 		b    []byte
 	}{{"inventory.parquet", pq}, {"inventory-summary.md", []byte(sum)}}
+	names := make([]string, 0, len(attached))
+	for n := range attached {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		files = append(files, struct {
+			name string
+			b    []byte
+		}{n, attached[n]})
+	}
 	var sums strings.Builder
 	for _, f := range files {
 		h := sha256.Sum256(f.b)
@@ -999,6 +1011,18 @@ func opening(lake, date, out string, spools map[string]string, r roots, workers 
 		}
 	}
 	r.lake = lake
+	attached := map[string][]byte{} // read first: a document that can't be read stops the run before anything is copied
+	for _, p := range r.attach {
+		n := filepath.Base(p)
+		if !safeName.MatchString(n) || n == "inventory.parquet" || n == "inventory-summary.md" || n == "SHA256SUMS" || attached[n] != nil {
+			return fmt.Errorf("-attach %s: a name of its own is needed", p)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return fmt.Errorf("-attach: %w", err)
+		}
+		attached[n] = b
+	}
 	es, problems := inventory(spools, r, date, workers)
 	log.Printf("%d files listed, %d problems", len(es), len(problems))
 	if !dry && len(problems) == 0 { // nothing is copied from an inventory that is already not right
@@ -1029,5 +1053,5 @@ func opening(lake, date, out string, spools map[string]string, r roots, workers 
 	if err := mkdirUnder(filepath.Join(lake, "manifests"), manDir); err != nil {
 		return err
 	}
-	return writeManifest(manDir, es, sum)
+	return writeManifest(manDir, es, sum, attached)
 }
