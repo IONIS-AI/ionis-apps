@@ -158,13 +158,12 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 	// The lake's receipt (IONIS-LAKE-0010), once the bytes are in place; rows unknown, as counting a
 	// monthly archive means reading it whole. A failure leaves an archive without one, which the
 	// lake's sync reports, never a receipt for bytes that were not kept.
-	if err := monthReceipt(filepath.Dir(destPath), filepath.Base(destPath), size, sum, url, resp, at); err != nil {
-		return 0, fmt.Errorf("receipt: %w", err)
-	}
-
-	// Save ETag sidecar
+	// The ETag first: it belongs to the bytes now in place, whatever happens to the receipt.
 	if etag := resp.Header.Get("ETag"); etag != "" {
 		writeETag(destPath+".etag", etag)
+	}
+	if err := monthReceipt(filepath.Dir(destPath), filepath.Base(destPath), size, sum, url, resp, at); err != nil {
+		return 0, fmt.Errorf("receipt: %w", err)
 	}
 
 	return n, nil

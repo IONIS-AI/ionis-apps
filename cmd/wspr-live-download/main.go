@@ -853,7 +853,7 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 		receipt.Origin{URL: common.SafeURL(f.endpoint)}, userAgent,
 		receipt.File{Name: filepath.Base(out), Bytes: hashedSize, SHA256: sum, Rows: receipt.Count(rows), RowsBasis: "counted"})
 	if _, err := receipt.Write(root, r); err != nil {
-		return 0, 0, fmt.Errorf("receipt: %w", err)
+		return 0, 0, localError{fmt.Errorf("receipt: %w", err)} // stops the run: every later day would lack one too
 	}
 	return rows, size, nil
 }
