@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 var Version = "dev"
@@ -825,6 +826,9 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 	if damaged != "" {
 		reason += "; this copy is damaged (" + damaged + "): only the spots before the damage were checked against the answer"
 	}
+	var at time.Time
+	var hashedSize int64
+	var sum string
 	size, err := assemble(dir, base, out, pieces, func(tmp string) error {
 		kept, err := keepEarlier(ctx, root, d, reason)
 		if err != nil {
@@ -834,13 +838,22 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 			log.Printf("[%s] earlier copy kept as %s", d.Format(time.DateOnly), kept)
 		}
 		// Recorded last, just before the rename: a day in place always has its line (#78:A3).
-		if err := common.RecordFile(tmp, out, f.endpoint, time.Now()); err != nil {
+		at = time.Now()
+		if hashedSize, sum, err = common.RecordFileHashed(tmp, out, f.endpoint, at); err != nil {
 			return fmt.Errorf("record arrival: %w", err)
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, 0, err
+	}
+	// The lake's receipt (IONIS-LAKE-0010), once the bytes it names are in place: a failure leaves a
+	// day without one, which the lake's sync reports, never a receipt for bytes that were not kept.
+	r := receipt.New("wspr.live", map[string]any{"year": d.Year(), "month": int(d.Month()), "day": d.Day()}, at,
+		receipt.Origin{URL: common.SafeURL(f.endpoint)}, userAgent,
+		receipt.File{Name: filepath.Base(out), Bytes: hashedSize, SHA256: sum, Rows: receipt.Count(rows), RowsBasis: "counted"})
+	if _, err := receipt.Write(root, r); err != nil {
+		return 0, 0, localError{fmt.Errorf("receipt: %w", err)} // stops the run: every later day would lack one too
 	}
 	return rows, size, nil
 }

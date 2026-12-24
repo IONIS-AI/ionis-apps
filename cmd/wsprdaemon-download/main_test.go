@@ -106,7 +106,9 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	})))
 	defer srv.Close()
 	f, _ := newFetcher(t, srv.URL)
-	final := filepath.Join(t.TempDir(), "2024-01-01.parquet")
+	dest := t.TempDir()
+	final := filepath.Join(dest, "spots", "2024-01-01.parquet")
+	os.MkdirAll(filepath.Dir(final), 0o755)
 	rec, err := f.fetchDay(context.Background(), "spots", "2024-01-01", final)
 	if err != nil {
 		t.Fatal(err)
@@ -131,6 +133,15 @@ func TestFetchKeepsFileAndRecord(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(filepath.Dir(final)); len(ents) != 2 {
 		t.Fatalf("want the file and its record only: %v", ents)
+	}
+	// and the lake's receipt, in <dest>/receipts, naming the same bytes
+	recs, _ := filepath.Glob(filepath.Join(dest, "receipts", "*", "*", "*.wsprdaemon.2024-01-01.parquet.receipt.json"))
+	if len(recs) != 1 {
+		t.Fatalf("receipts %v", recs)
+	}
+	rb, _ := os.ReadFile(recs[0])
+	if !strings.Contains(string(rb), rec.SHA256) || !strings.Contains(string(rb), `"table": "spots"`) || !strings.Contains(string(rb), `"rows": 25`) {
+		t.Fatalf("receipt %s", rb)
 	}
 }
 

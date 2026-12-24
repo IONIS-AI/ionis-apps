@@ -92,16 +92,24 @@ var arrivalMu sync.Mutex
 // from url, under final's name, in final's folder's fetched.tsv. Called before the rename, so a
 // file in place always has its line: if recording fails the rename is not done.
 func RecordFile(tmp, final, url string, at time.Time) error {
+	_, _, err := RecordFileHashed(tmp, final, url, at)
+	return err
+}
+
+// RecordFileHashed is RecordFile, and returns the size and SHA-256 it recorded, so a caller that
+// needs them (the lake's receipt) doesn't read the file a second time.
+func RecordFileHashed(tmp, final, url string, at time.Time) (int64, string, error) {
 	f, err := os.Open(tmp)
 	if err != nil {
-		return err
+		return 0, "", err
 	}
 	h := sha256.New()
 	n, err := io.Copy(h, f)
 	f.Close()
 	if err != nil {
-		return err
+		return 0, "", err
 	}
-	return RecordArrival(filepath.Dir(final), Arrival{File: filepath.Base(final), Bytes: n,
-		SHA256: hex.EncodeToString(h.Sum(nil)), FetchedAt: at, URL: SafeURL(url)})
+	sum := hex.EncodeToString(h.Sum(nil))
+	return n, sum, RecordArrival(filepath.Dir(final), Arrival{File: filepath.Base(final), Bytes: n,
+		SHA256: sum, FetchedAt: at, URL: SafeURL(url)})
 }
