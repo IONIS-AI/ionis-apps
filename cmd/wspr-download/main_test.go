@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -48,5 +49,32 @@ func TestALargerCopyReplacesOurs(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(dest); string(got) != "the whole month" {
 		t.Fatalf("not replaced: %q", got)
+	}
+	// the copy it replaced is kept, byte for byte
+	kept, _ := filepath.Glob(filepath.Join(filepath.Dir(dest), "history", "wsprspots-2026-04.csv.gz.*.kept"))
+	if len(kept) != 1 {
+		t.Fatalf("kept %v", kept)
+	}
+	if b, _ := os.ReadFile(kept[0]); string(b) != "part" {
+		t.Fatalf("kept copy %q", b)
+	}
+	recs, _ := filepath.Glob(filepath.Join(filepath.Dir(dest), "receipts", "*", "*", "*.wsprnet.wsprspots-2026-04.csv.gz.receipt.json"))
+	if len(recs) != 1 {
+		t.Fatalf("receipts %v", recs)
+	}
+	rb, _ := os.ReadFile(recs[0])
+	if !strings.Contains(string(rb), `"month": 4`) || !strings.Contains(string(rb), `"rows_basis": "unknown"`) || !strings.Contains(string(rb), `"bytes": 15`) {
+		t.Fatalf("receipt %s", rb)
+	}
+}
+
+// A refused smaller copy has no receipt: nothing was kept from it.
+func TestARefusedCopyHasNoReceipt(t *testing.T) {
+	dest := filepath.Join(t.TempDir(), "wsprspots-2026-05.csv.gz")
+	os.WriteFile(dest, []byte("the whole month"), 0o644)
+	srv := serve(t, "one day")
+	downloadFile(context.Background(), srv.Client(), srv.URL, dest)
+	if recs, _ := filepath.Glob(filepath.Join(filepath.Dir(dest), "receipts", "*", "*", "*")); len(recs) != 0 {
+		t.Fatalf("receipts %v", recs)
 	}
 }

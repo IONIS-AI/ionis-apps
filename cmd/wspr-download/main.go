@@ -21,6 +21,7 @@ import (
 	"flag"
 	"fmt"
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 	"io"
 	"net/http"
 	"os"
@@ -138,9 +139,21 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 		return 0, fmt.Errorf("%w: server sent %d bytes, we hold %d; kept ours", errShrank, n, old.Size())
 	}
 
-	if err := common.RecordFile(tmpPath, destPath, url, time.Now()); err != nil { // #78:A3
+	at := time.Now()
+	if err := common.RecordFile(tmpPath, destPath, url, at); err != nil { // #78:A3
 		os.Remove(tmpPath)
 		return 0, fmt.Errorf("record arrival: %w", err)
+	}
+	// the lake's receipt (IONIS-LAKE-0010): rows unknown, as counting a monthly archive means reading it whole
+	if err := monthReceipt(filepath.Dir(destPath), tmpPath, filepath.Base(destPath), url, resp, at); err != nil {
+		os.Remove(tmpPath)
+		return 0, fmt.Errorf("receipt: %w", err)
+	}
+	// The copy it replaces is kept first, under history/, never overwritten (IONIS-LAKE-0012): its
+	// receipt names its bytes, and the lake may not have them yet.
+	if err := keepEarlier(destPath); err != nil {
+		os.Remove(tmpPath)
+		return 0, fmt.Errorf("keep the earlier copy: %w", err)
 	}
 	if err := os.Rename(tmpPath, destPath); err != nil {
 		os.Remove(tmpPath)
@@ -153,6 +166,48 @@ func downloadFile(ctx context.Context, client *http.Client, url, destPath string
 	}
 
 	return n, nil
+}
+
+// keepEarlier hard-links the archive at path, if there is one, to
+// <dir>/history/<name>.<its mtime, UTC>.<12 hex of its SHA-256>.kept, so the bytes stay on disk when a
+// larger copy replaces it. A kept copy with the same name already there (a retry) is accepted.
+func keepEarlier(path string) error {
+	fi, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	_, sum, err := receipt.HashFile(path)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(filepath.Dir(path), "history")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	kept := filepath.Join(dir, filepath.Base(path)+"."+fi.ModTime().UTC().Format("20060102T150405Z")+"."+sum[:12]+".kept")
+	if err := os.Link(path, kept); err != nil && !os.IsExist(err) {
+		return err
+	}
+	return nil
+}
+
+// monthReceipt writes the receipt for a fetched monthly archive, wsprspots-YYYY-MM.csv.gz, held at tmp.
+func monthReceipt(spool, tmp, name, url string, resp *http.Response, at time.Time) error {
+	var y, m int
+	if _, err := fmt.Sscanf(name, filePrefix+"-%4d-%2d.csv.gz", &y, &m); err != nil {
+		return fmt.Errorf("%s is not a monthly archive's name: %w", name, err)
+	}
+	size, sum, err := receipt.HashFile(tmp)
+	if err != nil {
+		return err
+	}
+	r := receipt.New("wsprnet", map[string]any{"year": y, "month": m}, at, receipt.Origin{URL: common.SafeURL(url)}, userAgent,
+		receipt.File{Name: name, Bytes: size, SHA256: sum, RowsBasis: "unknown"})
+	r.Upstream = receipt.Upstream{ETag: receipt.Optional(resp.Header.Get("ETag")), LastModified: receipt.Optional(resp.Header.Get("Last-Modified"))}
+	_, err = receipt.Write(spool, r)
+	return err
 }
 
 // errShrank: the server's copy is smaller than ours, so ours was kept.

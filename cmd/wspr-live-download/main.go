@@ -63,6 +63,7 @@ import (
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 var Version = "dev"
@@ -834,8 +835,20 @@ func (f *fetcher) fetchDay(ctx context.Context, root string, d time.Time, atLeas
 			log.Printf("[%s] earlier copy kept as %s", d.Format(time.DateOnly), kept)
 		}
 		// Recorded last, just before the rename: a day in place always has its line (#78:A3).
-		if err := common.RecordFile(tmp, out, f.endpoint, time.Now()); err != nil {
+		at := time.Now()
+		if err := common.RecordFile(tmp, out, f.endpoint, at); err != nil {
 			return fmt.Errorf("record arrival: %w", err)
+		}
+		// and the lake's receipt (IONIS-LAKE-0010), for the bytes about to be published
+		size, sum, err := receipt.HashFile(tmp)
+		if err != nil {
+			return fmt.Errorf("receipt: %w", err)
+		}
+		r := receipt.New("wspr.live", map[string]any{"year": d.Year(), "month": int(d.Month()), "day": d.Day()}, at,
+			receipt.Origin{URL: common.SafeURL(f.endpoint)}, userAgent,
+			receipt.File{Name: filepath.Base(out), Bytes: size, SHA256: sum, Rows: receipt.Count(rows), RowsBasis: "counted"})
+		if _, err := receipt.Write(root, r); err != nil {
+			return fmt.Errorf("receipt: %w", err)
 		}
 		return nil
 	})

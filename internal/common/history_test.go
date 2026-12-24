@@ -40,6 +40,16 @@ func TestKeepFetch(t *testing.T) {
 		t.Fatalf("body %q record %+v err %v", b, rec, err)
 	}
 
+	// The lake's receipt is written with it, and names the bytes as served, not the gzip.
+	rp := filepath.Join(root, "receipts/2026/12/20261211T054007.000000Z.solar.kp.txt.receipt.json")
+	rb, err := os.ReadFile(rp)
+	var r map[string]any
+	if err != nil || json.Unmarshal(rb, &r) != nil || r["source"] != "solar" ||
+		r["partition"].(map[string]any)["file"] != "kp.txt" || !strings.Contains(string(rb), rec.SHA256) ||
+		r["upstream"].(map[string]any)["last_modified"] != lm {
+		t.Fatalf("receipt %s: %v", rb, err)
+	}
+
 	// The same bytes a day later: not kept again; the first fetch dates them.
 	if kept, err := KeepFetch(root, "kp.txt", "u", fakeResp(lm), []byte("v1"), t0.Add(24*time.Hour)); err != nil || kept != "" {
 		t.Errorf("identical fetch kept %q err %v", kept, err)
@@ -62,6 +72,10 @@ func TestKeepFetch(t *testing.T) {
 	}
 	if m, _ := filepath.Glob(filepath.Join(root, "history/*/*/*/*.partial")); len(m) != 0 {
 		t.Errorf("left %v", m)
+	}
+	// one receipt per kept fetch, none for the identical one
+	if m, _ := filepath.Glob(filepath.Join(root, "receipts/*/*/*.receipt.json")); len(m) != 4 {
+		t.Errorf("receipts %v, want 4", m)
 	}
 }
 

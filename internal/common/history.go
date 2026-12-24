@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 // FetchRecord is what we know about one fetch of a published file. LastModified is the server's
@@ -77,7 +79,25 @@ func KeepFetch(root, name, src string, resp *http.Response, body []byte, receive
 		os.Remove(base + ".gz") // ours, written a moment ago: a body without its record is no entry
 		return "", err
 	}
+	// The lake's receipt (IONIS-LAKE-0010), beside the record: the bytes it names are this entry's,
+	// ungzipped. A failure is returned, so the fetch is reported and the next one tries again.
+	r := receipt.New("solar", map[string]any{"file": name}, received, receipt.Origin{URL: rec.URL}, collector(resp),
+		receipt.File{Name: name, Bytes: int64(len(body)), SHA256: rec.SHA256, RowsBasis: "unknown"})
+	r.Upstream = receipt.Upstream{ETag: receipt.Optional(rec.ETag), LastModified: receipt.Optional(rec.LastModified)}
+	if _, err := receipt.Write(root, r); err != nil {
+		return base + ".gz", fmt.Errorf("kept %s, but its receipt: %w", base+".gz", err)
+	}
 	return base + ".gz", nil
+}
+
+// collector names the program that made a fetch: the User-Agent its request carried.
+func collector(resp *http.Response) string {
+	if resp != nil && resp.Request != nil {
+		if ua := resp.Request.Header.Get("User-Agent"); ua != "" {
+			return ua
+		}
+	}
+	return filepath.Base(os.Args[0])
 }
 
 // ReceiptLayout is FetchedAt's form for a receipt: milliseconds, UTC.

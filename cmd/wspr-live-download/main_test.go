@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -120,7 +122,8 @@ func leftovers(t *testing.T, root string) []string {
 	t.Helper()
 	var out []string
 	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
-		if err == nil && !fi.IsDir() && !strings.HasSuffix(p, ".jsonl.gz") && fi.Name() != common.ArrivalFile {
+		receipt := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(p)))) == "receipts" && strings.HasSuffix(p, ".receipt.json")
+		if err == nil && !fi.IsDir() && !strings.HasSuffix(p, ".jsonl.gz") && fi.Name() != common.ArrivalFile && !receipt {
 			out = append(out, filepath.Base(p))
 		}
 		return nil
@@ -155,6 +158,33 @@ func TestDayInFourPieces(t *testing.T) {
 	}
 	if l := leftovers(t, root); len(l) != 0 {
 		t.Fatalf("left behind: %v", l)
+	}
+	// The lake's receipt names the bytes on disk, their rows, and the day (IONIS-LAKE-0010).
+	recs, _ := filepath.Glob(filepath.Join(root, "receipts", "*", "*", "*.wspr.live.26.jsonl.gz.receipt.json"))
+	if len(recs) != 1 {
+		t.Fatalf("receipts: %v", recs)
+	}
+	var rec struct {
+		Source    string         `json:"source"`
+		Partition map[string]int `json:"partition"`
+		Precision string         `json:"fetched_at_precision"`
+		Files     []struct {
+			Name   string `json:"name"`
+			Bytes  int64  `json:"bytes"`
+			SHA256 string `json:"sha256"`
+			Rows   int64  `json:"rows"`
+		} `json:"files"`
+	}
+	rb, _ := os.ReadFile(recs[0])
+	if err := json.Unmarshal(rb, &rec); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := os.ReadFile(dayPath(root, day))
+	sum := sha256.Sum256(body)
+	if rec.Source != "wspr.live" || rec.Partition["year"] != 2025 || rec.Partition["month"] != 9 || rec.Partition["day"] != 26 ||
+		rec.Precision != "microsecond" || len(rec.Files) != 1 || rec.Files[0].Name != "26.jsonl.gz" ||
+		rec.Files[0].Bytes != int64(len(body)) || rec.Files[0].SHA256 != hex.EncodeToString(sum[:]) || rec.Files[0].Rows != 12 {
+		t.Fatalf("receipt %s", rb)
 	}
 	// Its arrival is recorded beside it, with the size it has on disk (#78:A3).
 	tsv, _ := os.ReadFile(filepath.Join(filepath.Dir(dayPath(root, day)), common.ArrivalFile))

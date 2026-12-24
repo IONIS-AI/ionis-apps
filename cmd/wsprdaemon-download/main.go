@@ -70,6 +70,7 @@ import (
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/parquetmeta"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 	"github.com/IONIS-AI/ionis-apps/internal/wdlayout"
 )
 
@@ -97,6 +98,20 @@ var tables = map[string]string{"spots": "2020-03-29", "noise": "2020-06-01"}
 
 func userAgent() string {
 	return "ionis-wsprdaemon-download/" + Version + " (+https://github.com/IONIS-AI/ionis-apps)"
+}
+
+// writeReceipt writes the lake's receipt (IONIS-LAKE-0010) for the file about to be published at
+// final (<dest>/<table>/YYYY-MM-DD.parquet), into <dest>/receipts, from its record.
+func writeReceipt(final string, rec FetchRecord, fetched time.Time) error {
+	d, err := time.Parse(time.DateOnly, rec.Day)
+	if err != nil {
+		return fmt.Errorf("receipt: day %q: %w", rec.Day, err)
+	}
+	r := receipt.New("wsprdaemon", map[string]any{"table": rec.Table, "year": d.Year(), "month": int(d.Month()), "day": d.Day()},
+		fetched, receipt.Origin{URL: "https://" + rec.Server, Query: rec.Query, Server: rec.ServerName}, rec.Downloader,
+		receipt.File{Name: rec.File, Bytes: rec.Bytes, SHA256: rec.SHA256, Rows: receipt.Count(rec.Rows), RowsBasis: "counted"})
+	_, err = receipt.Write(filepath.Dir(filepath.Dir(final)), r)
+	return err
 }
 
 // FetchRecord is the sidecar kept beside each file.
@@ -643,6 +658,9 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		if err := writeRecord(final+".fetch.json", rec); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
+		if err := writeReceipt(final, rec, fetched); err != nil {
+			return FetchRecord{}, 0, localError{err}
+		}
 		if err := os.Rename(part, final); err != nil {
 			return FetchRecord{}, 0, localError{err}
 		}
@@ -655,6 +673,9 @@ func (f *fetcher) once(ctx context.Context, s *server, table, day string, q url.
 		return FetchRecord{}, 0, localError{fmt.Errorf("%s appeared while this run was fetching it: another writer?", final)}
 	}
 	if err := writeRecord(final+".fetch.json", rec); err != nil {
+		return FetchRecord{}, 0, localError{err}
+	}
+	if err := writeReceipt(final, rec, fetched); err != nil {
 		return FetchRecord{}, 0, localError{err}
 	}
 	if err := os.Link(part, final); err != nil {
