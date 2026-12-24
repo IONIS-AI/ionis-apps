@@ -87,6 +87,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(solar, "history/false-zeros-20261216T075343Z/dscovr.parquet"), []byte("PAR1 before the repair\n"))
 	putB(t, filepath.Join(solar, "dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json"), []byte("{}\n"))
 	putB(t, filepath.Join(solar, "live_conditions.json"), []byte("{}\n"))
+	putB(t, filepath.Join(solar, "dscovr/m1m/2017/09/oe_m1m.nc.gz.20260924T000000Z.aaaaaaaaaaaa.kept"), []byte("\x1f\x8b m1m old\n"))
 	putB(t, filepath.Join(solar, "README.md"), []byte("readme\n"))
 	putB(t, filepath.Join(solar, "noaa_kp_index.json.tmp"), []byte("partial\n"))
 	putB(t, filepath.Join(data, "wsprdaemon/spots-minute-0-9/2023-10-02.parquet"), []byte("PAR1 minutes 0-9, default folder\n"))
@@ -109,7 +110,7 @@ func plant(t *testing.T) (spools map[string]string, r roots, lake string) {
 	putB(t, filepath.Join(state, "solar_kp_versions.parquet"), []byte("PAR1 versions\n"))
 
 	spools = map[string]string{"wspr-data": data, "solar-data": filepath.Dir(solar), "rbn-data": other, "state-solar_versions": state}
-	r = roots{live: live, data: data, wd: filepath.Join(data, "wsprdaemon"), solar: solar, states: map[string]string{state: "solar_versions"}}
+	r = roots{live: live, data: data, wd: filepath.Join(data, "wsprdaemon"), solar: solar, states: map[string]string{state: "solar_versions"}, lake: lake}
 	return spools, r, lake
 }
 
@@ -186,6 +187,12 @@ func TestInventoryDecides(t *testing.T) {
 	if lh := byPath(es2)["solar-data/raw/live-history/2026/12/24/130000-noaa_kp_index.json.gz"]; len(p2) != 0 || lh.result != "" {
 		t.Errorf("a collector without receipts, fetched after they began: %v, %s", p2, lh.result)
 	}
+	// a dscovr-ingest poll after solar-download's receipts began, but before dscovr-ingest's own: not a problem
+	putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/130000-plasma.gz"), gz(t, []byte("plasma before its receipts\n")))
+	es3, p3 := inventory(spools, r, "20261224", 2)
+	if d := byPath(es3)["solar-data/raw/dscovr-rtsw/2026/12/24/130000-plasma.gz"]; len(p3) != 0 || d.result != "" || !strings.Contains(d.target, "rev=20261224T130000.000000Z") {
+		t.Errorf("dscovr-ingest before its receipts: %v, %s %s", p3, d.result, d.target)
+	}
 	want("solar-data/raw/live-history/2026/12/23/193013-goes_xray_flux.json.gz", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261223T193013.000000Z/")
 	// a fetch with a receipt is the hourly sync's
 	if x := want("solar-data/raw/goes_xray_flux.json", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261224T124513.000000Z/"); !strings.HasPrefix(x.result, "receipted") {
@@ -201,6 +208,7 @@ func TestInventoryDecides(t *testing.T) {
 	want("solar-data/raw/history/false-zeros-20261216T075343Z/dscovr.parquet", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261216T075343Z/dscovr.parquet")
 	want("solar-data/raw/dscovr-rtsw/history/false-zeros-20261217T000000Z/meta.json", "state", "state/dscovr_false_zeros/version=1/false-zeros-20261217T000000Z/meta.json")
 	want("solar-data/raw/live_conditions.json", "derived", "none (made here")
+	want("solar-data/raw/dscovr/m1m/2017/09/oe_m1m.nc.gz.20260924T000000Z.aaaaaaaaaaaa.kept", "raw", "raw/solar/file=oe_m1m.nc.gz/rev=opening-")
 	want("solar-data/raw/README.md", "record", "none")
 	want("solar-data/raw/noaa_kp_index.json.tmp", "operational", "none")
 	want("wspr-data/wsprdaemon/spots-minute-0-9/2023-10-02.parquet", "raw", "raw/wsprdaemon/table=spots_minute_0_9/year=2023/month=10/day=02/rev=opening-")
@@ -216,6 +224,9 @@ func TestInventoryDecides(t *testing.T) {
 
 func TestInventoryCopies(t *testing.T) {
 	spools, r, lake := plant(t)
+	doc := filepath.Join(t.TempDir(), "cannot-reconstruct.md")
+	putB(t, doc, []byte("# What the lake cannot reconstruct\n"))
+	r.attach = []string{doc}
 	if err := opening(lake, "20261224", filepath.Join(t.TempDir(), "out"), spools, r, 2, false); err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +262,10 @@ func TestInventoryCopies(t *testing.T) {
 	if n, _ := filepath.Glob(filepath.Join(lake, "raw/wspr.live/year=2026/month=09/day=15/rev=*")); len(n) != 2 {
 		t.Errorf("day 15 revisions: %v (the recorded one and the kept older copy)", n)
 	}
-	for _, f := range []string{"inventory.parquet", "inventory-summary.md", "SHA256SUMS"} {
+	if sums, _ := os.ReadFile(filepath.Join(lake, "manifests/opening-20261224/SHA256SUMS")); !strings.Contains(string(sums), "  cannot-reconstruct.md\n") {
+		t.Errorf("SHA256SUMS:\n%s", sums)
+	}
+	for _, f := range []string{"inventory.parquet", "inventory-summary.md", "cannot-reconstruct.md", "SHA256SUMS"} {
 		if _, err := os.Lstat(filepath.Join(lake, "manifests/opening-20261224", f)); err != nil {
 			t.Errorf("manifest: %v", err)
 		}
@@ -364,6 +378,32 @@ func TestInventoryProblems(t *testing.T) {
 		"two state files for one target": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
 			putB(t, filepath.Join(r.data, "wspr-bronze-export-2026-12-20/wspr-bronze-2026-05.parquet"), []byte("PAR1 another export\n"))
+		},
+		"a dscovr-ingest poll after its first receipt, without one": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			first := []byte("plasma first\n")
+			putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/140000-plasma.gz"), gz(t, first))
+			rc := receipt.New("solar", map[string]any{"file": "plasma"}, time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC), receipt.Origin{URL: "u"},
+				"ionis-dscovr-ingest/4.32.0 (+https://github.com/IONIS-AI/ionis-apps)", receipt.File{Name: "plasma", Bytes: int64(len(first)), SHA256: shaOf(first), RowsBasis: "unknown"})
+			receipt.Write(r.solar, rc)
+			putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/141500-plasma.gz"), gz(t, []byte("plasma later, no receipt\n")))
+		},
+		"a receipt whose bytes are nowhere": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi now\n"))
+			rc := receipt.New("solar", map[string]any{"file": "sfi.txt"}, time.Date(2026, 12, 24, 12, 50, 0, 0, time.UTC), receipt.Origin{URL: "u"},
+				"solar-download", receipt.File{Name: "sfi.txt", Bytes: 7, SHA256: shaOf([]byte("sfi old")), RowsBasis: "unknown"})
+			receipt.Write(r.solar, rc)
+		},
+		"a WsprDaemon day whose .fetch.json names other bytes": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			putB(t, filepath.Join(r.wd, "noise/2020-04-01.parquet"), []byte("PAR1 noise\n"))
+			putB(t, filepath.Join(r.wd, "noise/2020-04-01.parquet.fetch.json"), []byte(`{"file":"2020-04-01.parquet","table":"noise","day":"2020-04-01","fetched_at":"2026-12-12T00:00:00Z","sha256":"`+strings.Repeat("2", 64)+`"}`))
+		},
+		"a later receipt-era fetch of bytes seen before, without its receipt": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			kp := []byte("kp\n") // the same bytes as the fixture's 2026-12-11 history entry
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/131500-noaa_kp_index.json.gz"), gz(t, kp))
+			putB(t, filepath.Join(r.solar, "history/2026/12/24/131500-noaa_kp_index.json.meta.json"), []byte(`{"file":"noaa_kp_index.json","sha256":"`+shaOf(kp)+`","received_at":"2026-12-24T13:15:00.000001Z","collector":"x"}`))
 		},
 		"a receipt the hourly sync would refuse": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "receipts/2026/12/x.solar.sfi.txt.receipt.json"), []byte(`{"receipt_version":1,"source":"solar","partition":{"file":"sfi.txt"},"files":[{"name":"sfi.txt"}]}`))

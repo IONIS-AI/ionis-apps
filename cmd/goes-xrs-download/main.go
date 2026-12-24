@@ -80,6 +80,12 @@ func main() {
 		}
 		root = filepath.Join(sd, "goes-xrs")
 	}
+	// Each file's receipt goes in the solar spool, root's parent, where the lake's sync reads it and
+	// looks for the file under goes-xrs/: another layout would keep files the lake never gets.
+	if filepath.Base(filepath.Clean(root)) != "goes-xrs" {
+		fmt.Fprintf(os.Stderr, "-dest %s: must be the solar spool's goes-xrs folder, where the lake's sync finds the files\n", root)
+		os.Exit(2)
+	}
 	c := common.HTTPSClient(*timeout)
 	fmt.Printf("goes-xrs-download v%s\n  mirror %s\n", Version, root)
 
@@ -193,6 +199,7 @@ func fetch(c *http.Client, u, root string, r remote) error {
 	if err != nil {
 		return err
 	}
+	fetched := time.Now() // after the body: the receipt's fetch time
 	if !bytes.HasPrefix(b, hdf5Sig) {
 		return fmt.Errorf("not an HDF5/netCDF-4 file -- refusing to store it")
 	}
@@ -213,7 +220,16 @@ func fetch(c *http.Client, u, root string, r remote) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// The lake's receipt, once the bytes are in place. Without it the lake never gets this file, so a
+	// failure removes it: the next run, finding it missing, fetches it again and writes both.
+	if err := common.FileReceipt(filepath.Dir(root), dst, r.name, u, userAgent, fetched); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("receipt for %s (removed, to be fetched again): %w", r.name, err)
+	}
+	return nil
 }
 
 // get fetches u; a 5xx or transport error is retried up to four times with backoff, and

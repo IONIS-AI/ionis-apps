@@ -59,13 +59,14 @@ type source struct {
 	spool string
 	// part is the receipt's partition as the lake's folder path, or an error for one that isn't valid.
 	part func(p map[string]any) (string, error)
-	// find lists where the bytes of f may be, most likely first.
-	find func(spool string, f receipt.File, p map[string]any) []candidate
+	// find lists where the bytes of f, fetched in revision rev, may be, most likely first.
+	find func(spool string, f receipt.File, p map[string]any, rev string) []candidate
 }
 
 var (
 	safeName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 	revFolder = regexp.MustCompile(`^[0-9]{8}T[0-9]{6}\.[0-9]{6}Z$`)
+	keptName  = regexp.MustCompile(`^(.+)\.[0-9]{8}T[0-9]{6}Z\.[0-9a-f]{12}\.kept$`)
 )
 
 func intPart(p map[string]any, k string, lo, hi int) (int, error) {
@@ -114,7 +115,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 	if liveDir != "" {
 		out = append(out, source{name: "wspr.live", spool: liveDir,
 			part: func(p map[string]any) (string, error) { return ymd(p, true) },
-			find: func(spool string, f receipt.File, p map[string]any) []candidate {
+			find: func(spool string, f receipt.File, p map[string]any, _ string) []candidate {
 				yi, _ := intPart(p, "year", 1900, 9999)
 				mi, _ := intPart(p, "month", 1, 12)
 				y, m := fmt.Sprintf("%04d", yi), fmt.Sprintf("%02d", mi)
@@ -126,7 +127,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 	if dataDir != "" {
 		out = append(out, source{name: "wsprnet", spool: dataDir,
 			part: func(p map[string]any) (string, error) { return ymd(p, false) },
-			find: func(spool string, f receipt.File, _ map[string]any) []candidate {
+			find: func(spool string, f receipt.File, _ map[string]any, _ string) []candidate {
 				return append([]candidate{{path: filepath.Join(spool, f.Name)}},
 					kept(filepath.Join(spool, "history", f.Name+".*.kept"), f.SHA256)...)
 			}})
@@ -140,7 +141,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 				s, err := ymd(p, true)
 				return "table=" + t + "/" + s, err
 			},
-			find: func(spool string, f receipt.File, p map[string]any) []candidate {
+			find: func(spool string, f receipt.File, p map[string]any, _ string) []candidate {
 				t, _ := p["table"].(string)
 				day := strings.TrimSuffix(f.Name, ".parquet")
 				return append([]candidate{{path: filepath.Join(spool, t, f.Name)}},
@@ -162,14 +163,48 @@ func sources(liveDir, dataDir, solarDir string) []source {
 }
 
 // solarFinder finds a solar fetch's bytes: the top-level copy, else the history entry whose record
-// names the same SHA-256. The history is indexed once, on the first receipt the top-level copy
-// doesn't answer, not read again for every receipt.
-func solarFinder() func(spool string, f receipt.File, _ map[string]any) []candidate {
-	var index map[string][]string // "<name> <sha256>" -> history entries
-	return func(spool string, f receipt.File, _ map[string]any) []candidate {
+// names the same SHA-256 (indexed once, on the first receipt the top-level copy doesn't answer), else
+// where the other solar collectors keep theirs: dscovr-ingest's polls under dscovr-rtsw/, named by
+// the second they arrived (gzipped), and the NCEI mirrors under goes-xrs/ and dscovr/, by name.
+func solarFinder() func(spool string, f receipt.File, _ map[string]any, rev string) []candidate {
+	var index map[string][]string   // "<name> <sha256>" -> history entries
+	var mirrors map[string][]string // name -> the mirrors' copies, kept ones too
+	return func(spool string, f receipt.File, _ map[string]any, rev string) []candidate {
 		live := candidate{path: filepath.Join(spool, f.Name)}
 		if matches(live, f) {
 			return []candidate{live}
+		}
+		var other []candidate
+		if t, err := time.Parse(receipt.RevLayout, rev); err == nil {
+			stamp := filepath.Join(spool, "dscovr-rtsw", t.Format("2006"), t.Format("01"), t.Format("02"), t.Format("150405")+"-"+f.Name)
+			other = append(other, candidate{path: stamp + ".gz", gz: true})
+			m, _ := filepath.Glob(stamp + "-[0-9]*.gz")
+			for _, p := range m {
+				other = append(other, candidate{path: p, gz: true})
+			}
+		}
+		for _, c := range other {
+			if matches(c, f) {
+				return []candidate{c}
+			}
+		}
+		if mirrors == nil { // listed once a run, on the first receipt nothing above answers
+			mirrors = map[string][]string{}
+			for _, pattern := range []string{"goes-xrs/*/*/*/*", "dscovr/*/*/*/*"} {
+				m, _ := filepath.Glob(filepath.Join(spool, pattern))
+				for _, p := range m {
+					n := filepath.Base(p)
+					if k := keptName.FindStringSubmatch(n); k != nil {
+						n = k[1]
+					}
+					mirrors[n] = append(mirrors[n], p)
+				}
+			}
+		}
+		for _, p := range mirrors[f.Name] {
+			if c := (candidate{path: p}); matches(c, f) {
+				return []candidate{c}
+			}
 		}
 		if index == nil {
 			index = map[string][]string{}
@@ -355,7 +390,7 @@ func syncOne(lake string, s source, path string) (result, error) {
 	}
 	for _, f := range r.Files {
 		var src *candidate
-		for _, c := range s.find(s.spool, f, r.Partition) {
+		for _, c := range s.find(s.spool, f, r.Partition, r.Rev) {
 			if matches(c, f) {
 				src = &c
 				break
@@ -519,6 +554,7 @@ func main() {
 	out := flag.String("out", "", "-opening: where the inventory goes on a dry run or when it is not certified")
 	dry := flag.Bool("dry-run", false, "-opening: list and hash only; copy nothing")
 	workers := flag.Int("workers", 4, "-opening: files hashed at once")
+	attach := flag.String("attach", "", "-opening: documents to write into the manifest beside the inventory, path,path")
 	flag.Parse()
 	if *version {
 		fmt.Println("lake-sync", Version)
@@ -529,8 +565,8 @@ func main() {
 		log.Fatal(err)
 	}
 	checkMount = !*unmounted
-	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry) {
-		log.Fatal("-spools, -state, -out and -dry-run are -opening's: nothing done")
+	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry || *attach != "") {
+		log.Fatal("-spools, -state, -out, -attach and -dry-run are -opening's: nothing done")
 	}
 	if *openingF != "" {
 		pairs := func(s string) (map[string]string, error) {
@@ -542,6 +578,9 @@ func main() {
 				}
 				if !ok || !safeName.MatchString(k) || !filepath.IsAbs(v) {
 					return nil, fmt.Errorf("%q: name=/absolute/dir", kv)
+				}
+				if _, dup := m[k]; dup {
+					return nil, fmt.Errorf("%q: %s named twice", kv, k)
 				}
 				m[k] = filepath.Clean(v)
 			}
@@ -557,10 +596,21 @@ func main() {
 		}
 		r := roots{live: os.Getenv("IONIS_WSPR_LIVE_DIR"), data: os.Getenv("IONIS_WSPR_DATA_DIR"),
 			solar: os.Getenv("IONIS_SOLAR_DATA_DIR"), states: map[string]string{}}
+		for _, p := range strings.Split(*attach, ",") {
+			if p != "" {
+				r.attach = append(r.attach, p)
+			}
+		}
 		if r.live == "" || r.data == "" || r.solar == "" {
 			log.Fatal("-opening needs IONIS_WSPR_LIVE_DIR, IONIS_WSPR_DATA_DIR and IONIS_SOLAR_DATA_DIR: without them every fetch would be unmapped")
 		}
 		r.wd = filepath.Join(r.data, "wsprdaemon")
+		// The walk follows no link, so every root it starts from must be a folder itself.
+		for _, d := range append(mapValues(spools), mapValues(states)...) {
+			if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+				log.Fatalf("%s is not a folder (missing, or a link): nothing under it would be listed", d)
+			}
+		}
 		for _, d := range []string{r.live, r.data, r.solar} {
 			if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
 				log.Fatalf("%s is not a folder (missing, or a link): its fetches would not be listed", d)
@@ -575,11 +625,27 @@ func main() {
 				log.Fatalf("%s is in none of -spools: its fetches would not be listed", d)
 			}
 		}
-		for _, dir := range states {
-			for _, other := range append(mapValues(spools), mapValues(states)...) {
-				if other == dir {
+		type root struct{ name, dir string }
+		var all []root
+		for n, d := range spools {
+			all = append(all, root{"spool " + n, d})
+		}
+		for n, d := range states {
+			if _, clash := spools["state-"+n]; clash {
+				log.Fatalf("-state %s: a spool is already named state-%s", n, n)
+			}
+			all = append(all, root{"state " + n, d})
+		}
+		for _, st := range all {
+			if !strings.HasPrefix(st.name, "state ") {
+				continue
+			}
+			dir := st.dir
+			for _, o := range all {
+				if o == st {
 					continue
 				}
+				other := o.dir
 				for _, pair := range [][2]string{{dir, other}, {other, dir}} {
 					if rel, err := filepath.Rel(pair[0], pair[1]); err == nil && rel != ".." && !strings.HasPrefix(rel, "../") {
 						log.Fatalf("-state %s overlaps %s: its files would be listed twice", dir, other)

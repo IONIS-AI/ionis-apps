@@ -37,6 +37,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -55,9 +57,13 @@ import (
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
 	"github.com/IONIS-AI/ionis-apps/internal/rawsave"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 var Version = "dev"
+
+// userAgent identifies us to SWPC, and names the collector in each receipt.
+var userAgent = "ionis-dscovr-ingest/" + Version + " (+https://github.com/IONIS-AI/ionis-apps)"
 
 const (
 	magURL    = "https://services.swpc.noaa.gov/json/rtsw/rtsw_mag_1m.json"
@@ -170,7 +176,12 @@ func parseTimestamp(s string) (time.Time, error) {
 // fetchJSON downloads a URL and returns the body bytes.
 func fetchJSON(url string, timeout time.Duration) ([]byte, error) {
 	client := common.HTTPSClient(timeout)
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", userAgent)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("HTTP GET %s: %w", url, err)
 	}
@@ -377,6 +388,11 @@ func main() {
 		}
 		rawDir = filepath.Join(base, "dscovr-rtsw")
 	}
+	// A poll's receipt goes in the solar spool, rawDir's parent, where the lake's sync reads it and
+	// looks for the poll under dscovr-rtsw/: another layout would keep polls the lake never gets.
+	if needRaw && !*repairF && filepath.Base(rawDir) != "dscovr-rtsw" {
+		log.Fatalf("-raw-dir %s: must be the solar spool's dscovr-rtsw folder, where the lake's sync finds the polls", rawDir)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -406,14 +422,24 @@ func main() {
 	// Keep each response exactly as received, as soon as it arrives, before anything parses it. The
 	// endpoint holds only ~24 hours, so these files are the only lasting record of what was loaded:
 	// one that arrived is kept even if the other request then fails. Nothing is inserted without both.
-	now := time.Now()
-	keep := func(name string, body []byte) {
+	// Each is kept as it arrives, under its own arrival time, with the lake's receipt (IONIS-LAKE-0010)
+	// in the solar spool: rawDir's parent. A receipt that can't be written removes the kept copy and
+	// stops the run, nothing inserted; the endpoint still holds the data for the next run.
+	keep := func(name, url string, body []byte) {
 		if *dryRun {
 			return
 		}
-		path, err := rawsave.Save(rawDir, name, body, now)
+		at := receipt.At(time.Now()) // never earlier than the poll; the kept name's second is the receipt's
+		path, err := rawsave.Save(rawDir, name, body, at)
 		if err != nil {
 			log.Fatalf("Keeping the raw %s response failed, so nothing was inserted: %v", name, err)
+		}
+		sum := sha256.Sum256(body)
+		r := receipt.New("solar", map[string]any{"file": name}, at, receipt.Origin{URL: common.SafeURL(url)}, userAgent,
+			receipt.File{Name: name, Bytes: int64(len(body)), SHA256: hex.EncodeToString(sum[:]), RowsBasis: "unknown"})
+		if _, err := receipt.Write(filepath.Dir(rawDir), r); err != nil {
+			os.Remove(path)
+			log.Fatalf("The receipt for the raw %s response failed, so nothing was inserted: %v", name, err)
 		}
 		log.Printf("  Raw %s kept in %s", name, path)
 	}
@@ -426,7 +452,7 @@ func main() {
 		log.Fatalf("Magnetometer download failed: %v", err)
 	}
 	log.Printf("  Received %d bytes", len(magData))
-	keep("mag", magData)
+	keep("mag", magURL, magData)
 
 	log.Printf("Downloading plasma data...")
 	log.Printf("  URL: %s", plasmaURL)
@@ -435,7 +461,7 @@ func main() {
 		log.Fatalf("Plasma download failed: %v", err)
 	}
 	log.Printf("  Received %d bytes", len(plasmaData))
-	keep("plasma", plasmaData)
+	keep("plasma", plasmaURL, plasmaData)
 
 	// Parse into merged map
 	records := make(map[time.Time]*DscovrRecord)

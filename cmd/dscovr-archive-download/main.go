@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/IONIS-AI/ionis-apps/internal/common"
+	"github.com/IONIS-AI/ionis-apps/internal/receipt"
 )
 
 var Version = "dev"
@@ -78,6 +79,12 @@ func main() {
 		}
 		root = filepath.Join(sd, "dscovr")
 	}
+	// Each file's receipt goes in the solar spool, root's parent, where the lake's sync reads it and
+	// looks for the file under dscovr/: another layout would keep files the lake never gets.
+	if filepath.Base(filepath.Clean(root)) != "dscovr" {
+		fmt.Fprintf(os.Stderr, "-dest %s: must be the solar spool's dscovr folder, where the lake's sync finds the files\n", root)
+		os.Exit(2)
+	}
 	client := common.HTTPSClient(*timeout)
 	fmt.Printf("dscovr-archive-download v%s\n  mirror %s\n", Version, root)
 
@@ -112,7 +119,7 @@ func main() {
 			go func() {
 				defer wg.Done()
 				for o := range jobs {
-					if err := fetch(client, *base, o, localPath(root, prod, prefix, o.Key)); err != nil {
+					if err := fetch(client, *base, o, localPath(root, prod, prefix, o.Key), filepath.Dir(root)); err != nil {
 						mu.Lock()
 						errs = append(errs, fmt.Sprintf("%s: %v", o.Key, err))
 						mu.Unlock()
@@ -183,12 +190,14 @@ func list(c *http.Client, base, prefix string) ([]object, error) {
 	}
 }
 
-func fetch(c *http.Client, base string, o object, dst string) error {
+// fetch gets o into dst; spool is the solar data folder, where its receipt goes.
+func fetch(c *http.Client, base string, o object, dst, spool string) error {
 	u := base + "/" + (&url.URL{Path: o.Key}).EscapedPath()
 	b, err := get(c, u)
 	if err != nil {
 		return err
 	}
+	fetched := time.Now() // after the body: the receipt's fetch time
 	if int64(len(b)) != o.Size {
 		return fmt.Errorf("got %d bytes, listing says %d", len(b), o.Size)
 	}
@@ -206,7 +215,30 @@ func fetch(c *http.Client, base string, o object, dst string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	// A file NCEI has replaced (its listed size changed) is fetched again: the earlier copy is kept
+	// beside it as <name>.<mtime>.<sha12>.kept, never overwritten, since its receipt names those bytes.
+	if fi, err := os.Lstat(dst); err == nil && fi.Mode().IsRegular() {
+		_, sum, err := receipt.HashFile(dst)
+		if err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		kept := dst + "." + fi.ModTime().UTC().Format("20060102T150405Z") + "." + sum[:12] + ".kept"
+		if err := os.Link(dst, kept); err != nil && !os.IsExist(err) {
+			os.Remove(tmp)
+			return fmt.Errorf("keeping the earlier %s: %w", filepath.Base(dst), err)
+		}
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// The lake's receipt, once the bytes are in place; on failure the file is removed, so the next
+	// run fetches it again rather than leaving a file the lake never gets.
+	if err := common.FileReceipt(spool, dst, filepath.Base(dst), u, userAgent, fetched); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("receipt for %s (removed, to be fetched again): %w", filepath.Base(dst), err)
+	}
+	return nil
 }
 
 // get fetches u, retrying a server error (5xx) or a transport error up to four times
