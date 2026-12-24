@@ -119,6 +119,7 @@ type roots struct {
 	states                map[string]string // -state: folder -> state set name
 	lake                  string            // where a receipted fetch no spool file holds may already be
 	attach                []string          // -attach: documents written into the manifest beside the inventory
+	exclude               map[string]bool   // -exclude: exact folders left out by the owner's choice, never opened
 }
 
 var (
@@ -577,7 +578,11 @@ func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receip
 
 // walk lists every file under each spool. An unreadable folder is a problem: the inventory would
 // not be complete.
-func walk(spools map[string]string) ([]*entry, []string) {
+// excluded counts the folders walk left out (-exclude); the summary records only the count.
+var excluded int
+
+func walk(spools map[string]string, exclude map[string]bool) ([]*entry, []string) {
+	excluded = 0
 	var es []*entry
 	var problems []string
 	names := make([]string, 0, len(spools))
@@ -593,6 +598,10 @@ func walk(spools map[string]string) ([]*entry, []string) {
 				return nil
 			}
 			if d.IsDir() {
+				if exclude[p] { // left out by the owner's choice: never read, nothing under it listed
+					excluded++
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			fi, err := os.Lstat(p)
@@ -613,7 +622,7 @@ func walk(spools map[string]string) ([]*entry, []string) {
 
 // inventory lists, classifies, hashes and dates every file; then decides each raw file's revision.
 func inventory(spools map[string]string, r roots, date string, workers int) ([]*entry, []string) {
-	es, problems := walk(spools)
+	es, problems := walk(spools, r.exclude)
 	for _, e := range es {
 		classify(e, r)
 	}
@@ -907,6 +916,9 @@ func summary(es []*entry, date string, problems []string) string {
 	sort.Strings(spools)
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Opening inventory %s\n\nOne row per file in `inventory.parquet`. IONIS Data Spec LAKE.md, IONIS-LAKE-0021.\n\n", date)
+	if excluded > 0 {
+		fmt.Fprintf(&b, "%d folder(s) excluded by the owner's choice: not opened, not listed.\n\n", excluded)
+	}
 	for _, s := range spools {
 		fmt.Fprintf(&b, "## %s\n\n| Kind | Files | Bytes |\n|---|---:|---:|\n", s)
 		kinds := make([]string, 0)

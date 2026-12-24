@@ -451,3 +451,37 @@ func TestInventoryManifestsUnreadable(t *testing.T) {
 		t.Fatalf("copied: %v", m)
 	}
 }
+
+// An excluded folder is never opened: an unreadable file in it is no problem, and nothing under it is listed.
+func TestInventoryExclude(t *testing.T) {
+	spools, r, lake := plant(t)
+	private := filepath.Join(r.data, "..", "rbn-data", "logbooks")
+	private = filepath.Clean(private)
+	putB(t, filepath.Join(private, "mine.adi"), []byte("private\n"))
+	os.Chmod(filepath.Join(private, "mine.adi"), 0o000)
+	os.Chmod(private, 0o000)
+	defer os.Chmod(private, 0o755)
+	if os.Getuid() == 0 {
+		t.Skip("root reads anything")
+	}
+	if _, problems := inventory(spools, r, "20261224", 2); len(problems) == 0 {
+		t.Fatal("an unreadable folder is a problem when it is not excluded")
+	}
+	r.exclude = map[string]bool{private: true}
+	es, problems := inventory(spools, r, "20261224", 2)
+	if len(problems) != 0 {
+		t.Fatalf("problems: %v", problems)
+	}
+	for _, e := range es {
+		if strings.Contains(e.abs, "logbooks") {
+			t.Fatalf("listed: %s", e.abs)
+		}
+	}
+	out := t.TempDir()
+	if err := opening(lake, "20261224", out, spools, r, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := os.ReadFile(filepath.Join(out, "inventory-summary.md")); !strings.Contains(string(s), "1 folder(s) excluded by the owner's choice") || strings.Contains(string(s), "logbooks") {
+		t.Fatalf("summary:\n%s", s)
+	}
+}

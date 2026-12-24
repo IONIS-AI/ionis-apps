@@ -555,6 +555,7 @@ func main() {
 	dry := flag.Bool("dry-run", false, "-opening: list and hash only; copy nothing")
 	workers := flag.Int("workers", 4, "-opening: files hashed at once")
 	attach := flag.String("attach", "", "-opening: documents to write into the manifest beside the inventory, path,path")
+	excludeF := flag.String("exclude", "", "-opening: exact folders inside a spool to leave out unread, by the owner's choice, dir,dir")
 	flag.Parse()
 	if *version {
 		fmt.Println("lake-sync", Version)
@@ -565,8 +566,8 @@ func main() {
 		log.Fatal(err)
 	}
 	checkMount = !*unmounted
-	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry || *attach != "") {
-		log.Fatal("-spools, -state, -out, -attach and -dry-run are -opening's: nothing done")
+	if *openingF == "" && (*spoolsF != "" || *stateF != "" || *out != "" || *dry || *attach != "" || *excludeF != "") {
+		log.Fatal("-spools, -state, -out, -attach, -exclude and -dry-run are -opening's: nothing done")
 	}
 	if *openingF != "" {
 		pairs := func(s string) (map[string]string, error) {
@@ -600,6 +601,24 @@ func main() {
 			if p != "" {
 				r.attach = append(r.attach, p)
 			}
+		}
+		r.exclude = map[string]bool{}
+		for _, p := range strings.Split(*excludeF, ",") {
+			if p == "" {
+				continue
+			}
+			// an exact folder, inside a spool, never a pattern: what is left out is named, not matched
+			fi, err := os.Lstat(p)
+			inSpool := false
+			for _, sp := range spools {
+				if rel, rerr := filepath.Rel(sp, p); rerr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, "../") {
+					inSpool = true
+				}
+			}
+			if !filepath.IsAbs(p) || filepath.Clean(p) != p || err != nil || !fi.IsDir() || !inSpool {
+				log.Fatalf("-exclude %s: must be an existing folder inside a spool, its exact clean absolute path", p)
+			}
+			r.exclude[p] = true
 		}
 		if r.live == "" || r.data == "" || r.solar == "" {
 			log.Fatal("-opening needs IONIS_WSPR_LIVE_DIR, IONIS_WSPR_DATA_DIR and IONIS_SOLAR_DATA_DIR: without them every fetch would be unmapped")
