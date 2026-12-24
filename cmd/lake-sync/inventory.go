@@ -65,7 +65,7 @@ type entry struct {
 	name     string // the file's name in the lake
 	gz       bool   // stored gzipped by us: the fetch is the content
 	meta     bool   // solar history: the fetch's record is the .meta.json beside it
-	writes   bool   // its collector writes receipts (since 4.31.0)
+	coll     string // the collector that writes receipts for it (as receipts name it), if one does
 	keptMeta string // wspr.live: the .meta.json of a kept copy
 	era      bool   // its record is one KeepFetch wrote with a receipt (it has received_at)
 	cBytes   int64  // the fetch's size and SHA-256 (the content, for gz)
@@ -166,13 +166,14 @@ func classify(e *entry, r roots) {
 			strings.HasSuffix(b, ".fetch.json") || strings.HasSuffix(b, ".fetch.json.kept") || strings.HasSuffix(b, ".provenance.json")
 	}
 	raw := func(source string, part map[string]any, partDir, name string) {
-		e.kind, e.source, e.part, e.partDir, e.name, e.writes = "raw", source, part, partDir, name, true
+		e.kind, e.source, e.part, e.partDir, e.name = "raw", source, part, partDir, name
+		e.coll = map[string]string{"wspr.live": "wspr-live-download", "wsprnet": "wspr-download", "wsprdaemon": "wsprdaemon-download"}[source]
 	}
 	extract := func(m []string) { // scripts/wsprdaemon-backfill.sh's minutes 0-9, from WsprDaemon's server
 		p, d := ymd(m[2], m[3], m[4])
 		p["table"] = "spots_minute_0_9"
 		raw("wsprdaemon", p, "table=spots_minute_0_9/"+d, m[1])
-		e.writes = false
+		e.coll = ""
 		e.origin = receipt.Origin{URL: "https://wsprdaemon.org",
 			Query: "SELECT * FROM wsprdaemon.spots WHERE toMinute(time) < 10 (one UTC day, FORMAT Parquet)"}
 		e.collector = "scripts/wsprdaemon-backfill.sh"
@@ -237,8 +238,10 @@ func classify(e *entry, r roots) {
 		} else if m := stampGz.FindStringSubmatch(rel); m != nil {
 			raw("solar", map[string]any{"file": m[6]}, "file="+m[6], m[6])
 			e.gz, e.meta = true, m[1] == "history"
-			e.writes = e.meta // live-history and dscovr-rtsw come from collectors that write no receipt
-			if !e.meta {      // history's time is in its .meta.json; these have only the name's
+			// history/ is KeepFetch's, for several programs: its record says whether it had a receipt (era).
+			// live-history/ holds copies of solar-download's files, not fetches of its own.
+			e.coll = map[string]string{"dscovr-rtsw": "dscovr-ingest"}[m[1]]
+			if !e.meta { // history's time is in its .meta.json; these have only the name's
 				t, err := time.Parse("20060102150405", m[2]+m[3]+m[4]+m[5])
 				if err == nil {
 					e.fetched, e.precision = &t, "second"
@@ -247,7 +250,10 @@ func classify(e *entry, r roots) {
 			}
 		} else if m := asServed.FindStringSubmatch(rel); m != nil {
 			raw("solar", map[string]any{"file": m[1]}, "file="+m[1], m[1])
-			e.writes = false // goes-xrs-download and dscovr-archive-download write no receipt
+			e.coll = "goes-xrs-download"
+			if strings.HasPrefix(rel, "dscovr/") {
+				e.coll = "dscovr-archive-download"
+			}
 		} else if isReceipt(rel) {
 			e.kind = "receipt"
 		} else if isRecord(rel) {
@@ -262,7 +268,7 @@ func classify(e *entry, r roots) {
 		} else if m := refetchDay.FindStringSubmatch(rel); m != nil {
 			p, d := ymd(m[3], m[4], m[5])
 			raw("wspr.live", p, d, m[5]+".jsonl.gz")
-			e.writes = false // a one-off refetch's folder, not the collector's spool
+			e.coll = "" // a one-off refetch's folder, not the collector's spool
 			if m[1] == "quarantine" {
 				e.status, e.reason = "quarantined", "set aside in wspr-live-quarantine-"+m[2]+" when it was refetched"
 			}
@@ -517,6 +523,14 @@ func keptMeta(e *entry, problems *[]string) {
 	}
 }
 
+// collectorName is the program a receipt's collector names: "ionis-goes-xrs-download/1.0 (+…)" and
+// "wspr-download/4.31.0 (ionis-apps)" are goes-xrs-download and wspr-download.
+func collectorName(c string) string {
+	c, _, _ = strings.Cut(c, " ")
+	c, _, _ = strings.Cut(c, "/")
+	return strings.TrimPrefix(c, "ionis-")
+}
+
 // spoolReceipts indexes the receipts the collectors wrote, checked as the hourly sync checks them; a
 // receipt it would refuse is a problem, not a fetch left to it. since is when each source's receipts begin.
 func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receiptedAs, map[string]time.Time) {
@@ -542,8 +556,10 @@ func spoolReceipts(es []*entry, rt roots, problems *[]string) (map[string]receip
 				continue
 			}
 			t, _ := time.Parse(receipt.RevLayout, r.Rev)
-			if old, ok := since[s.name]; !ok || t.Before(old) {
-				since[s.name] = t
+			if c := collectorName(r.Collector); c != "" {
+				if old, ok := since[c]; !ok || t.Before(old) {
+					since[c] = t
+				}
 			}
 			for _, f := range r.Files {
 				k := recKey(r.Source, pd, f.Name, f.SHA256)
@@ -692,7 +708,7 @@ func inventory(spools map[string]string, r roots, date string, workers int) ([]*
 		} else if c.era {
 			c.result = "refused: recorded with a receipt that is missing"
 			problems = append(problems, c.abs+": its record is from a collector that wrote a receipt, and there is none: the collector retries it")
-		} else if st, ok := since[c.source]; ok && c.writes && c.fetched != nil && !c.fetched.Before(st) {
+		} else if st, ok := since[c.coll]; ok && c.coll != "" && c.fetched != nil && !c.fetched.Before(st) {
 			// fetched since this collector began writing receipts, yet without one: the collector
 			// retries it, and a revision the inventory made would conflict with the one it writes
 			c.result = "refused: fetched after receipts began, but no receipt"

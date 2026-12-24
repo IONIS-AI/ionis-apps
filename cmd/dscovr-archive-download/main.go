@@ -112,7 +112,7 @@ func main() {
 			go func() {
 				defer wg.Done()
 				for o := range jobs {
-					if err := fetch(client, *base, o, localPath(root, prod, prefix, o.Key)); err != nil {
+					if err := fetch(client, *base, o, localPath(root, prod, prefix, o.Key), filepath.Dir(root)); err != nil {
 						mu.Lock()
 						errs = append(errs, fmt.Sprintf("%s: %v", o.Key, err))
 						mu.Unlock()
@@ -183,12 +183,14 @@ func list(c *http.Client, base, prefix string) ([]object, error) {
 	}
 }
 
-func fetch(c *http.Client, base string, o object, dst string) error {
+// fetch gets o into dst; spool is the solar data folder, where its receipt goes.
+func fetch(c *http.Client, base string, o object, dst, spool string) error {
 	u := base + "/" + (&url.URL{Path: o.Key}).EscapedPath()
 	b, err := get(c, u)
 	if err != nil {
 		return err
 	}
+	fetched := time.Now() // after the body: the receipt's fetch time
 	if int64(len(b)) != o.Size {
 		return fmt.Errorf("got %d bytes, listing says %d", len(b), o.Size)
 	}
@@ -206,7 +208,16 @@ func fetch(c *http.Client, base string, o object, dst string) error {
 		os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, dst)
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// The lake's receipt, once the bytes are in place; on failure the file is removed, so the next
+	// run fetches it again rather than leaving a file the lake never gets.
+	if err := common.FileReceipt(spool, dst, filepath.Base(dst), u, userAgent, fetched); err != nil {
+		os.Remove(dst)
+		return fmt.Errorf("receipt for %s (removed, to be fetched again): %w", filepath.Base(dst), err)
+	}
+	return nil
 }
 
 // get fetches u, retrying a server error (5xx) or a transport error up to four times

@@ -59,8 +59,8 @@ type source struct {
 	spool string
 	// part is the receipt's partition as the lake's folder path, or an error for one that isn't valid.
 	part func(p map[string]any) (string, error)
-	// find lists where the bytes of f may be, most likely first.
-	find func(spool string, f receipt.File, p map[string]any) []candidate
+	// find lists where the bytes of f, fetched in revision rev, may be, most likely first.
+	find func(spool string, f receipt.File, p map[string]any, rev string) []candidate
 }
 
 var (
@@ -114,7 +114,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 	if liveDir != "" {
 		out = append(out, source{name: "wspr.live", spool: liveDir,
 			part: func(p map[string]any) (string, error) { return ymd(p, true) },
-			find: func(spool string, f receipt.File, p map[string]any) []candidate {
+			find: func(spool string, f receipt.File, p map[string]any, _ string) []candidate {
 				yi, _ := intPart(p, "year", 1900, 9999)
 				mi, _ := intPart(p, "month", 1, 12)
 				y, m := fmt.Sprintf("%04d", yi), fmt.Sprintf("%02d", mi)
@@ -126,7 +126,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 	if dataDir != "" {
 		out = append(out, source{name: "wsprnet", spool: dataDir,
 			part: func(p map[string]any) (string, error) { return ymd(p, false) },
-			find: func(spool string, f receipt.File, _ map[string]any) []candidate {
+			find: func(spool string, f receipt.File, _ map[string]any, _ string) []candidate {
 				return append([]candidate{{path: filepath.Join(spool, f.Name)}},
 					kept(filepath.Join(spool, "history", f.Name+".*.kept"), f.SHA256)...)
 			}})
@@ -140,7 +140,7 @@ func sources(liveDir, dataDir, solarDir string) []source {
 				s, err := ymd(p, true)
 				return "table=" + t + "/" + s, err
 			},
-			find: func(spool string, f receipt.File, p map[string]any) []candidate {
+			find: func(spool string, f receipt.File, p map[string]any, _ string) []candidate {
 				t, _ := p["table"].(string)
 				day := strings.TrimSuffix(f.Name, ".parquet")
 				return append([]candidate{{path: filepath.Join(spool, t, f.Name)}},
@@ -162,14 +162,35 @@ func sources(liveDir, dataDir, solarDir string) []source {
 }
 
 // solarFinder finds a solar fetch's bytes: the top-level copy, else the history entry whose record
-// names the same SHA-256. The history is indexed once, on the first receipt the top-level copy
-// doesn't answer, not read again for every receipt.
-func solarFinder() func(spool string, f receipt.File, _ map[string]any) []candidate {
+// names the same SHA-256 (indexed once, on the first receipt the top-level copy doesn't answer), else
+// where the other solar collectors keep theirs: dscovr-ingest's polls under dscovr-rtsw/, named by
+// the second they arrived (gzipped), and the NCEI mirrors under goes-xrs/ and dscovr/, by name.
+func solarFinder() func(spool string, f receipt.File, _ map[string]any, rev string) []candidate {
 	var index map[string][]string // "<name> <sha256>" -> history entries
-	return func(spool string, f receipt.File, _ map[string]any) []candidate {
+	return func(spool string, f receipt.File, _ map[string]any, rev string) []candidate {
 		live := candidate{path: filepath.Join(spool, f.Name)}
 		if matches(live, f) {
 			return []candidate{live}
+		}
+		var other []candidate
+		if t, err := time.Parse(receipt.RevLayout, rev); err == nil {
+			stamp := filepath.Join(spool, "dscovr-rtsw", t.Format("2006"), t.Format("01"), t.Format("02"), t.Format("150405")+"-"+f.Name)
+			other = append(other, candidate{path: stamp + ".gz", gz: true})
+			m, _ := filepath.Glob(stamp + "-[0-9]*.gz")
+			for _, p := range m {
+				other = append(other, candidate{path: p, gz: true})
+			}
+		}
+		for _, pattern := range []string{"goes-xrs/*/*/*/", "dscovr/*/*/*/"} {
+			m, _ := filepath.Glob(filepath.Join(spool, pattern, f.Name))
+			for _, p := range m {
+				other = append(other, candidate{path: p})
+			}
+		}
+		for _, c := range other {
+			if matches(c, f) {
+				return []candidate{c}
+			}
 		}
 		if index == nil {
 			index = map[string][]string{}
@@ -355,7 +376,7 @@ func syncOne(lake string, s source, path string) (result, error) {
 	}
 	for _, f := range r.Files {
 		var src *candidate
-		for _, c := range s.find(s.spool, f, r.Partition) {
+		for _, c := range s.find(s.spool, f, r.Partition, r.Rev) {
 			if matches(c, f) {
 				src = &c
 				break

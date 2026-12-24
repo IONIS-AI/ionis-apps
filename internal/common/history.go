@@ -217,3 +217,18 @@ func lastKept(hist, name string) (FetchRecord, bool) {
 	}
 	return walk(hist, 0)
 }
+
+// FileReceipt writes the lake receipt (IONIS-LAKE-0010) for a solar file a collector has just put in
+// place at path, as name, fetched from url and completed at fetched. spool is the solar data folder,
+// the one whose receipts/ the lake's sync reads. The bytes are hashed where they now are, so the
+// receipt names exactly what is kept.
+func FileReceipt(spool, path, name, url, collector string, fetched time.Time) error {
+	n, sum, err := receipt.HashFile(path)
+	if err != nil {
+		return err
+	}
+	r := receipt.New("solar", map[string]any{"file": name}, fetched, receipt.Origin{URL: SafeURL(url)}, collector,
+		receipt.File{Name: name, Bytes: n, SHA256: sum, RowsBasis: "unknown"})
+	_, err = receipt.Write(spool, r)
+	return err
+}

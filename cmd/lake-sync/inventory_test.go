@@ -186,6 +186,12 @@ func TestInventoryDecides(t *testing.T) {
 	if lh := byPath(es2)["solar-data/raw/live-history/2026/12/24/130000-noaa_kp_index.json.gz"]; len(p2) != 0 || lh.result != "" {
 		t.Errorf("a collector without receipts, fetched after they began: %v, %s", p2, lh.result)
 	}
+	// a dscovr-ingest poll after solar-download's receipts began, but before dscovr-ingest's own: not a problem
+	putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/130000-plasma.gz"), gz(t, []byte("plasma before its receipts\n")))
+	es3, p3 := inventory(spools, r, "20261224", 2)
+	if d := byPath(es3)["solar-data/raw/dscovr-rtsw/2026/12/24/130000-plasma.gz"]; len(p3) != 0 || d.result != "" || !strings.Contains(d.target, "rev=20261224T130000.000000Z") {
+		t.Errorf("dscovr-ingest before its receipts: %v, %s %s", p3, d.result, d.target)
+	}
 	want("solar-data/raw/live-history/2026/12/23/193013-goes_xray_flux.json.gz", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261223T193013.000000Z/")
 	// a fetch with a receipt is the hourly sync's
 	if x := want("solar-data/raw/goes_xray_flux.json", "raw", "raw/solar/file=goes_xray_flux.json/rev=20261224T124513.000000Z/"); !strings.HasPrefix(x.result, "receipted") {
@@ -364,6 +370,15 @@ func TestInventoryProblems(t *testing.T) {
 		"two state files for one target": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
 			putB(t, filepath.Join(r.data, "wspr-bronze-export-2026-12-20/wspr-bronze-2026-05.parquet"), []byte("PAR1 another export\n"))
+		},
+		"a dscovr-ingest poll after its first receipt, without one": func(t *testing.T, r roots) {
+			putB(t, filepath.Join(r.solar, "sfi.txt"), []byte("sfi\n"))
+			first := []byte("plasma first\n")
+			putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/140000-plasma.gz"), gz(t, first))
+			rc := receipt.New("solar", map[string]any{"file": "plasma"}, time.Date(2026, 12, 24, 14, 0, 0, 0, time.UTC), receipt.Origin{URL: "u"},
+				"ionis-dscovr-ingest/4.32.0 (+https://github.com/IONIS-AI/ionis-apps)", receipt.File{Name: "plasma", Bytes: int64(len(first)), SHA256: shaOf(first), RowsBasis: "unknown"})
+			receipt.Write(r.solar, rc)
+			putB(t, filepath.Join(r.solar, "dscovr-rtsw/2026/12/24/141500-plasma.gz"), gz(t, []byte("plasma later, no receipt\n")))
 		},
 		"a receipt the hourly sync would refuse": func(t *testing.T, r roots) {
 			putB(t, filepath.Join(r.solar, "receipts/2026/12/x.solar.sfi.txt.receipt.json"), []byte(`{"receipt_version":1,"source":"solar","partition":{"file":"sfi.txt"},"files":[{"name":"sfi.txt"}]}`))

@@ -2,6 +2,8 @@ package common
 
 import (
 	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -142,5 +144,27 @@ func TestKeepFetchRepairsAMissingReceipt(t *testing.T) {
 	}
 	if got, err := os.ReadFile(m[0]); err != nil || string(got) != string(want) {
 		t.Fatalf("repaired receipt %s, want %s: %v", got, want, err)
+	}
+}
+
+// FileReceipt names the bytes in place, as the lake's receipt for a solar file.
+func TestFileReceipt(t *testing.T) {
+	spool := t.TempDir()
+	p := filepath.Join(spool, "goes-xrs", "x.nc")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, []byte("HDF5\n"), 0o644)
+	when := time.Date(2026, 12, 24, 13, 0, 0, 1500, time.UTC)
+	if err := FileReceipt(spool, p, "x.nc", "https://ncei/x.nc", "ionis-goes-xrs-download/1.0", when); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := filepath.Glob(filepath.Join(spool, "receipts/2026/12/20261224T130000.000002Z.solar.x.nc.receipt.json"))
+	if len(m) != 1 {
+		t.Fatal("no receipt")
+	}
+	b, _ := os.ReadFile(m[0])
+	for _, want := range []string{`"file": "x.nc"`, `"sha256": "` + func() string { s := sha256.Sum256([]byte("HDF5\n")); return hex.EncodeToString(s[:]) }(), `"collector": "ionis-goes-xrs-download/1.0"`, `"bytes": 5`} {
+		if !strings.Contains(string(b), want) {
+			t.Errorf("receipt lacks %s:\n%s", want, b)
+		}
 	}
 }

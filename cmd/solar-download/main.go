@@ -133,7 +133,13 @@ func checkBody(name string, body []byte) error {
 func downloadFile(url, destPath string, timeout time.Duration) error {
 	client := common.HTTPSClient(timeout)
 
-	resp, err := client.Get(url)
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	// Identifies us to each provider, and names the collector, with its version, in each receipt.
+	req.Header.Set("User-Agent", "ionis-solar-download/"+Version+" (+https://github.com/IONIS-AI/ionis-apps)")
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("HTTP GET failed: %w", err)
 	}

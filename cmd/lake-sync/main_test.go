@@ -249,3 +249,44 @@ func TestBacklog(t *testing.T) {
 		t.Fatalf("a synced receipt is backlog: %d", n)
 	}
 }
+
+// The other solar collectors' receipts are found where those collectors keep their bytes: a
+// dscovr-ingest poll, gzipped, under the second it arrived (and a second poll in that second), and
+// the NCEI mirrors' files by name.
+func TestOtherSolarCollectorsAreFound(t *testing.T) {
+	solar := t.TempDir()
+	lake := lakeDir(t)
+	poll := func(name, body string, when time.Time, suffix string) {
+		var b strings.Builder
+		zw := gzip.NewWriter(&b)
+		zw.Write([]byte(body))
+		zw.Close()
+		p := filepath.Join(solar, "dscovr-rtsw", when.Format("2006/01/02"), when.Format("150405")+"-"+name+suffix+".gz")
+		put(t, p, b.String())
+		sum := sha256.Sum256([]byte(body))
+		rcpt(t, solar, "solar", map[string]any{"file": name}, when,
+			receipt.File{Name: name, Bytes: int64(len(body)), SHA256: hex.EncodeToString(sum[:]), RowsBasis: "unknown"})
+	}
+	poll("plasma", "plasma one\n", at, "")
+	poll("mag", "mag two\n", at.Add(time.Microsecond), "-2") // the second poll in the same second
+	nc := put(t, filepath.Join(solar, "goes-xrs/goes19/2026/12/sci_x_d20261215.nc"), "HDF5 x\n")
+	rcpt(t, solar, "solar", map[string]any{"file": nc.Name}, at, nc)
+	gzf := put(t, filepath.Join(solar, "dscovr/f1m/2017/09/oe_f1m.nc.gz"), "\x1f\x8b f1m\n")
+	rcpt(t, solar, "solar", map[string]any{"file": gzf.Name}, at, gzf)
+
+	done, _, failures := run(lake, sources("", "", solar))
+	if len(failures) > 0 || done != 4 {
+		t.Fatalf("done %d, failures %v", done, failures)
+	}
+	rev := "rev=" + at.Format(receipt.RevLayout)
+	for p, want := range map[string]string{
+		"raw/solar/file=plasma/" + rev + "/plasma":                                              "plasma one\n",
+		"raw/solar/file=mag/rev=" + at.Add(time.Microsecond).Format(receipt.RevLayout) + "/mag": "mag two\n",
+		"raw/solar/file=sci_x_d20261215.nc/" + rev + "/sci_x_d20261215.nc":                      "HDF5 x\n",
+		"raw/solar/file=oe_f1m.nc.gz/" + rev + "/oe_f1m.nc.gz":                                  "\x1f\x8b f1m\n",
+	} {
+		if got := read(t, filepath.Join(lake, p)); got != want {
+			t.Errorf("%s: %q", p, got)
+		}
+	}
+}
