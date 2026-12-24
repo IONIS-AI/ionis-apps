@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.30.0
+Version:        4.31.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -464,6 +464,25 @@ fi
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
 %changelog
+* Thu Dec 24 2026 KI7MT <ki7mt@yahoo.com> - 4.31.0-1
+- Fetch receipts (#108): wspr-live-download, wsprdaemon-download, wspr-download and every
+  solar collector write a receipt for each fetch, once its bytes are in place, into
+  <spool>/receipts/YYYY/MM/, written once and never replaced: source, partition, fetch time
+  to the microsecond, origin, upstream headers, collector, status, and each file's bytes,
+  rows and SHA-256 (IONIS Data Spec IONIS-LAKE-0010). Solar's history .meta.json gains
+  received_at and collector, so a receipt a failed run left out is written again exactly
+- wspr-download keeps the monthly archive a larger copy replaces, under
+  history/<name>.<mtime>.<sha12>.kept; before, the earlier bytes were lost (#108)
+- NEW lake-sync, with lake-sync.service and an hourly lake-sync.timer (#109): copies each
+  receipted fetch into the lake's raw/<source>/<partition>/rev=<rev>/, reads the copy back
+  past the page cache and checks its SHA-256 before publishing it, never replaces anything in
+  the lake, and only reads the spools. Fails on any receipt it cannot copy, and on a receipt
+  older than -max-age (24h) not yet in the lake. The timer ships DISABLED (not in the preset):
+  fleet-ops lake.yml enables it once the lake is mounted. IONIS_LAKE_DIR in paths.conf; an
+  upgraded host keeps its paths.conf (noreplace), and lake.yml adds the line
+- solar-live-update.sh falls back to IONIS_SOLAR_DATA_DIR, so its fetches land in the spool
+  the other solar collectors and lake-sync use (#109)
+
 * Wed Dec 23 2026 KI7MT <ki7mt@yahoo.com> - 4.30.0-1
 - POTA collection retired (#106): pota-spots and the ionis-apps-pota subpackage are gone,
   with their units, preset line and the IONIS_POTA_DATA_DIR setting. The meta package
