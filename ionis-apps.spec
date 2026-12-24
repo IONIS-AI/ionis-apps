@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.31.0
+Version:        4.32.0
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -464,6 +464,20 @@ fi
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
 %changelog
+* Thu Dec 24 2026 KI7MT <ki7mt@yahoo.com> - 4.32.0-1
+- lake-sync -opening: the lake's opening inventory (#111, IONIS-LAKE-0021). Lists every file
+  in the spools with its size, SHA-256 and mtime; copies each fetch into raw/ as a revision,
+  dated by the collector's record where there is one (rev=<time>, its precision recorded),
+  else rev=opening-<date>-<sha256[:12]>; keeps our own irreplaceable history in state/; and
+  writes inventory.parquet, inventory-summary.md and SHA256SUMS to manifests/opening-<date>/
+  only when every copy was checked. Made once per lake; any listing problem copies nothing.
+  -attach adds documents to the manifest; -exclude leaves an exact folder out, unread
+- Receipts for dscovr-ingest, goes-xrs-download and dscovr-archive-download (#112): each fetch
+  gets the lake's receipt once its bytes are in place; one that can't be written removes the
+  file, so the next run fetches it again. dscovr-archive-download keeps a replaced file's
+  earlier copy as <name>.<mtime>.<sha12>.kept. lake-sync finds their bytes
+- solar-download and dscovr-ingest send an identifying User-Agent, which receipts record as
+  the collector (#112)
 * Thu Dec 24 2026 KI7MT <ki7mt@yahoo.com> - 4.31.0-1
 - Fetch receipts (#108): wspr-live-download, wsprdaemon-download, wspr-download and every
   solar collector write a receipt for each fetch, once its bytes are in place, into
