@@ -1,10 +1,15 @@
 # ionis-apps
 
-High-performance Go data ingesters for the IONIS project.
+Go downloaders and ingesters for the IONIS project's raw data.
 
 ## Overview
 
-Command-line tools for ingesting and processing amateur radio propagation data from multiple sources: WSPR, Reverse Beacon Network, contest logs (CQ/ARRL), PSK Reporter, and NOAA solar indices. All ingestion tools use the ch-go native ClickHouse protocol with LZ4 compression for maximum throughput. The PSK Reporter MQTT collector writes to disk (gzip JSONL) for durability and replayability.
+Command-line tools for ingesting and processing amateur radio propagation data from multiple sources: WSPR, WsprDaemon, Reverse Beacon Network, contest logs (CQ/ARRL), PSK Reporter, and solar and geomagnetic data. All ingestion tools use the ch-go native ClickHouse protocol with LZ4 compression for maximum throughput. The PSK Reporter MQTT collector writes to disk (gzip JSONL) for durability and replayability.
+
+These tools load the **raw ("bronze") layer**, which holds what each source sent. On 19 December 2026 all 24 raw
+tables passed an independent audit. The cleaned ("silver") layer is built from them in
+[ionis-core](https://github.com/IONIS-AI/ionis-core), which also holds the
+[IONIS Data Spec](https://github.com/IONIS-AI/ionis-core/blob/main/docs/IONIS-DATA-SPEC-TABLES.md) that defines every table.
 
 ## Applications
 
@@ -15,6 +20,9 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 | `wspr-reload` | archive, wspr.live files, 2026-05 export | — | Rebuild wspr.bronze from its kept inputs into a new table |
 | `wspr-live-ingest` | wspr.live .jsonl.gz | — | Each day's spots into wspr.bronze, by the reload's rules |
 | `wspr-download` | — | — | Parallel archive downloader (reload input) |
+| `wspr-live-download` | — | — | Fetches each day's spots from wspr.live |
+| `wsprdaemon-download` | — | — | Fetches WsprDaemon's spots and noise, one UTC day of one table per request |
+| `wsprdaemon-ingest` | WsprDaemon Parquet | — | Loads WsprDaemon's spots and noise as served |
 
 ### Contest Tools
 
@@ -47,6 +55,10 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 | `solar-sfi-download` / `solar-sfi-ingest` | F10.7, Penticton (2004-) → `solar.sfi_bronze` |
 | `solar-ssn-download` / `solar-ssn-ingest` | Sunspot number, SIDC (1818-) → `solar.ssn_bronze` |
 | `goes-xrs-download` / `goes-xrs-ingest` | GOES X-ray 1-min, NCEI archive 2017– → `solar.goes_xrs_1m_bronze` |
+| `solar-hp30-download` / `solar-hp30-ingest` | Hp30, the half-hourly geomagnetic index |
+| `solar-versions` | Keeps every version of each solar index value, with when it was first received |
+| `dscovr-ingest` | Real-time solar wind, every 15 minutes |
+| `dscovr-archive-download` / `dscovr-archive-ingest` | Archived DSCOVR solar wind (NCEI) |
 | `solar-download` | SWPC nowcast JSON, read by `solar-live-update` |
 
 ### Utility Tools
@@ -54,18 +66,23 @@ Command-line tools for ingesting and processing amateur radio propagation data f
 | Command | Description |
 |---------|-------------|
 | `db-validate` | ClickHouse schema and data validation |
+| `lake-sync` | Copies each recorded download into the raw archive, with its checksum |
 
 ## Data Pipeline Summary
 
-**Total dataset: 14.34B observations, 258 GiB on disk** — one of the largest curated amateur radio propagation datasets we are aware of.
+**Raw layer: about 31.9 billion rows on 19 December 2026.** WsprDaemon spots overlap WSPR, and noise rows are
+measurements rather than spots, so distinct signal reports number roughly 26 billion.
 
-| Source | Volume | Tool | Throughput |
-|--------|--------|------|------------|
-| WSPR | 13.27B spots | `wspr-reload` | |
-| RBN | 2.26B spots | `rbn-ingest` | 10.32 Mrps, 3m32s |
-| Contest Logs | 234M QSOs | `contest-ingest` | 258K rps, 12m37s |
-| Solar Kp | 277K rows | `solar-kp-ingest` | |
-| PSK Reporter | ~40M/day, all bands (capture since 2026-09-26) | `pskr-capture-ingest` | hourly |
+| Source | Rows | Tool |
+|--------|-----:|------|
+| WSPR (WSPRnet archive and wspr.live) | 13.30B | `wspr-live-ingest`, `wspr-reload` |
+| PSK Reporter, earlier collector (frozen) | 7.25B | retired |
+| WsprDaemon spots | 4.19B | `wsprdaemon-ingest` |
+| PSK Reporter, current capture | 2.92B | `pskr-capture-ingest` |
+| Reverse Beacon Network | 2.39B | `rbn-ingest` |
+| WsprDaemon noise measurements | 1.39B | `wsprdaemon-ingest` |
+| Contest logs (QSOs) | 0.40B | `contest-ingest` |
+| Solar and geomagnetic, with revision histories | 33M | `solar-*`, `dscovr-*`, `goes-xrs-*` |
 
 ## Idempotent Pipeline (v3.0.5+)
 
@@ -78,7 +95,7 @@ Every data source follows a paired **download → ingest** pattern. Downloaders 
 | RBN | `rbn-download` | `rbn-ingest` | `rbn.ingest_log` |
 | Contest | `contest-download` | `contest-ingest` | `contest.ingest_log` (run together weekly by `contest-refresh.timer`; `contest-ingest -reconcile` reports listing vs disk vs loaded) |
 | PSKR | `pskr-capture` | `pskr-capture-ingest` | `pskr.capture_ingest_log` |
-| Solar (per source) | `solar-{kp,sfi,ssn,xray}-download` | `solar-{kp,sfi,ssn,xray}-ingest` | — (run together by `solar-*-refresh.timer`) |
+| Solar (per source) | `solar-{kp,sfi,ssn,hp30}-download`, `goes-xrs-download` | `solar-{kp,sfi,ssn,hp30}-ingest`, `goes-xrs-ingest` | — (each pair run together by its refresh timer) |
 
 ### Ingest Modes
 
@@ -136,6 +153,8 @@ make help      # Show help
 sudo dnf copr enable ki7mt/ionis-ai
 sudo dnf install ionis-apps-wspr
 sudo dnf install ionis-apps-solar
+sudo dnf install ionis-apps-contest   # contest logs and RBN
+sudo dnf install ionis-apps-pskr
 ```
 
 ### Upgrading from ki7mt-ai-lab-apps
@@ -157,7 +176,7 @@ sudo make install
 
 | Repository | Purpose |
 |------------|---------|
-| [ionis-core](https://github.com/IONIS-AI/ionis-core) | DDL schemas, SQL scripts |
+| [ionis-core](https://github.com/IONIS-AI/ionis-core) | The data spec, schemas, silver build and checks |
 | [ionis-cuda](https://github.com/IONIS-AI/ionis-cuda) | CUDA signature embedding engine |
 | [ionis-training](https://github.com/IONIS-AI/ionis-training) | PyTorch model training |
 | [ionis-validate](https://github.com/IONIS-AI/ionis-validate) | Model validation suite (PyPI) |
