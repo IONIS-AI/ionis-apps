@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.32.0
+Version:        4.32.1
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -464,6 +464,10 @@ fi
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
 %changelog
+* Wed Dec 30 2026 KI7MT <ki7mt@yahoo.com> - 4.32.1-1
+- wspr-live-ingest sends a day's rows in batches of 500,000 (#115). ClickHouse 26.12
+  refuses a compressed block over 256 MiB, and a whole day went as one, so the 2026-12-30
+  load failed. wspr.bronze still gets one insert, after the last batch
 * Thu Dec 24 2026 KI7MT <ki7mt@yahoo.com> - 4.32.0-1
 - lake-sync -opening: the lake's opening inventory (#111, IONIS-LAKE-0021). Lists every file
   in the spools with its size, SHA-256 and mtime; copies each fetch into raw/ as a revision,
