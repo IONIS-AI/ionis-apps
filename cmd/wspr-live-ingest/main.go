@@ -78,6 +78,11 @@ const copiesDDL = `CREATE TEMPORARY TABLE ` + copiesTable + ` (
     distance UInt32, azimuth UInt16, band Int32, version String, code Int8
 ) ENGINE = Memory`
 
+// batchRows is how many copies go to copiesTable in one insert. ch-go compresses an insert as one
+// block, and ClickHouse 26.12 refuses a block over 256 MiB uncompressed (a whole day is about
+// 500 MiB). A row is about 100 bytes, so this is about 50 MB.
+const batchRows = 500_000
+
 // parsed is what one file held: the rows Convert kept, and the lines it rejected, by reason.
 type parsed struct {
 	rows    []wspr.Row
@@ -305,17 +310,32 @@ ORDER BY id, ` + wspr.CopyOrder + `
 LIMIT 1 BY id`
 }
 
+// sendCopies passes every row to send, in order, at most size rows at a time.
+func sendCopies(rows []wspr.Row, size int, send func(proto.Input) error) error {
+	for len(rows) > 0 {
+		n := min(size, len(rows))
+		if err := send(newCopies(rows[:n]).input()); err != nil {
+			return err
+		}
+		rows = rows[n:]
+	}
+	return nil
+}
+
 // insertRows writes rows, every copy of each id, through copiesTable. The caller has removed ids
-// the target already holds.
+// the target already holds. The copies go in batches, but the target gets one insert after the last
+// of them, so a batch that fails leaves the target as it was.
 func insertRows(ctx context.Context, conn *ch.Client, target string, rows []wspr.Row) error {
 	for _, q := range []string{"DROP TEMPORARY TABLE IF EXISTS " + copiesTable, copiesDDL} {
 		if err := conn.Do(ctx, ch.Query{Body: q}); err != nil {
 			return err
 		}
 	}
-	in := newCopies(rows).input()
-	if err := conn.Do(ctx, ch.Query{Body: "INSERT INTO " + copiesTable + " VALUES", Input: in}); err != nil {
-		return err
+	err := sendCopies(rows, batchRows, func(in proto.Input) error {
+		return conn.Do(ctx, ch.Query{Body: "INSERT INTO " + copiesTable + " VALUES", Input: in})
+	})
+	if err != nil {
+		return fmt.Errorf("sending copies: %w", err)
 	}
 	return conn.Do(ctx, ch.Query{Body: insertSQL(target)})
 }

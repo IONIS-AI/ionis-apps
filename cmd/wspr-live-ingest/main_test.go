@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/ClickHouse/ch-go/proto"
 
 	"github.com/IONIS-AI/ionis-apps/internal/wspr"
 )
@@ -140,5 +143,70 @@ func TestKeptCopiesAreNotLoaded(t *testing.T) {
 	}
 	if want := filepath.Join(root, "2026/12/10.jsonl.gz"); len(got) != 1 || got[0] != want {
 		t.Errorf("found %v, want only %s", got, want)
+	}
+}
+
+// ClickHouse 26.12 refuses a compressed block over 256 MiB uncompressed; ch-go sends each insert as
+// one block. On 2026-12-30 a 5.4-million-spot day went as one insert and was refused.
+func TestNoBatchIsTooLargeForClickHouse(t *testing.T) {
+	const limit = 256 << 20
+	row := wspr.Row{Timestamp: time.Unix(0, 0), Version: strings.Repeat("v", 64)} // far longer than a real version
+	rows := make([]wspr.Row, batchRows)
+	for i := range rows {
+		rows[i] = row
+	}
+	err := sendCopies(rows, batchRows, func(in proto.Input) error {
+		var b proto.Buffer
+		for _, c := range in {
+			c.Data.EncodeColumn(&b)
+		}
+		if len(b.Buf) > limit/2 {
+			t.Errorf("a batch is %d bytes; keep it under half of ClickHouse's %d", len(b.Buf), limit)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEveryRowIsSentOnceInOrder(t *testing.T) {
+	for _, n := range []int{0, 1, 9, 10, 11, 20, 25} {
+		rows := make([]wspr.Row, n)
+		for i := range rows {
+			rows[i] = wspr.Row{ID: uint64(i), Timestamp: time.Unix(0, 0)}
+		}
+		var got []uint64
+		if err := sendCopies(rows, 10, func(in proto.Input) error {
+			id := *in[0].Data.(*proto.ColUInt64)
+			if len(id) == 0 || len(id) > 10 {
+				t.Errorf("%d rows: a batch of %d", n, len(id))
+			}
+			got = append(got, id...)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != n {
+			t.Fatalf("%d rows: %d sent", n, len(got))
+		}
+		for i, id := range got {
+			if id != uint64(i) {
+				t.Fatalf("%d rows: row %d sent as %d", n, i, id)
+			}
+		}
+	}
+}
+
+func TestAFailedBatchStopsTheRest(t *testing.T) {
+	sent := 0
+	err := sendCopies(make([]wspr.Row, 30), 10, func(proto.Input) error {
+		if sent++; sent == 2 {
+			return errors.New("refused")
+		}
+		return nil
+	})
+	if err == nil || sent != 2 {
+		t.Errorf("err=%v after %d batches, want the second one's error", err, sent)
 	}
 }
