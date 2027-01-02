@@ -5,7 +5,7 @@
 %global goipath         github.com/IONIS-AI/ionis-apps
 
 Name:           ionis-apps
-Version:        4.32.1
+Version:        4.32.2
 Release:        1%{?dist}
 Summary:        High-performance WSPR/Solar data ingestion tools for ClickHouse
 
@@ -464,6 +464,9 @@ fi
 %systemd_postun_with_restart pskr-capture.service pskr-capture-ingest.timer
 
 %changelog
+* Sat Jan 02 2027 KI7MT <ki7mt@yahoo.com> - 4.32.2-1
+- Go libraries updated with security fixes (#117): compress 1.20.2, brotli 1.2.7, otel 1.47.0,
+  x/net 0.65.0, x/crypto 0.61.0. Building needs Go 1.26 or later. No program changed
 * Wed Dec 30 2026 KI7MT <ki7mt@yahoo.com> - 4.32.1-1
 - wspr-live-ingest sends a day's rows in batches of 500,000 (#115). ClickHouse 26.12
   refuses a compressed block over 256 MiB, and a whole day went as one, so the 2026-12-30
