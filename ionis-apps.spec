@@ -20,7 +20,7 @@ Obsoletes:      ki7mt-ai-lab-apps < 3.0.0
 Provides:       ki7mt-ai-lab-apps
 
 # Build requirements
-BuildRequires:  golang >= 1.22
+BuildRequires:  golang >= 1.26
 BuildRequires:  systemd-rpm-macros
 BuildRequires:  git
 BuildRequires:  make

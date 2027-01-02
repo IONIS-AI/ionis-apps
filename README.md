@@ -131,7 +131,7 @@ All CSV ingesters normalize the band column from the frequency field using `inte
 
 ## Requirements
 
-- Go 1.24+
+- Go 1.26+
 - ClickHouse server
 - ionis-core (database schemas)
 
